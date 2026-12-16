@@ -1,0 +1,190 @@
+"use client";
+import React, { useEffect, useState } from "react";
+import { OrbitLogo } from "@orbis/ui";
+import { supabaseBrowserClient, isSupabaseConfigured } from "@orbis/db";
+import { Moon, Sun, LogOut, WifiOff } from "lucide-react";
+
+export const SUPABASE_MODE = isSupabaseConfigured();
+
+export function useLocalState<T>(key: string, seed: () => T): [T, React.Dispatch<React.SetStateAction<T>>, boolean] {
+  const [value, setValue] = useState<T>(seed);
+  const [hydrated, setHydrated] = useState(false);
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(key);
+      if (raw) setValue(JSON.parse(raw) as T);
+    } catch { /* corrupted local data: keep seed */ }
+    setHydrated(true);
+  }, [key]);
+  useEffect(() => {
+    if (hydrated) { try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* storage full */ } }
+  }, [key, value, hydrated]);
+  return [value, setValue, hydrated];
+}
+
+export function download(filename: string, content: string, type = "text/plain") {
+  const blob = new Blob([content], { type });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = filename; a.click();
+  URL.revokeObjectURL(url);
+}
+
+export function Shell(props: {
+  appName: string; tagline: string; accent?: string;
+  views: { id: string; label: string }[]; view: string; setView: (v: string) => void;
+  userLabel: string; onSignOut?: () => void; children: React.ReactNode;
+}) {
+  const [dark, setDark] = useState(false);
+  const [online, setOnline] = useState(true);
+  useEffect(() => {
+    const saved = localStorage.getItem("orbis-theme");
+    const isDark = saved ? saved === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches;
+    setDark(isDark); document.documentElement.classList.toggle("dark", isDark);
+    const on = () => setOnline(navigator.onLine);
+    on(); window.addEventListener("online", on); window.addEventListener("offline", on);
+    if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => undefined);
+    return () => { window.removeEventListener("online", on); window.removeEventListener("offline", on); };
+  }, []);
+  const toggleDark = () => {
+    const next = !dark; setDark(next);
+    document.documentElement.classList.toggle("dark", next);
+    localStorage.setItem("orbis-theme", next ? "dark" : "light");
+  };
+  return (
+    <div className="min-h-screen">
+      <header className="no-print sticky top-0 z-20 bg-midnight text-white shadow">
+        <div className="mx-auto flex max-w-6xl items-center gap-3 px-4 py-3">
+          <OrbitLogo size={34} accent={props.accent} />
+          <div className="min-w-0 flex-1">
+            <p className="truncate font-bold leading-tight">{props.appName}</p>
+            <p className="truncate text-xs text-slate-300">{props.tagline}</p>
+          </div>
+          <span className={`chip ${SUPABASE_MODE ? "bg-blue-600" : "bg-amber-500 text-slate-900"}`}>
+            {SUPABASE_MODE ? "Supabase mode" : "Demo mode"}
+          </span>
+          <button className="rounded-lg p-2 hover:bg-slate-800" onClick={toggleDark} aria-label="Toggle dark mode">
+            {dark ? <Sun size={18} /> : <Moon size={18} />}
+          </button>
+          {props.onSignOut && (
+            <button className="rounded-lg p-2 hover:bg-slate-800" onClick={props.onSignOut} aria-label="Sign out"><LogOut size={18} /></button>
+          )}
+        </div>
+        <nav className="mx-auto flex max-w-6xl gap-1 overflow-x-auto px-4 pb-3" aria-label="Main">
+          {props.views.map((v) => (
+            <button key={v.id} onClick={() => props.setView(v.id)}
+              className={`whitespace-nowrap rounded-full px-3 py-1.5 text-sm font-medium ${props.view === v.id ? "bg-emerald-500 text-slate-900" : "bg-slate-800 text-slate-200 hover:bg-slate-700"}`}
+              aria-current={props.view === v.id ? "page" : undefined}>
+              {v.label}
+            </button>
+          ))}
+        </nav>
+      </header>
+      {!online && (
+        <div className="no-print flex items-center justify-center gap-2 bg-amber-100 px-4 py-2 text-sm text-amber-900" role="status">
+          <WifiOff size={16} /> You are offline. The app shell is available; new entries need a connection in Supabase mode. Demo data stays in this browser.
+        </div>
+      )}
+      {!SUPABASE_MODE && (
+        <div className="no-print bg-amber-50 px-4 py-2 text-center text-xs text-amber-800 dark:bg-amber-950 dark:text-amber-200" role="note">
+          Demo mode — fictional seed data, everything stays in this browser (localStorage). Set Supabase env vars for real accounts. Signed in as {props.userLabel}.
+        </div>
+      )}
+      <main className="mx-auto max-w-6xl px-4 py-5">{props.children}</main>
+      <footer className="no-print mx-auto max-w-6xl px-4 pb-8 text-center text-xs text-slate-500">
+        ORBIS — Your Financial Universe. Recording a payment or transfer does not move bank funds. Balances are user-recorded, not live bank balances.
+      </footer>
+    </div>
+  );
+}
+
+/** Auth gate: real Supabase Auth when configured; labelled demo entry otherwise. */
+export function AuthGate(props: { appName: string; children: (user: { id: string; email: string }) => React.ReactNode }) {
+  const [user, setUser] = useState<{ id: string; email: string } | null>(null);
+  const [mode, setMode] = useState<"login" | "register" | "reset">("login");
+  const [email, setEmail] = useState(""); const [password, setPassword] = useState("");
+  const [msg, setMsg] = useState(""); const [busy, setBusy] = useState(false);
+  const [demoName, setDemoName] = useState("");
+
+  useEffect(() => {
+    if (!SUPABASE_MODE) {
+      const saved = localStorage.getItem("orbis-demo-user");
+      if (saved) setUser(JSON.parse(saved));
+      return;
+    }
+    const sb = supabaseBrowserClient(); if (!sb) return;
+    sb.auth.getUser().then(({ data }) => {
+      if (data.user) setUser({ id: data.user.id, email: data.user.email ?? "" });
+    });
+    const { data: sub } = sb.auth.onAuthStateChange((_e, session) => {
+      setUser(session?.user ? { id: session.user.id, email: session.user.email ?? "" } : null);
+    });
+    return () => sub.subscription.unsubscribe();
+  }, []);
+
+  if (user) return <>{props.children(user)}</>;
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault(); setBusy(true); setMsg("");
+    try {
+      if (!SUPABASE_MODE) {
+        const u = { id: "demo-user", email: demoName.trim() || "Demo User" };
+        localStorage.setItem("orbis-demo-user", JSON.stringify(u)); setUser(u); return;
+      }
+      const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+      if (mode === "register") {
+        const { error } = await sb.auth.signUp({ email, password });
+        if (error) throw error;
+        setMsg("Account created. Check your email to confirm, then sign in.");
+      } else if (mode === "reset") {
+        const { error } = await sb.auth.resetPasswordForEmail(email);
+        if (error) throw error;
+        setMsg("Password reset email sent.");
+      } else {
+        const { error } = await sb.auth.signInWithPassword({ email, password });
+        if (error) throw error;
+      }
+    } catch (err) { setMsg(err instanceof Error ? err.message : "Something went wrong"); }
+    finally { setBusy(false); }
+  };
+
+  return (
+    <main className="flex min-h-screen items-center justify-center bg-midnight px-4 py-10 text-white">
+      <form onSubmit={submit} className="w-full max-w-sm rounded-3xl bg-slate-900 p-6 shadow-xl">
+        <div className="mb-4 flex items-center gap-3"><OrbitLogo size={40} />
+          <div><h1 className="text-xl font-bold">{props.appName}</h1><p className="text-xs text-slate-400">ORBIS — Your Financial Universe</p></div>
+        </div>
+        {SUPABASE_MODE ? (
+          <>
+            <label className="text-slate-300">Email<input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="email" /></label>
+            {mode !== "reset" && <label className="mt-3 text-slate-300">Password<input type="password" required minLength={8} value={password} onChange={(e) => setPassword(e.target.value)} autoComplete={mode === "register" ? "new-password" : "current-password"} /></label>}
+            <button className="btn mt-5 w-full justify-center" disabled={busy}>
+              {mode === "login" ? "Sign in" : mode === "register" ? "Create account" : "Send reset email"}
+            </button>
+            <div className="mt-4 flex justify-between text-xs text-slate-300">
+              <button type="button" className="underline" onClick={() => setMode(mode === "login" ? "register" : "login")}>{mode === "login" ? "Create account" : "Sign in"}</button>
+              <button type="button" className="underline" onClick={() => setMode("reset")}>Forgot password</button>
+            </div>
+          </>
+        ) : (
+          <>
+            <p className="mb-3 rounded-xl bg-amber-500/15 p-3 text-sm text-amber-200">
+              Demo mode: no Supabase project is configured, so this is a local profile only — not real authentication. Data stays in this browser.
+            </p>
+            <label className="text-slate-300">Your name (demo profile)<input value={demoName} onChange={(e) => setDemoName(e.target.value)} placeholder="e.g. Suhail" /></label>
+            <button className="btn mt-5 w-full justify-center" disabled={busy}>Enter demo workspace</button>
+          </>
+        )}
+        {msg && <p className="mt-3 text-sm text-amber-200" role="status">{msg}</p>}
+        <p className="mt-4 text-xs text-slate-400">We never ask for bank passwords, OTPs, card numbers, CVVs or UPI PINs.</p>
+      </form>
+    </main>
+  );
+}
+
+export async function signOut() {
+  localStorage.removeItem("orbis-demo-user");
+  const sb = supabaseBrowserClient();
+  if (sb) await sb.auth.signOut();
+  location.reload();
+}

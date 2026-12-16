@@ -1,0 +1,154 @@
+import { supabaseBrowserClient } from "@orbis/db";
+import { emptyLedger, type LedgerState } from "@orbis/personal";
+
+/**
+ * Supabase mode data layer. Genuine queries/RPCs matching supabase/migrations.
+ * NOT live-tested in this build environment (no Supabase project provisioned) —
+ * see docs/PROJECT_STATUS.md audit checklist. Demo mode does not use this file.
+ */
+export async function loadPersonalLedger(): Promise<{ workspaceId: string; state: LedgerState }> {
+  const sb = supabaseBrowserClient();
+  if (!sb) throw new Error("Supabase not configured");
+  const { data: userData } = await sb.auth.getUser();
+  if (!userData.user) throw new Error("Not signed in");
+  const { data: memberships, error: mErr } = await sb
+    .from("workspace_memberships")
+    .select("workspace_id, role, workspaces!inner(id,type,name)")
+    .eq("user_id", userData.user.id);
+  if (mErr) throw mErr;
+  const personal = (memberships ?? []).find((m: { workspaces: { type: string } | { type: string }[] }) => {
+    const w = Array.isArray(m.workspaces) ? m.workspaces[0] : m.workspaces;
+    return w?.type === "personal";
+  }) as { workspace_id: string } | undefined;
+  if (!personal) throw new Error("No personal workspace found — signup trigger should create one");
+  const workspaceId = personal.workspace_id;
+  const [accounts, categories, transactions, entries, budgets, goals, contributions, recurring, debts] = await Promise.all([
+    sb.from("financial_accounts").select("*").eq("workspace_id", workspaceId),
+    sb.from("categories").select("*").eq("workspace_id", workspaceId),
+    sb.from("transactions").select("*").eq("workspace_id", workspaceId).order("occurred_on", { ascending: false }),
+    sb.from("entries").select("*, transactions!inner(workspace_id)").eq("transactions.workspace_id", workspaceId),
+    sb.from("budgets").select("*").eq("workspace_id", workspaceId),
+    sb.from("goals").select("*").eq("workspace_id", workspaceId),
+    sb.from("goal_contributions").select("*"),
+    sb.from("recurring_items").select("*").eq("workspace_id", workspaceId),
+    sb.from("debts").select("*").eq("workspace_id", workspaceId),
+  ]);
+  for (const r of [accounts, categories, transactions, entries, budgets, goals, contributions, recurring, debts]) {
+    if (r.error) throw r.error;
+  }
+  const state = emptyLedger();
+  state.accounts = (accounts.data ?? []).map((a: Record<string, unknown>) => ({
+    id: a.id as string, workspaceId, name: a.name as string,
+    type: a.account_type as LedgerState["accounts"][0]["type"],
+    kind: a.kind as "asset" | "liability", currency: "INR",
+    archivedAt: (a.archived_at as string | null) ?? null,
+  }));
+  state.categories = (categories.data ?? []).map((c: Record<string, unknown>) => ({
+    id: c.id as string, workspaceId, name: c.name as string,
+    kind: c.kind as "income" | "expense", isSystem: Boolean(c.is_system),
+    archivedAt: (c.archived_at as string | null) ?? null,
+  }));
+  state.transactions = (transactions.data ?? []).map((t: Record<string, unknown>) => ({
+    id: t.id as string, workspaceId, type: t.type as LedgerState["transactions"][0]["type"],
+    categoryId: (t.category_id as string | null) ?? null, occurredOn: t.occurred_on as string,
+    description: t.description as string, notes: (t.notes as string) ?? "",
+    status: t.status as "posted" | "reversed",
+    reversalOfId: (t.reversal_of_id as string | null) ?? null,
+    refundOfId: (t.related_transaction_id as string | null) ?? null,
+    transferGroupId: (t.transfer_group_id as string | null) ?? null,
+    idempotencyKey: t.idempotency_key as string, createdBy: t.created_by as string,
+    createdAt: t.created_at as string,
+  }));
+  state.entries = (entries.data ?? []).map((e: Record<string, unknown>) => ({
+    id: e.id as string, transactionId: e.transaction_id as string,
+    accountId: e.account_id as string, amountPaise: Number(e.amount_paise),
+  }));
+  state.budgets = (budgets.data ?? []).map((b: Record<string, unknown>) => ({
+    id: b.id as string, workspaceId, categoryId: b.category_id as string,
+    month: String(b.month).slice(0, 7), limitPaise: Number(b.limit_paise),
+  }));
+  state.goals = (goals.data ?? []).map((g: Record<string, unknown>) => ({
+    id: g.id as string, workspaceId, name: g.name as string,
+    targetPaise: Number(g.target_paise), deadline: (g.deadline as string | null) ?? null,
+    archivedAt: (g.archived_at as string | null) ?? null,
+  }));
+  const goalIds = new Set(state.goals.map((g) => g.id));
+  state.goalContributions = (contributions.data ?? [])
+    .filter((c: Record<string, unknown>) => goalIds.has(c.goal_id as string))
+    .map((c: Record<string, unknown>) => ({
+      id: c.id as string, goalId: c.goal_id as string, amountPaise: Number(c.amount_paise),
+      occurredOn: c.occurred_on as string, note: (c.note as string) ?? "",
+    }));
+  state.recurring = (recurring.data ?? []).map((r: Record<string, unknown>) => ({
+    id: r.id as string, workspaceId, name: r.name as string,
+    kind: r.kind as "bill" | "subscription" | "income", amountPaise: Number(r.amount_paise),
+    categoryId: (r.category_id as string | null) ?? null, accountId: (r.account_id as string | null) ?? null,
+    frequency: r.frequency as "monthly" | "weekly" | "yearly", nextDueOn: r.next_due_on as string,
+    lastPaidOn: (r.last_paid_on as string | null) ?? null, archivedAt: (r.archived_at as string | null) ?? null,
+  }));
+  state.debts = (debts.data ?? []).map((d: Record<string, unknown>) => ({
+    id: d.id as string, workspaceId, name: d.name as string, lender: (d.lender as string) ?? "",
+    principalPaise: Number(d.principal_paise), outstandingPaise: Number(d.outstanding_paise),
+    interestRateBps: Number(d.interest_rate_bps), emiPaise: Number(d.emi_paise),
+    dueDay: Number(d.due_day), archivedAt: (d.archived_at as string | null) ?? null,
+  }));
+  return { workspaceId, state };
+}
+
+export async function rpcPostTransaction(args: {
+  workspaceId: string; type: string; accountId: string; categoryId: string | null;
+  amountPaise: number; occurredOn: string; description: string; idempotencyKey: string;
+  refundOfId?: string | null;
+}) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { error } = await sb.rpc("post_transaction", {
+    p_workspace_id: args.workspaceId, p_type: args.type, p_account_id: args.accountId,
+    p_category_id: args.categoryId, p_amount_paise: args.amountPaise,
+    p_occurred_on: args.occurredOn, p_description: args.description,
+    p_idempotency_key: args.idempotencyKey, p_related_transaction_id: args.refundOfId ?? null,
+  });
+  if (error) throw error;
+}
+export async function rpcPostTransfer(args: {
+  workspaceId: string; fromAccountId: string; toAccountId: string; amountPaise: number;
+  occurredOn: string; description: string; idempotencyKey: string;
+}) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { error } = await sb.rpc("post_transfer", {
+    p_workspace_id: args.workspaceId, p_from_account_id: args.fromAccountId,
+    p_to_account_id: args.toAccountId, p_amount_paise: args.amountPaise,
+    p_occurred_on: args.occurredOn, p_description: args.description,
+    p_idempotency_key: args.idempotencyKey,
+  });
+  if (error) throw error;
+}
+export async function rpcReverseTransaction(args: { workspaceId: string; transactionId: string; reason: string; idempotencyKey: string }) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  void args.workspaceId;
+  const { error } = await sb.rpc("reverse_transaction", {
+    p_transaction_id: args.transactionId,
+    p_reason: args.reason, p_idempotency_key: args.idempotencyKey,
+  });
+  if (error) throw error;
+}
+export async function rpcCreateAccount(args: {
+  workspaceId: string; name: string; type: string; openingPaise: number; idempotencyKey: string;
+}) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { error } = await sb.rpc("create_account_with_opening", {
+    p_workspace_id: args.workspaceId, p_name: args.name, p_account_type: args.type,
+    p_kind: args.type === "credit_card" ? "liability" : "asset",
+    p_opening_balance_paise: args.openingPaise, p_idempotency_key: args.idempotencyKey,
+  });
+  if (error) throw error;
+}
+export async function insertRow(table: string, row: Record<string, unknown>) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { error } = await sb.from(table).insert(row);
+  if (error) throw error;
+}
+export async function updateRow(table: string, id: string, patch: Record<string, unknown>) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { error } = await sb.from(table).update(patch).eq("id", id);
+  if (error) throw error;
+}

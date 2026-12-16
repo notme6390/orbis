@@ -1,0 +1,27 @@
+{
+  "description": "ORBIS \u2014 Your Financial Universe. Monorepo: Orbis Money, Orbis POS, Orbis One.",
+  "devDependencies": {
+    "@types/node": "22.18.6",
+    "typescript": "5.9.3",
+    "vitest": "3.2.4"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "name": "orbis",
+  "private": true,
+  "scripts": {
+    "build": "npm run build -w @orbis/money-app && npm run build -w @orbis/pos-app && npm run build -w @orbis/one-app",
+    "dev:money": "npm run dev -w @orbis/money-app",
+    "dev:one": "npm run dev -w @orbis/one-app",
+    "dev:pos": "npm run dev -w @orbis/pos-app",
+    "lint": "npm run lint -w @orbis/money-app && npm run lint -w @orbis/pos-app && npm run lint -w @orbis/one-app",
+    "test": "vitest run",
+    "typecheck": "npm run typecheck -w @orbis/money-app && npm run typecheck -w @orbis/pos-app && npm run typecheck -w @orbis/one-app"
+  },
+  "version": "0.1.0",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ]
+}

@@ -1,0 +1,1 @@
+{"exports":{".":"./src/index.tsx"},"main":"src/index.tsx","name":"@orbis/ui","peerDependencies":{"react":"19.1.1"},"private":true,"type":"module","types":"src/index.tsx","version":"0.1.0"}

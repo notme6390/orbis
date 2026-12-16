@@ -1,0 +1,10 @@
+@tailwind base; @tailwind components; @tailwind utilities;
+:root { color-scheme: light; } .dark { color-scheme: dark; }
+body { font-family: Inter, "Plus Jakarta Sans", system-ui, sans-serif; }
+:focus-visible { outline: 3px solid #10B981; outline-offset: 2px; border-radius: 6px; }
+input, select, textarea { @apply w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-50; }
+label { @apply block text-xs font-medium text-slate-500 mb-1; }
+.btn { @apply inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-500 disabled:opacity-50; }
+.btn-ghost { @apply inline-flex items-center gap-2 rounded-xl border border-slate-300 px-3 py-2 text-sm font-medium hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800; }
+.chip { @apply rounded-full px-3 py-1 text-xs font-medium; }
+@media print { .no-print { display: none !important; } body { background: white; } }

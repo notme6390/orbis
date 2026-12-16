@@ -1,0 +1,401 @@
+"use client";
+import React, { useEffect, useState } from "react";
+import { formatINR, parseRupees, toCsv } from "@orbis/money";
+import { postOwnerTransfer, type OwnerTransferGroup } from "@orbis/business";
+import {
+  accountBalance, totalBalance, netWorth, monthlyFlows, currentMonthIST, todayIST, uid,
+  prevMonth, nextMonth, emptyLedger, type LedgerState,
+} from "@orbis/personal";
+import { Card, Stat, EmptyState, BarChart } from "@orbis/ui";
+import { Shell, AuthGate, useLocalState, download, signOut, SUPABASE_MODE } from "@/lib/shell";
+import { demoSeed, BIZ_WS, PER_WS, type OneAppState } from "@/lib/seed";
+import * as db from "@/lib/supabase-data";
+
+const VIEWS = [
+  { id: "overview", label: "Consolidated Overview" }, { id: "personal", label: "Personal" },
+  { id: "business", label: "Business" }, { id: "transfers", label: "Owner Transfers" },
+  { id: "history", label: "Unified History" }, { id: "reconcile", label: "Reconciliation" },
+  { id: "settings", label: "Settings" },
+];
+
+export default function App() {
+  return <AuthGate appName="Orbis One">{(user) => <OneApp user={user} />}</AuthGate>;
+}
+
+function OneApp({ user }: { user: { id: string; email: string } }) {
+  const [view, setView] = useState("overview");
+  const [month, setMonth] = useState(currentMonthIST());
+  const [local, setLocal, hydrated] = useLocalState<OneAppState>("orbis-one-demo-v1", demoSeed);
+  const [remote, setRemote] = useState<OneAppState | null>(null);
+  const [bizWs, setBizWs] = useState(BIZ_WS); const [perWs, setPerWs] = useState(PER_WS);
+  const [error, setError] = useState(""); const [notice, setNotice] = useState("");
+  const state = SUPABASE_MODE ? remote : local;
+
+  const reload = async () => {
+    if (!SUPABASE_MODE) return;
+    try {
+      const memberships = await db.loadMemberships();
+      const biz = memberships.find((m) => m.type === "business");
+      const per = memberships.find((m) => m.type === "personal");
+      if (!biz || !per) throw new Error("Orbis One needs both a personal and a business workspace. Create the business in Orbis POS first.");
+      setBizWs(biz.workspaceId); setPerWs(per.workspaceId);
+      const ledger = emptyLedger();
+      for (const wsId of [biz.workspaceId, per.workspaceId]) {
+        const t = await db.fetchWorkspaceLedger(wsId);
+        ledger.accounts.push(...(t.accounts as Record<string, unknown>[]).map((a) => ({
+          id: a.id as string, workspaceId: wsId, name: a.name as string,
+          type: a.account_type as LedgerState["accounts"][0]["type"],
+          kind: a.kind as "asset" | "liability", currency: "INR" as const,
+          archivedAt: (a.archived_at as string | null) ?? null,
+        })));
+        ledger.categories.push(...(t.categories as Record<string, unknown>[]).map((c) => ({
+          id: c.id as string, workspaceId: wsId, name: c.name as string,
+          kind: c.kind as "income" | "expense", isSystem: Boolean(c.is_system),
+          archivedAt: (c.archived_at as string | null) ?? null,
+        })));
+        ledger.transactions.push(...(t.transactions as Record<string, unknown>[]).map((x) => ({
+          id: x.id as string, workspaceId: wsId, type: x.type as LedgerState["transactions"][0]["type"],
+          categoryId: (x.category_id as string | null) ?? null, occurredOn: x.occurred_on as string,
+          description: x.description as string, notes: (x.notes as string) ?? "",
+          status: x.status as "posted" | "reversed",
+          reversalOfId: (x.reversal_of_id as string | null) ?? null,
+          refundOfId: null, transferGroupId: (x.transfer_group_id as string | null) ?? null,
+          idempotencyKey: x.idempotency_key as string, createdBy: x.created_by as string,
+          createdAt: x.created_at as string,
+        })));
+        ledger.entries.push(...(t.entries as Record<string, unknown>[]).map((e) => ({
+          id: e.id as string, transactionId: e.transaction_id as string,
+          accountId: e.account_id as string, amountPaise: Number(e.amount_paise),
+        })));
+      }
+      const groups = (await db.fetchOwnerGroups() as Record<string, unknown>[]).map((g): OwnerTransferGroup => ({
+        id: g.id as string, kind: g.kind as "draw" | "contribution",
+        classification: g.classification as "drawings" | "capital_introduced",
+        actorId: g.actor_id as string,
+        businessWorkspaceId: g.kind === "draw" ? g.source_workspace_id as string : g.destination_workspace_id as string,
+        personalWorkspaceId: g.kind === "draw" ? g.destination_workspace_id as string : g.source_workspace_id as string,
+        businessAccountId: g.kind === "draw" ? g.source_account_id as string : g.destination_account_id as string,
+        personalAccountId: g.kind === "draw" ? g.destination_account_id as string : g.source_account_id as string,
+        amountPaise: Number(g.amount_paise), occurredOn: g.occurred_on as string,
+        status: g.status as "posted" | "reversed",
+        reversalOfGroupId: (g.reversal_of_group_id as string | null) ?? null,
+        idempotencyKey: g.idempotency_key as string, createdAt: g.created_at as string,
+      }));
+      setRemote({ ledger, groups, role: biz.role === "cashier" ? "cashier" : "owner", businessName: biz.name || "Business" });
+    } catch (e) { setError(e instanceof Error ? e.message : "Failed to load Orbis One data"); }
+  };
+  useEffect(() => { void reload(); }, []);
+
+  const run = async (fn: () => Promise<void> | void, ok?: string) => {
+    setError(""); setNotice("");
+    try { await fn(); if (SUPABASE_MODE) await reload(); if (ok) setNotice(ok); }
+    catch (e) { setError(e instanceof Error ? e.message : "Something went wrong"); }
+  };
+  const apply = (next: OneAppState) => { if (!SUPABASE_MODE) setLocal(next); };
+
+  if (!hydrated || !state) return <main className="p-8 text-center text-slate-500">Loading Orbis One…</main>;
+  const isOwner = state.role === "owner";
+  const bizCash = totalBalance(state.ledger, bizWs);
+  const perCash = totalBalance(state.ledger, perWs);
+  const bizFlows = monthlyFlows(state.ledger, bizWs, month);
+  const perFlows = monthlyFlows(state.ledger, perWs, month);
+  const extIn = bizFlows.incomePaise + perFlows.incomePaise;
+  const extOut = bizFlows.expensePaise + perFlows.expensePaise;
+  const views = isOwner ? VIEWS : VIEWS.filter((v) => ["business", "settings"].includes(v.id));
+  const effectiveView = views.some((v) => v.id === view) ? view : "business";
+
+  return (
+    <Shell appName="Orbis One" tagline="Unified Financial Ecosystem" accent="#2563EB" views={views}
+      view={effectiveView} setView={setView} userLabel={`${user.email} (${state.role})`} onSignOut={signOut}>
+      {error && <p className="mb-4 rounded-xl bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950 dark:text-red-200" role="alert">{error}</p>}
+      {notice && <p className="mb-4 rounded-xl bg-emerald-50 p-3 text-sm text-emerald-700 dark:bg-emerald-950 dark:text-emerald-200" role="status">{notice}</p>}
+      <div className="no-print mb-4 flex flex-wrap items-center gap-2 text-sm">
+        <span className="chip bg-slate-200 dark:bg-slate-800">{state.businessName} + Personal</span>
+        <span>Acting role:</span>
+        {(["owner", "cashier"] as const).map((r) => (
+          <button key={r} disabled={SUPABASE_MODE} onClick={() => apply({ ...state, role: r })}
+            className={`chip capitalize ${state.role === r ? "bg-emerald-500 text-slate-900" : "bg-slate-200 dark:bg-slate-800"}`}>{r}</button>
+        ))}
+        {!isOwner && <span className="text-xs font-medium text-red-600">Staff view: personal data, owner transfers and consolidated totals are hidden.</span>}
+        <span className="ml-auto flex items-center gap-1">
+          <button className="btn-ghost" onClick={() => setMonth(prevMonth(month))} aria-label="Previous month">‹</button>
+          <input type="month" aria-label="Month" value={month} onChange={(e) => setMonth(e.target.value)} className="w-40" />
+          <button className="btn-ghost" onClick={() => setMonth(nextMonth(month))} aria-label="Next month">›</button>
+        </span>
+      </div>
+
+      {effectiveView === "overview" && isOwner && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+            <Stat label="Business cash" value={formatINR(bizCash)} />
+            <Stat label="Personal cash" value={formatINR(perCash)} />
+            <Stat label="Combined cash" value={formatINR(bizCash + perCash)} sub="Cash only — not net worth" />
+            <Stat label="Combined net position" value={formatINR(netWorth(state.ledger, bizWs) + netWorth(state.ledger, perWs))} sub="Incl. liabilities" />
+            <Stat label={`External receipts ${month}`} value={formatINR(extIn)} sub="Owner transfers eliminated" tone="pos" />
+            <Stat label={`External outflows ${month}`} value={formatINR(extOut)} tone="neg" />
+            <Stat label="External net" value={formatINR(extIn - extOut)} tone={extIn - extOut >= 0 ? "pos" : "neg"} />
+          </div>
+          <Card><BarChart title="External flows by workspace (owner transfers excluded)" data={[
+            { label: "Business in", value: bizFlows.incomePaise, display: formatINR(bizFlows.incomePaise) },
+            { label: "Business out", value: -bizFlows.expensePaise, display: formatINR(bizFlows.expensePaise) },
+            { label: "Personal in", value: perFlows.incomePaise, display: formatINR(perFlows.incomePaise) },
+            { label: "Personal out", value: -perFlows.expensePaise, display: formatINR(perFlows.expensePaise) },
+          ]} />
+          <p className="mt-2 text-xs text-slate-500">Consolidated view is an analytical convenience, not a statutory statement. An owner draw moves cash between workspaces; it is neither business expense nor personal income (sole-proprietor drawings).</p></Card>
+        </div>
+      )}
+      {effectiveView === "personal" && isOwner && (
+        <WorkspaceSummary state={state} ws={perWs} month={month} title="Personal workspace"
+          note="Full personal module lives in Orbis Money; One shows the summary and transfers." />
+      )}
+      {effectiveView === "business" && (
+        <WorkspaceSummary state={state} ws={bizWs} month={month} title={`${state.businessName} (business)`}
+          note="Billing/checkout lives in Orbis POS (deep-link model); One shows business summary, reports and owner transfers." hideFlows={!isOwner} />
+      )}
+      {effectiveView === "transfers" && isOwner && (
+        <Transfers state={state} bizWs={bizWs} perWs={perWs} user={user} apply={apply} run={run} />
+      )}
+      {effectiveView === "history" && isOwner && (
+        <History state={state} bizWs={bizWs} perWs={perWs} />
+      )}
+      {effectiveView === "reconcile" && isOwner && (
+        <Reconcile state={state} bizWs={bizWs} perWs={perWs} month={month} />
+      )}
+      {effectiveView === "settings" && (
+        <Card>
+          <h2 className="mb-2 font-semibold">Settings & privacy</h2>
+          <p className="text-sm text-slate-500">
+            One account, two workspaces, strict separation. Staff (cashier) can never see personal balances,
+            owner draws, consolidated aggregates or personal exports — enforced by RLS in Supabase mode
+            (owner_transfer_groups requires membership in both workspaces) and by role-gated views here.
+            Classification scope: sole proprietor only (drawings / capital introduced). Partnership/company
+            treatment, owner loans with interest, salary and distributions are out of scope until separately reviewed.
+          </p>
+          {!SUPABASE_MODE && isOwner && <button className="btn-ghost mt-3 border-red-300 text-red-600" onClick={() => {
+            if (window.confirm("Delete all Orbis One demo data in this browser and reseed?")) { localStorage.removeItem("orbis-one-demo-v1"); setLocal(demoSeed()); }
+          }}>Delete demo data & reseed</button>}
+        </Card>
+      )}
+    </Shell>
+  );
+}
+
+function WorkspaceSummary({ state, ws, month, title, note, hideFlows }: {
+  state: OneAppState; ws: string; month: string; title: string; note: string; hideFlows?: boolean;
+}) {
+  const flows = monthlyFlows(state.ledger, ws, month);
+  const accounts = state.ledger.accounts.filter((a) => a.workspaceId === ws);
+  const recent = state.ledger.transactions.filter((t) => t.workspaceId === ws)
+    .sort((a, b) => b.occurredOn.localeCompare(a.occurredOn)).slice(0, 8);
+  return (
+    <div className="space-y-4">
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <Stat label="Cash (assets)" value={formatINR(totalBalance(state.ledger, ws))} />
+        <Stat label="Net position" value={formatINR(netWorth(state.ledger, ws))} />
+        {!hideFlows && <Stat label={`External in ${month}`} value={formatINR(flows.incomePaise)} tone="pos" />}
+        {!hideFlows && <Stat label={`External out ${month}`} value={formatINR(flows.expensePaise)} tone="neg" />}
+      </div>
+      <Card>
+        <h2 className="mb-2 font-semibold">{title} — accounts</h2>
+        <ul className="text-sm">{accounts.map((a) => (
+          <li key={a.id} className="flex justify-between py-1"><span>{a.name} ({a.type})</span>
+            <span className="font-semibold">{formatINR(accountBalance(state.ledger, a.id))}</span></li>))}</ul>
+        <p className="mt-2 text-xs text-slate-500">{note}</p>
+      </Card>
+      <Card>
+        <h2 className="mb-2 font-semibold">Recent activity</h2>
+        {recent.length === 0 ? <EmptyState title="No transactions yet" /> : (
+          <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+            {recent.map((t) => (
+              <li key={t.id} className="flex justify-between py-2 text-sm">
+                <span><span className="chip mr-2 bg-slate-100 dark:bg-slate-800">{t.type}</span>{t.description}
+                  <span className="block text-xs text-slate-500">{t.occurredOn}</span></span>
+                <span className="font-semibold">{formatINR(Math.abs(state.ledger.entries.filter((e) => e.transactionId === t.id).reduce((s, e) => s + e.amountPaise, 0)))}</span>
+              </li>))}
+          </ul>)}
+      </Card>
+    </div>
+  );
+}
+
+function Transfers({ state, bizWs, perWs, user, apply, run }: {
+  state: OneAppState; bizWs: string; perWs: string; user: { id: string };
+  apply: (s: OneAppState) => void; run: (fn: () => Promise<void> | void, ok?: string) => Promise<void>;
+}) {
+  const [kind, setKind] = useState<"draw" | "contribution">("draw");
+  const [amount, setAmount] = useState(""); const [date, setDate] = useState(todayIST());
+  const [bizAcc, setBizAcc] = useState(""); const [perAcc, setPerAcc] = useState("");
+  const bizAccounts = state.ledger.accounts.filter((a) => a.workspaceId === bizWs && !a.archivedAt);
+  const perAccounts = state.ledger.accounts.filter((a) => a.workspaceId === perWs && !a.archivedAt);
+  const submit = (e: React.FormEvent) => {
+    e.preventDefault();
+    void run(async () => {
+      const amountPaise = parseRupees(amount); const key = uid("owner-transfer");
+      const b = bizAcc || bizAccounts[0]?.id; const p = perAcc || perAccounts[0]?.id;
+      if (!b || !p) throw new Error("Both workspaces need an account");
+      if (SUPABASE_MODE) await db.rpcOwnerTransfer({ kind, businessWorkspaceId: bizWs, personalWorkspaceId: perWs, businessAccountId: b, personalAccountId: p, amountPaise, occurredOn: date, idempotencyKey: key });
+      else {
+        const r = postOwnerTransfer(state.ledger, state.groups, {
+          kind, businessWorkspaceId: bizWs, personalWorkspaceId: perWs,
+          businessAccountId: b, personalAccountId: p, amountPaise,
+          occurredOn: date, actorId: user.id, idempotencyKey: key,
+        });
+        apply({ ...state, ledger: r.ledger, groups: r.groups });
+      }
+      setAmount("");
+    }, kind === "draw" ? "Owner draw recorded (drawings — not expense/income)." : "Owner contribution recorded (capital introduced — not revenue/expense).");
+  };
+  const reverse = (group: OwnerTransferGroup) => {
+    const reason = window.prompt("Reversal reason (required; originals are preserved):");
+    if (!reason) return;
+    void run(async () => {
+      if (SUPABASE_MODE) { await db.rpcReverseOwnerTransfer(group.id, reason, uid("rev")); return; }
+      // Demo reversal: post opposite transfer linked to original group.
+      const opposite = group.kind === "draw" ? "contribution" : "draw";
+      const r = postOwnerTransfer(state.ledger, state.groups, {
+        kind: opposite, businessWorkspaceId: bizWs, personalWorkspaceId: perWs,
+        businessAccountId: group.businessAccountId, personalAccountId: group.personalAccountId,
+        amountPaise: group.amountPaise, occurredOn: todayIST(), actorId: user.id,
+        idempotencyKey: uid("rev"),
+      });
+      const groups = r.groups.map((g) => g.id === group.id ? { ...g, status: "reversed" as const }
+        : g.id === r.group.id ? { ...g, reversalOfGroupId: group.id } : g);
+      apply({ ...state, ledger: r.ledger, groups });
+    }, "Owner transfer reversed.");
+  };
+  return (
+    <div className="space-y-4">
+      <Card>
+        <h2 className="mb-3 font-semibold">New owner transfer (owner only, atomic both sides)</h2>
+        <form onSubmit={submit} className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          <div><label htmlFor="ok">Kind</label>
+            <select id="ok" value={kind} onChange={(e) => setKind(e.target.value as typeof kind)}>
+              <option value="draw">Business → Personal (owner draw)</option>
+              <option value="contribution">Personal → Business (contribution)</option>
+            </select></div>
+          <div><label htmlFor="oa">Amount (₹)</label><input id="oa" required inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} /></div>
+          <div><label htmlFor="od">Date</label><input id="od" type="date" required value={date} onChange={(e) => setDate(e.target.value)} /></div>
+          <div><label htmlFor="ob">Business account</label>
+            <select id="ob" value={bizAcc} onChange={(e) => setBizAcc(e.target.value)}>
+              <option value="">Default: {bizAccounts[0]?.name ?? "none"}</option>
+              {bizAccounts.map((a) => <option key={a.id} value={a.id}>{a.name} ({formatINR(accountBalance(state.ledger, a.id))})</option>)}
+            </select></div>
+          <div><label htmlFor="op">Personal account</label>
+            <select id="op" value={perAcc} onChange={(e) => setPerAcc(e.target.value)}>
+              <option value="">Default: {perAccounts[0]?.name ?? "none"}</option>
+              {perAccounts.map((a) => <option key={a.id} value={a.id}>{a.name} ({formatINR(accountBalance(state.ledger, a.id))})</option>)}
+            </select></div>
+          <div className="flex items-end"><button className="btn w-full justify-center">Post {kind}</button></div>
+        </form>
+        <p className="mt-2 text-xs text-slate-500">Recorded movement only — this does not move bank funds. Both sides post together or not at all; duplicate submissions post once.</p>
+      </Card>
+      <Card>
+        <h2 className="mb-2 font-semibold">Transfer history</h2>
+        {state.groups.length === 0 ? <EmptyState title="No owner transfers yet" /> : (
+          <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+            {[...state.groups].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map((g) => (
+              <li key={g.id} className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm">
+                <span><span className="chip mr-2 bg-slate-100 dark:bg-slate-800">{g.kind}</span>
+                  {g.classification.replace("_", " ")} · {g.occurredOn}
+                  <span className="block text-xs text-slate-500">{g.status}{g.reversalOfGroupId ? " · reversal of earlier group" : ""}</span></span>
+                <span className="flex items-center gap-2"><span className="font-semibold">{formatINR(g.amountPaise)}</span>
+                  {g.status === "posted" && !g.reversalOfGroupId && <button className="btn-ghost" onClick={() => reverse(g)}>Reverse</button>}</span>
+              </li>))}
+          </ul>)}
+      </Card>
+    </div>
+  );
+}
+
+function History({ state, bizWs, perWs }: { state: OneAppState; bizWs: string; perWs: string }) {
+  const [wsFilter, setWsFilter] = useState("all"); const [search, setSearch] = useState("");
+  const list = state.ledger.transactions
+    .filter((t) => wsFilter === "all" || t.workspaceId === wsFilter)
+    .filter((t) => !search || t.description.toLowerCase().includes(search.toLowerCase()))
+    .sort((a, b) => b.occurredOn.localeCompare(a.occurredOn) || b.createdAt.localeCompare(a.createdAt));
+  const exportCsv = () => {
+    const rows: (string | number)[][] = [["date", "workspace", "type", "description", "amount_paise", "status"]];
+    for (const t of list) {
+      const amt = state.ledger.entries.filter((e) => e.transactionId === t.id).reduce((s, e) => s + e.amountPaise, 0);
+      rows.push([t.occurredOn, t.workspaceId === bizWs ? "business" : "personal", t.type, t.description, amt, t.status]);
+    }
+    download("orbis-one-history.csv", toCsv(rows), "text/csv");
+  };
+  return (
+    <Card>
+      <div className="mb-3 grid gap-3 sm:grid-cols-3">
+        <div><label htmlFor="hw">Workspace</label>
+          <select id="hw" value={wsFilter} onChange={(e) => setWsFilter(e.target.value)}>
+            <option value="all">Both</option><option value={bizWs}>Business</option><option value={perWs}>Personal</option>
+          </select></div>
+        <div><label htmlFor="hs">Search</label><input id="hs" value={search} onChange={(e) => setSearch(e.target.value)} /></div>
+        <div className="flex items-end"><button className="btn w-full justify-center" onClick={exportCsv}>Export CSV</button></div>
+      </div>
+      {list.length === 0 ? <EmptyState title="No transactions match" /> : (
+        <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+          {list.slice(0, 100).map((t) => (
+            <li key={t.id} className="flex justify-between py-2 text-sm">
+              <span><span className={`chip mr-2 ${t.workspaceId === bizWs ? "bg-amber-100 text-amber-900" : "bg-emerald-100 text-emerald-900"}`}>
+                {t.workspaceId === bizWs ? "Business" : "Personal"}</span>
+                <span className="chip mr-2 bg-slate-100 dark:bg-slate-800">{t.type}</span>{t.description}
+                <span className="block text-xs text-slate-500">{t.occurredOn}{t.status === "reversed" ? " · reversed" : ""}</span></span>
+              <span className="font-semibold">{formatINR(state.ledger.entries.filter((e) => e.transactionId === t.id).reduce((s, e) => s + e.amountPaise, 0), { sign: true })}</span>
+            </li>))}
+        </ul>)}
+      <p className="mt-2 text-xs text-slate-500">Export contains only workspaces you may access. Staff exports contain zero personal rows.</p>
+    </Card>
+  );
+}
+
+function Reconcile({ state, bizWs, perWs, month }: { state: OneAppState; bizWs: string; perWs: string; month: string }) {
+  const check = (ws: string) => {
+    const opening = state.ledger.transactions.filter((t) => t.workspaceId === ws && t.type === "opening")
+      .reduce((s, t) => s + state.ledger.entries.filter((e) => e.transactionId === t.id).reduce((x, e) => x + e.amountPaise, 0), 0);
+    const flows = monthlyFlows(state.ledger, ws, month);
+    const ownerNet = state.ledger.transactions
+      .filter((t) => t.workspaceId === ws && t.type.startsWith("owner_") && t.occurredOn.startsWith(month))
+      .reduce((s, t) => s + state.ledger.entries.filter((e) => e.transactionId === t.id).reduce((x, e) => x + e.amountPaise, 0), 0);
+    const closing = totalBalance(state.ledger, ws) + state.ledger.accounts
+      .filter((a) => a.workspaceId === ws && a.kind === "liability")
+      .reduce((s, a) => s + accountBalance(state.ledger, a.id), 0);
+    return { opening, flows, ownerNet, closing };
+  };
+  const biz = check(bizWs); const per = check(perWs);
+  const orphanGroups = state.groups.filter((g) => g.status === "posted"
+    && state.ledger.transactions.filter((t) => t.transferGroupId === g.id).length !== 2);
+  const rows = [
+    { label: "Business", ...biz }, { label: "Personal", ...per },
+  ];
+  return (
+    <div className="space-y-4">
+      <Card>
+        <h2 className="mb-2 font-semibold">Reconciliation — {month}</h2>
+        <p className="mb-3 text-sm text-slate-500">Identity: opening + external receipts − external outflows ± owner transfers = closing (all-time opening shown; monthly flows for {month}). Consolidated, the owner-transfer term cancels to zero — that cancellation is the elimination check.</p>
+        <div className="overflow-x-auto"><table className="w-full text-sm">
+          <thead><tr className="text-left text-slate-500"><th className="py-1">Workspace</th><th>Opening (all-time)</th><th>External in</th><th>External out</th><th>Owner transfers net</th><th>Closing net position</th></tr></thead>
+          <tbody>{rows.map((r) => (
+            <tr key={r.label} className="border-t border-slate-100 dark:border-slate-800">
+              <td className="py-1 font-medium">{r.label}</td><td>{formatINR(r.opening)}</td>
+              <td>{formatINR(r.flows.incomePaise)}</td><td>{formatINR(r.flows.expensePaise)}</td>
+              <td>{formatINR(r.ownerNet, { sign: true })}</td><td className="font-semibold">{formatINR(r.closing)}</td></tr>))}
+            <tr className="border-t-2 border-slate-300 font-semibold dark:border-slate-700">
+              <td className="py-1">Consolidated</td><td>{formatINR(biz.opening + per.opening)}</td>
+              <td>{formatINR(biz.flows.incomePaise + per.flows.incomePaise)}</td>
+              <td>{formatINR(biz.flows.expensePaise + per.flows.expensePaise)}</td>
+              <td>{formatINR(biz.ownerNet + per.ownerNet, { sign: true })}</td>
+              <td>{formatINR(biz.closing + per.closing)}</td></tr>
+          </tbody></table></div>
+        <p className="mt-2 text-sm">{biz.ownerNet + per.ownerNet === 0
+          ? "✓ Owner transfers eliminate in consolidation for this month."
+          : "⚠ Owner-transfer net is non-zero — check for a half-posted or cross-month transfer."}</p>
+      </Card>
+      <Card>
+        <h2 className="mb-2 font-semibold">Link integrity</h2>
+        {orphanGroups.length === 0
+          ? <p className="text-sm">✓ Every posted owner-transfer group has exactly two transaction headers.</p>
+          : <p className="text-sm text-red-600">⚠ {orphanGroups.length} group(s) without exactly two headers — defect to investigate, never auto-fixed.</p>}
+        <p className="mt-1 text-xs text-slate-500">In Supabase mode this check runs against RLS-scoped rows; the RPC guarantees atomicity, this view verifies it.</p>
+      </Card>
+    </div>
+  );
+}

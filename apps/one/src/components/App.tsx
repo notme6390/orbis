@@ -1,13 +1,13 @@
 "use client";
 import React, { useEffect, useState } from "react";
 import { formatINR, parseRupees, toCsv } from "@orbis/money";
-import { postOwnerTransfer, type OwnerTransferGroup } from "@orbis/business";
+import { postOwnerTransfer, type OwnerTransferGroup, type Role } from "@orbis/business";
 import {
-  accountBalance, totalBalance, netWorth, monthlyFlows, currentMonthIST, todayIST, uid,
+  accountBalance, totalBalance, netWorth, monthlyFlows, currentMonthIST, todayIST,
   prevMonth, nextMonth, emptyLedger, type LedgerState,
 } from "@orbis/personal";
 import { Card, Stat, EmptyState, BarChart } from "@orbis/ui";
-import { Shell, AuthGate, useLocalState, download, signOut, SUPABASE_MODE } from "@/lib/shell";
+import { Shell, AuthGate, useLocalState, useFormIdempotencyKey, usePromptIdempotencyKeys, download, signOut, SUPABASE_MODE } from "@/lib/shell";
 import { demoSeed, BIZ_WS, PER_WS, type OneAppState } from "@/lib/seed";
 import * as db from "@/lib/supabase-data";
 
@@ -40,6 +40,10 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
       if (!biz || !per) throw new Error("Orbis One needs both a personal and a business workspace. Create the business in Orbis POS first.");
       setBizWs(biz.workspaceId); setPerWs(per.workspaceId);
       const ledger = emptyLedger();
+      ledger.workspaces = [
+        { id: biz.workspaceId, type: "business", name: biz.name || "Business", timezone: biz.timezone, archivedAt: biz.archivedAt },
+        { id: per.workspaceId, type: "personal", name: per.name || "Personal", timezone: per.timezone, archivedAt: per.archivedAt },
+      ];
       for (const wsId of [biz.workspaceId, per.workspaceId]) {
         const t = await db.fetchWorkspaceLedger(wsId);
         ledger.accounts.push(...(t.accounts as Record<string, unknown>[]).map((a) => ({
@@ -81,7 +85,11 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
         reversalOfGroupId: (g.reversal_of_group_id as string | null) ?? null,
         idempotencyKey: g.idempotency_key as string, createdAt: g.created_at as string,
       }));
-      setRemote({ ledger, groups, role: biz.role === "cashier" ? "cashier" : "owner", businessName: biz.name || "Business" });
+      // Preserve the real role (Decision 04): only an actual owner gets the
+      // owner views; admin/manager/cashier are staff here.
+      const safeRole: Role = (["owner", "admin", "manager", "cashier"] as const)
+        .includes(biz.role as Role) ? biz.role as Role : "cashier";
+      setRemote({ ledger, groups, role: safeRole, businessName: biz.name || "Business" });
     } catch (e) { setError(e instanceof Error ? e.message : "Failed to load Orbis One data"); }
   };
   useEffect(() => { void reload(); }, []);
@@ -185,13 +193,15 @@ function WorkspaceSummary({ state, ws, month, title, note, hideFlows }: {
 }) {
   const flows = monthlyFlows(state.ledger, ws, month);
   const accounts = state.ledger.accounts.filter((a) => a.workspaceId === ws);
+  // Decision 04: staff (admin/manager/cashier) never see owner-draw rows.
   const recent = state.ledger.transactions.filter((t) => t.workspaceId === ws)
+    .filter((t) => !hideFlows || !t.type.startsWith("owner_"))
     .sort((a, b) => b.occurredOn.localeCompare(a.occurredOn)).slice(0, 8);
   return (
     <div className="space-y-4">
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <Stat label="Cash (assets)" value={formatINR(totalBalance(state.ledger, ws))} />
-        <Stat label="Net position" value={formatINR(netWorth(state.ledger, ws))} />
+        {!hideFlows && <Stat label="Cash (assets)" value={formatINR(totalBalance(state.ledger, ws))} />}
+        {!hideFlows && <Stat label="Net position" value={formatINR(netWorth(state.ledger, ws))} />}
         {!hideFlows && <Stat label={`External in ${month}`} value={formatINR(flows.incomePaise)} tone="pos" />}
         {!hideFlows && <Stat label={`External out ${month}`} value={formatINR(flows.expensePaise)} tone="neg" />}
       </div>
@@ -199,7 +209,7 @@ function WorkspaceSummary({ state, ws, month, title, note, hideFlows }: {
         <h2 className="mb-2 font-semibold">{title} — accounts</h2>
         <ul className="text-sm">{accounts.map((a) => (
           <li key={a.id} className="flex justify-between py-1"><span>{a.name} ({a.type})</span>
-            <span className="font-semibold">{formatINR(accountBalance(state.ledger, a.id))}</span></li>))}</ul>
+            {!hideFlows && <span className="font-semibold">{formatINR(accountBalance(state.ledger, a.id))}</span>}</li>))}</ul>
         <p className="mt-2 text-xs text-slate-500">{note}</p>
       </Card>
       <Card>
@@ -227,10 +237,13 @@ function Transfers({ state, bizWs, perWs, user, apply, run }: {
   const [bizAcc, setBizAcc] = useState(""); const [perAcc, setPerAcc] = useState("");
   const bizAccounts = state.ledger.accounts.filter((a) => a.workspaceId === bizWs && !a.archivedAt);
   const perAccounts = state.ledger.accounts.filter((a) => a.workspaceId === perWs && !a.archivedAt);
+  const formKey = useFormIdempotencyKey("owner-transfer",
+    JSON.stringify([kind, amount, date, bizAcc, perAcc]));
+  const promptKey = usePromptIdempotencyKeys();
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
     void run(async () => {
-      const amountPaise = parseRupees(amount); const key = uid("owner-transfer");
+      const amountPaise = parseRupees(amount); const key = formKey;
       const b = bizAcc || bizAccounts[0]?.id; const p = perAcc || perAccounts[0]?.id;
       if (!b || !p) throw new Error("Both workspaces need an account");
       if (SUPABASE_MODE) await db.rpcOwnerTransfer({ kind, businessWorkspaceId: bizWs, personalWorkspaceId: perWs, businessAccountId: b, personalAccountId: p, amountPaise, occurredOn: date, idempotencyKey: key });
@@ -239,6 +252,7 @@ function Transfers({ state, bizWs, perWs, user, apply, run }: {
           kind, businessWorkspaceId: bizWs, personalWorkspaceId: perWs,
           businessAccountId: b, personalAccountId: p, amountPaise,
           occurredOn: date, actorId: user.id, idempotencyKey: key,
+          actorRole: state.role,
         });
         apply({ ...state, ledger: r.ledger, groups: r.groups });
       }
@@ -249,14 +263,15 @@ function Transfers({ state, bizWs, perWs, user, apply, run }: {
     const reason = window.prompt("Reversal reason (required; originals are preserved):");
     if (!reason) return;
     void run(async () => {
-      if (SUPABASE_MODE) { await db.rpcReverseOwnerTransfer(group.id, reason, uid("rev")); return; }
+      if (SUPABASE_MODE) { await db.rpcReverseOwnerTransfer(group.id, reason, promptKey("rev", `owner-rev:${group.id}`, reason)); return; }
       // Demo reversal: post opposite transfer linked to original group.
       const opposite = group.kind === "draw" ? "contribution" : "draw";
       const r = postOwnerTransfer(state.ledger, state.groups, {
         kind: opposite, businessWorkspaceId: bizWs, personalWorkspaceId: perWs,
         businessAccountId: group.businessAccountId, personalAccountId: group.personalAccountId,
         amountPaise: group.amountPaise, occurredOn: todayIST(), actorId: user.id,
-        idempotencyKey: uid("rev"),
+        idempotencyKey: promptKey("rev", `owner-rev:${group.id}`, reason),
+        actorRole: state.role,
       });
       const groups = r.groups.map((g) => g.id === group.id ? { ...g, status: "reversed" as const }
         : g.id === r.group.id ? { ...g, reversalOfGroupId: group.id } : g);

@@ -78,3 +78,40 @@ Internal packages: `@orbis/money|personal|business|ui|db` 0.1.0
 **No PDF library and no PWA library** — verified: PDF is browser
 print-to-PDF; PWA is a hand-written `public/sw.js` service worker +
 `manifest.webmanifest` + `icon.svg` per app. No other runtime dependencies.
+
+## PM Directive 004 update (2026-12-17)
+
+### React / Next advisory research (sources)
+- Next.js **15.5.31** (installed, Maintenance LTS) is the 15 Dec 2026
+  security release fixing eight advisories (six high, two medium); no
+  published advisory against 15.5.31 found as of 17 Dec 2026.
+  Sources: https://kyconnects.com/blog/nextjs-vulnerabilities-2026-react2shell-image-optimization ,
+  https://appinspected.com/guides/nextjs-react2shell-check ,
+  https://dev.to/eric_culus/nextjs-1652-and-15531-the-december-fixes-and-auth-in-middleware-4d4d
+- React2Shell CVE-2025-55182 (CVSS 10.0) affected the
+  **react-server-dom-*** packages at 19.0/19.1.0/19.1.1/19.2.0, first fixed
+  19.0.1/19.1.2/19.2.1; later RSC DoS advisories fixed at React 19.1.10 /
+  Next 15.5.28+. Next.js bundles its own RSC runtime — updating `next`
+  brings the fix; this repo has **no react-server-dom-* packages** in
+  package-lock (verified grep count 0), and next 15.5.31 > 15.5.28.
+  Sources: https://vercel.com/changelog/cve-2025-55182 ,
+  https://www.sentilio.io/vulnerabilities/react-server-components-dos-cve-2026-23864 ,
+  https://tipstosecure.com/cve-watch-cve-2025-55182-react-server-components/
+- Installed react/react-dom **19.1.1** are the client packages matching
+  Next 15.5.31's bundled react-dom 19.1.1 (`npm ls` verified).
+
+### React upgrade test (2026-12-17, actual)
+- Tried react/react-dom **19.1.10** and **19.1.2** in all three apps
+  (Next peer allows ^19.0.0): unit tests 44/44, typecheck and lint pass,
+  but **build FAILS** both times prerendering /404//500:
+  `TypeError: Cannot read properties of null (reading 'useContext')` —
+  Next's bundled React mismatch. Upgrade **reverted**; `npm ci` restored
+  19.1.1 and build passes again. Conclusion: keep pin until a Next release
+  bundles a newer React; the RSC fix is already in next 15.5.31, so this
+  is not an open React2Shell exposure. Re-check on every Next update.
+
+### npm audit via CI
+`.github/workflows/ci.yml` now runs `npm audit` (full report in logs) and
+`npm audit --audit-level=high` (CI fails on high/critical; low/moderate
+visible but non-blocking). Local audit remains policy-blocked (403, not a
+pass) until the first CI run on audit-fixes-full records a real result.

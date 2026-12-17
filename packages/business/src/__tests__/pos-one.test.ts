@@ -48,6 +48,18 @@ describe("Orbis POS acceptance fixture", () => {
     expect(dailySales(r1.pos, "ws_business", "2026-12-15").grossPaise).toBe(34650);
   });
 
+  it("blank tendered (null) cash checkout = exact total, zero change", () => {
+    const { pos, ledger, bizAccId, productId } = posFixture();
+    const r = checkout(pos, ledger, {
+      workspaceId: "ws_business", lines: [{ productId, quantity: 1 }], discountPaise: 2000,
+      orderType: "dine_in", paymentMethod: "cash", tenderedPaise: null,
+      businessDate: "2026-12-15", actorId: "owner", role: "owner",
+      idempotencyKey: "ck-exact", ledgerAccountId: bizAccId,
+    });
+    expect(r.pos.payments[0].tenderedPaise).toBe(34650);
+    expect(r.pos.payments[0].changePaise).toBe(0);
+  });
+
   it("cashier discount cap 10%; refund owner-only and restores stock/ledger", () => {
     const { pos, ledger, bizAccId, productId } = posFixture();
     expect(() => checkout(pos, ledger, {

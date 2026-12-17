@@ -573,16 +573,18 @@ export function dashboardMetrics(state: LedgerState, workspaceId: string, month:
   };
 }
 
+export const UNCATEGORISED = "__uncategorised__";
 export function categorySpending(state: LedgerState, workspaceId: string, month: string): { categoryId: string; spentPaise: Paise }[] {
   const map = new Map<string, number>();
   const txnById = new Map(state.transactions.map((t) => [t.id, t]));
   for (const e of state.entries) {
     const t = txnById.get(e.transactionId);
-    if (!t || t.workspaceId !== workspaceId || monthOf(t.occurredOn) !== month || !t.categoryId) continue;
-    if (t.type === "debt_payment") { if (e.amountPaise < 0) map.set(t.categoryId, (map.get(t.categoryId) ?? 0) + (t.interestPaise ?? 0)); }
-    else if (t.type === "expense" || t.type === "business_expense") map.set(t.categoryId, (map.get(t.categoryId) ?? 0) - e.amountPaise);
-    else if (t.type === "refund") map.set(t.categoryId, (map.get(t.categoryId) ?? 0) - e.amountPaise);
-    else if (t.type === "reversal") map.set(t.categoryId, (map.get(t.categoryId) ?? 0) - e.amountPaise);
+    if (!t || t.workspaceId !== workspaceId || monthOf(t.occurredOn) !== month) continue;
+    const catId = t.categoryId ?? UNCATEGORISED;
+    if (t.type === "debt_payment") { if (e.amountPaise < 0) map.set(catId, (map.get(catId) ?? 0) + (t.interestPaise ?? 0)); }
+    else if (t.type === "expense" || t.type === "business_expense") map.set(catId, (map.get(catId) ?? 0) - e.amountPaise);
+    else if (t.type === "refund") map.set(catId, (map.get(catId) ?? 0) - e.amountPaise);
+    else if (t.type === "reversal") map.set(catId, (map.get(catId) ?? 0) - e.amountPaise);
   }
   return [...map.entries()].map(([categoryId, spentPaise]) => ({ categoryId, spentPaise }))
     .filter((x) => x.spentPaise !== 0).sort((a, b) => b.spentPaise - a.spentPaise);
@@ -611,7 +613,7 @@ export function insights(state: LedgerState, workspaceId: string, month: string)
   const prev = prevMonth(month);
   const prevFlows = monthlyFlows(state, workspaceId, prev);
   const spending = categorySpending(state, workspaceId, month);
-  const catName = (id: string) => state.categories.find((c) => c.id === id)?.name ?? "Category";
+  const catName = (id: string) => id === UNCATEGORISED ? "Uncategorised" : state.categories.find((c) => c.id === id)?.name ?? "Category";
   if (spending.length && flows.expensePaise > 0) {
     const top = spending[0];
     out.push(`Top spending category this month: ${catName(top.categoryId)} at ${Math.round((top.spentPaise / flows.expensePaise) * 100)}% of expenses.`);

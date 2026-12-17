@@ -1,25 +1,90 @@
 "use client";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { OrbitLogo } from "@orbis/ui";
 import { supabaseBrowserClient, isSupabaseConfigured } from "@orbis/db";
 import { Moon, Sun, LogOut, WifiOff } from "lucide-react";
 
 export const SUPABASE_MODE = isSupabaseConfigured();
 
+/**
+ * Demo state persisted to localStorage with multi-tab sync (Decision 06.10):
+ * a `storage` event from another tab reloads the value here, so a stale tab
+ * no longer silently overwrites newer demo data (last-write-wins only within
+ * the same instant; financial demo actions re-read the synced state).
+ */
 export function useLocalState<T>(key: string, seed: () => T): [T, React.Dispatch<React.SetStateAction<T>>, boolean] {
   const [value, setValue] = useState<T>(seed);
   const [hydrated, setHydrated] = useState(false);
+  const lastRaw = useRef<string | null>(null);
   useEffect(() => {
     try {
       const raw = localStorage.getItem(key);
-      if (raw) setValue(JSON.parse(raw) as T);
+      if (raw) { lastRaw.current = raw; setValue(JSON.parse(raw) as T); }
     } catch { /* corrupted local data: keep seed */ }
     setHydrated(true);
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== key || e.newValue === null || e.newValue === lastRaw.current) return;
+      try {
+        lastRaw.current = e.newValue;
+        setValue(JSON.parse(e.newValue) as T);
+      } catch { /* corrupted write from another tab: keep current state */ }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
   }, [key]);
   useEffect(() => {
-    if (hydrated) { try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* storage full */ } }
+    if (!hydrated) return;
+    try {
+      const raw = JSON.stringify(value);
+      if (raw !== lastRaw.current) {
+        // Version check: if another tab wrote since our last sync, adopt its
+        // value instead of clobbering it with a stale-based state.
+        const stored = localStorage.getItem(key);
+        if (stored !== null && lastRaw.current !== null && stored !== lastRaw.current && stored !== raw) {
+          lastRaw.current = stored;
+          setValue(JSON.parse(stored) as T);
+          return;
+        }
+        lastRaw.current = raw;
+        localStorage.setItem(key, raw);
+      }
+    } catch { /* storage full */ }
   }, [key, value, hydrated]);
   return [value, setValue, hydrated];
+}
+
+function newIdempotencyKey(prefix: string): string {
+  const rand = typeof crypto !== "undefined" && "randomUUID" in crypto
+    ? crypto.randomUUID() : Math.random().toString(36).slice(2) + Date.now().toString(36);
+  return `${prefix}-${rand}`;
+}
+
+/**
+ * Stable idempotency key for a financial form (Decision 06.5): the key is
+ * bound to the form payload fingerprint, so retrying the same submission
+ * (double-click, network retry) reuses the key and posts once, while any
+ * field change mints a fresh key for the new intent.
+ */
+export function useFormIdempotencyKey(prefix: string, payloadFingerprint: string): string {
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  return useMemo(() => newIdempotencyKey(prefix), [prefix, payloadFingerprint]);
+}
+
+/**
+ * Stable keys for prompt-driven financial actions (refund/reverse/repay):
+ * same scope + same payload reuses the key across retries; a changed amount
+ * or reason mints a new one.
+ */
+export function usePromptIdempotencyKeys(): (prefix: string, scope: string, payload: string) => string {
+  const cache = useRef(new Map<string, { payload: string; key: string }>());
+  return (prefix, scope, payload) => {
+    const cacheKey = `${prefix}:${scope}`;
+    const hit = cache.current.get(cacheKey);
+    if (hit && hit.payload === payload) return hit.key;
+    const key = newIdempotencyKey(prefix);
+    cache.current.set(cacheKey, { payload, key });
+    return key;
+  };
 }
 
 export function download(filename: string, content: string, type = "text/plain") {

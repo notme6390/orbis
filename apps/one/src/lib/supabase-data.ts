@@ -11,12 +11,16 @@ export async function loadMemberships() {
   const { data: userData } = await sb.auth.getUser();
   if (!userData.user) throw new Error("Not signed in");
   const { data, error } = await sb.from("workspace_memberships")
-    .select("workspace_id, role, workspaces!inner(id,type,name)")
+    .select("workspace_id, role, workspaces!inner(id,type,name,timezone,archived_at)")
     .eq("user_id", userData.user.id);
   if (error) throw error;
-  return (data ?? []).map((m: { workspace_id: string; role: string; workspaces: { type: string; name: string } | { type: string; name: string }[] }) => {
+  type WsRow = { type: string; name: string; timezone: string | null; archived_at: string | null };
+  return (data ?? []).map((m: { workspace_id: string; role: string; workspaces: WsRow | WsRow[] }) => {
     const w = Array.isArray(m.workspaces) ? m.workspaces[0] : m.workspaces;
-    return { workspaceId: m.workspace_id, role: m.role, type: w?.type ?? "", name: w?.name ?? "" };
+    return {
+      workspaceId: m.workspace_id, role: m.role, type: w?.type ?? "", name: w?.name ?? "",
+      timezone: w?.timezone ?? "Asia/Kolkata", archivedAt: w?.archived_at ?? null,
+    };
   });
 }
 export async function fetchWorkspaceLedger(workspaceId: string) {

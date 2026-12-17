@@ -1,4 +1,4 @@
-import type { OwnerTransferGroup } from "@orbis/business";
+import type { OwnerTransferGroup, Role } from "@orbis/business";
 import { postOwnerTransfer } from "@orbis/business";
 import {
   emptyLedger, seedCategories, createAccountWithOpening, postTransaction,
@@ -9,7 +9,7 @@ export const BIZ_WS = "ws_business_demo";
 export const PER_WS = "ws_personal_demo";
 export interface OneAppState {
   ledger: LedgerState; groups: OwnerTransferGroup[];
-  role: "owner" | "cashier"; businessName: string;
+  role: Role; businessName: string;
 }
 
 /** Fictional demo: business + personal workspaces of one sole proprietor. */
@@ -18,6 +18,10 @@ export function demoSeed(): OneAppState {
   const d = (day: number) => `${month}-${String(Math.min(day, 28)).padStart(2, "0")}`;
   let ledger = seedCategories(emptyLedger(), BIZ_WS);
   ledger = seedCategories(ledger, PER_WS);
+  ledger.workspaces = [
+    { id: BIZ_WS, type: "business", name: "Demo Café (fictional)", timezone: "Asia/Kolkata", archivedAt: null },
+    { id: PER_WS, type: "personal", name: "Personal (demo)", timezone: "Asia/Kolkata", archivedAt: null },
+  ];
   const cat = (ws: string, name: string) => ledger.categories.find((c) => c.workspaceId === ws && c.name === name)!.id;
   const biz = createAccountWithOpening(ledger, { workspaceId: BIZ_WS, name: "Business Bank", type: "bank", openingPaise: 8000000, openingOn: d(1), actorId: "demo-owner", idempotencyKey: "one-biz-open" });
   ledger = biz.state;

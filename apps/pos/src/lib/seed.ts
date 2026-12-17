@@ -1,14 +1,15 @@
-import type { PosState } from "@orbis/business";
+import type { PosState, Role } from "@orbis/business";
 import {
   emptyLedger, seedCategories, createAccountWithOpening, uid, type LedgerState,
 } from "@orbis/personal";
 
 export const BIZ_WS = "ws_business_demo";
-export interface PosAppState { pos: PosState; ledger: LedgerState; role: "owner" | "cashier"; }
+export interface PosAppState { pos: PosState; ledger: LedgerState; role: Role; }
 
 /** Fictional demo café — labelled in UI. */
 export function demoSeed(): PosAppState {
   let ledger = seedCategories(emptyLedger(), BIZ_WS);
+  ledger.workspaces = [{ id: BIZ_WS, type: "business", name: "Demo Café (fictional)", timezone: "Asia/Kolkata", archivedAt: null }];
   const cash = createAccountWithOpening(ledger, { workspaceId: BIZ_WS, name: "Business Cash", type: "cash", openingPaise: 500000, openingOn: "2026-12-01", actorId: "demo-owner", idempotencyKey: "pos-seed-cash" });
   ledger = cash.state;
   const bank = createAccountWithOpening(ledger, { workspaceId: BIZ_WS, name: "Business Bank / UPI", type: "bank", openingPaise: 12500000, openingOn: "2026-12-01", actorId: "demo-owner", idempotencyKey: "pos-seed-bank" });
@@ -39,7 +40,7 @@ export function demoSeed(): PosAppState {
     ],
     orders: [], payments: [], invoices: [],
     suppliers: [{ id: uid("sup"), workspaceId: BIZ_WS, name: "Demo Dairy Supplier", phone: "", archivedAt: null }],
-    held: [], nextInvoiceSeq: 1,
+    held: [], nextInvoiceSeq: 1, inventoryAdjustments: [],
   };
   return { pos, ledger, role: "owner" };
 }

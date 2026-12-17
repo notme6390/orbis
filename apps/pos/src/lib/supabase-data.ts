@@ -5,25 +5,43 @@ import { supabaseBrowserClient } from "@orbis/db";
  * Checkout goes through pos_checkout (DB-side prices, serialized invoice
  * numbers, ledger posting). NOT live-tested here — no project provisioned.
  */
-export async function loadBusinessWorkspace(): Promise<{ workspaceId: string; role: string }> {
+export async function loadBusinessWorkspace(): Promise<{
+  workspaceId: string; role: string; timezone: string; archivedAt: string | null;
+}> {
   const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
   const { data: userData } = await sb.auth.getUser();
   if (!userData.user) throw new Error("Not signed in");
   const { data, error } = await sb.from("workspace_memberships")
-    .select("workspace_id, role, workspaces!inner(type)")
+    .select("workspace_id, role, workspaces!inner(type,timezone,archived_at)")
     .eq("user_id", userData.user.id);
   if (error) throw error;
-  const biz = (data ?? []).find((m: { workspaces: { type: string } | { type: string }[] }) => {
+  type WsRow = { type: string; timezone: string | null; archived_at: string | null };
+  const biz = (data ?? []).find((m: { workspaces: WsRow | WsRow[] }) => {
     const w = Array.isArray(m.workspaces) ? m.workspaces[0] : m.workspaces;
     return w?.type === "business";
-  }) as { workspace_id: string; role: string } | undefined;
+  }) as { workspace_id: string; role: string; workspaces: WsRow | WsRow[] } | undefined;
   if (!biz) {
     // First run: create business workspace via RPC (owner becomes member).
-    const { data: wsId, error: cErr } = await sb.rpc("create_workspace", { p_type: "business", p_name: "My Business" });
+    // Stable per-user idempotency key (Decision 06.4/06.5): a retry after a
+    // network failure replays the same workspace instead of creating another.
+    const storageKey = `orbis-create-business-${userData.user.id}`;
+    let key = localStorage.getItem(storageKey);
+    if (!key) {
+      key = `create-business-${crypto.randomUUID()}`;
+      localStorage.setItem(storageKey, key);
+    }
+    const { data: wsId, error: cErr } = await sb.rpc("create_workspace", {
+      p_type: "business", p_name: "My Business", p_idempotency_key: key,
+      p_timezone: "Asia/Kolkata",
+    });
     if (cErr) throw cErr;
-    return { workspaceId: wsId as string, role: "owner" };
+    return { workspaceId: wsId as string, role: "owner", timezone: "Asia/Kolkata", archivedAt: null };
   }
-  return { workspaceId: biz.workspace_id, role: biz.role };
+  const w = Array.isArray(biz.workspaces) ? biz.workspaces[0] : biz.workspaces;
+  return {
+    workspaceId: biz.workspace_id, role: biz.role,
+    timezone: w?.timezone ?? "Asia/Kolkata", archivedAt: w?.archived_at ?? null,
+  };
 }
 
 export async function rpcCheckout(args: {
@@ -54,16 +72,64 @@ export async function rpcPosExpense(args: {
   });
   if (error) throw error;
 }
+/**
+ * Full POS reporting dataset (Decision 06.8): order items, payments, ledger
+ * transactions/entries and expenses are fetched too, so daily sales by
+ * method, refunds, balances and reports reconcile in Supabase mode exactly
+ * as in demo mode. RLS scopes every row (cashier: sale/refund ledger only).
+ */
 export async function fetchPosTables(workspaceId: string) {
   const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
-  const [products, categories, orders, invoices, accounts, profile] = await Promise.all([
+  const [products, categories, orders, orderItems, payments, invoices, accounts, profile,
+    transactions, entries, ledgerCategories, expenses] = await Promise.all([
     sb.from("pos_products").select("*").eq("workspace_id", workspaceId),
     sb.from("pos_categories").select("*").eq("workspace_id", workspaceId),
     sb.from("pos_orders").select("*").eq("workspace_id", workspaceId).order("created_at", { ascending: false }),
+    sb.from("pos_order_items").select("*").eq("workspace_id", workspaceId),
+    sb.from("pos_payments").select("*").eq("workspace_id", workspaceId),
     sb.from("pos_invoices").select("*").eq("workspace_id", workspaceId),
     sb.from("financial_accounts").select("*").eq("workspace_id", workspaceId),
     sb.from("business_profiles").select("*").eq("workspace_id", workspaceId).maybeSingle(),
+    sb.from("transactions").select("*").eq("workspace_id", workspaceId).order("occurred_on", { ascending: false }),
+    sb.from("entries").select("*").eq("workspace_id", workspaceId),
+    sb.from("categories").select("*").eq("workspace_id", workspaceId),
+    sb.from("pos_expenses").select("*").eq("workspace_id", workspaceId),
   ]);
-  for (const r of [products, categories, orders, invoices, accounts, profile]) if (r.error) throw r.error;
-  return { products: products.data ?? [], categories: categories.data ?? [], orders: orders.data ?? [], invoices: invoices.data ?? [], accounts: accounts.data ?? [], profile: profile.data };
+  for (const r of [products, categories, orders, orderItems, payments, invoices, accounts,
+    profile, transactions, entries, ledgerCategories, expenses]) if (r.error) throw r.error;
+  return {
+    products: products.data ?? [], categories: categories.data ?? [],
+    orders: orders.data ?? [], orderItems: orderItems.data ?? [],
+    payments: payments.data ?? [], invoices: invoices.data ?? [],
+    accounts: accounts.data ?? [], profile: profile.data,
+    transactions: transactions.data ?? [], entries: entries.data ?? [],
+    ledgerCategories: ledgerCategories.data ?? [], expenses: expenses.data ?? [],
+  };
+}
+
+/** Atomic inventory adjustment RPC (Decision 06.3). */
+export async function rpcAdjustInventory(args: {
+  workspaceId: string; productId: string; deltaQty?: number; resultingQty?: number;
+  reason: string; idempotencyKey: string;
+}) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("adjust_pos_inventory", {
+    p_workspace_id: args.workspaceId, p_product_id: args.productId,
+    p_delta_qty: args.deltaQty ?? null, p_resulting_qty: args.resultingQty ?? null,
+    p_reason: args.reason, p_idempotency_key: args.idempotencyKey,
+  });
+  if (error) throw error;
+  return data;
+}
+
+export async function rpcPosRefund(args: {
+  orderId: string; reason: string; accountId: string; idempotencyKey: string;
+}) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("pos_refund_order", {
+    p_order_id: args.orderId, p_reason: args.reason,
+    p_account_id: args.accountId, p_idempotency_key: args.idempotencyKey,
+  });
+  if (error) throw error;
+  return data;
 }

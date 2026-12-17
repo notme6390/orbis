@@ -168,7 +168,7 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
   const run = async (fn: () => Promise<void> | void, ok?: string) => {
     setError(""); setNotice("");
     try { await fn(); if (SUPABASE_MODE) await reload(); if (ok) setNotice(ok); }
-    catch (e) { setError(e instanceof Error ? e.message : (e as {message?:string})?.message ?? "Something went wrong"); }
+    catch (e) { setError(e instanceof Error ? e.message : (e as {message?:string})?.message ?? "Something went wrong"); window.scrollTo({ top: 0, behavior: "smooth" }); }
   };
   const apply = (next: PosAppState) => { if (!SUPABASE_MODE) setLocal(next); };
 
@@ -279,13 +279,13 @@ function Checkout({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
     if (SUPABASE_MODE) {
       await db.rpcCheckout({ workspaceId: ws, items: cart.map((l) => ({ product_id: l.productId, quantity: l.quantity })),
         discountPaise, orderType, paymentMethod: method,
-        tenderedPaise: method === "cash" && tendered ? parseRupees(tendered) : null,
+        tenderedPaise: method === "cash" ? (tendered.trim() ? parseRupees(tendered) : totals.totalPaise) : null,
         settlementAccountId: settle, idempotencyKey: key });
       setLastInvoice(null);
     } else {
       const r = checkout(state.pos, state.ledger, {
         workspaceId: ws, lines: cart, discountPaise, orderType, paymentMethod: method,
-        tenderedPaise: method === "cash" && tendered ? parseRupees(tendered) : null,
+        tenderedPaise: method === "cash" ? (tendered.trim() ? parseRupees(tendered) : totals.totalPaise) : null,
         businessDate: dateInTimezone(state.pos.profile.timezone), actorId: user.id, role: state.role as Role,
         idempotencyKey: key, ledgerAccountId: settle,
       });
@@ -419,10 +419,11 @@ function Orders({ state, ws, user, apply, run }: Ctx & { user: { id: string } })
     })
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   const refund = (orderId: string) => {
-    const reason = window.prompt("Refund reason (original invoice is preserved, marked credited):");
+    const reason = window.prompt("Refund reason (original invoice is preserved, marked credited):")?.trim();
     if (!reason) return;
     void run(async () => {
-      const settle = state.ledger.accounts.find((a) => a.workspaceId === ws && !a.archivedAt && a.kind === "asset");
+      const settle = state.ledger.accounts.filter((a) => a.workspaceId === ws && !a.archivedAt && a.kind === "asset")
+        .sort((x, y) => (x.type === "cash" ? 0 : 1) - (y.type === "cash" ? 0 : 1))[0];
       if (!settle) throw new Error("No settlement account");
       if (SUPABASE_MODE) {
         await db.rpcPosRefund({ orderId, reason, accountId: settle.id, idempotencyKey: promptKey("idem", `pos-refund:${orderId}`, reason) });

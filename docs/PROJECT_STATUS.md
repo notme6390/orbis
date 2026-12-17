@@ -1,8 +1,48 @@
 # ORBIS — Project Status
 
-**Updated:** 15 December 2026 · **Owner:** Suhail PM · **Engineer:** Aika
+**ORB-004 live acceptance (2026-12-17): 30/30 PASSED** (run mxr2m6uk).
+`orbis-dev` Supabase provisioned (free, Mumbai ap-south-1), migrations
+1–5 + fix-forward `20261217000100_pos_checkout_safeupdate.sql` applied
+(24 tables, RLS on all, 30 functions, 43 policies). Live JWT acceptance
+suite (`supabase/tests/acceptance-live.mjs`): first run 25/30 (all 5
+failures one bug — `pos_checkout` WHERE-less temp-table update rejected
+by Supabase `pg_safeupdate`); after fix migration, re-run 30/30: POS
+fixture invoice INV-000001 total 34650 paise, concurrent checkout exactly
+one posting, 8 parallel invoices unique, POS refund cashier denied /
+manager OK / concurrent capped, all previous 25 still pass.
+Merge/production still NOT approved. Remaining blockers: `npm audit`
+blocked (not a pass), GitHub Actions unverified, full `audit-fixes`
+push/PR pending, preview deployments need Suhail authorization, partial
+POS refunds next milestone, fresh-vs-upgrade paths, screenshots.
+Details: `docs/audit/SQL_ACCEPTANCE_RESULTS.md`,
+`docs/audit/PM_VERIFICATION_REPORT.md`.
+
+
+**Updated:** 17 December 2026 · **Owner:** Suhail PM · **Engineer:** Aika
 **Sequence:** Money → POS → One → audit. Suhail waived phase gates ("make the full project then we will audit").
-**Not done (by instruction):** no GitHub repo/push, no Supabase cloud provisioning, no public deployment, no spending.
+**Deployment (2026-12-16):** private GitHub repo `notme6390/orbis` (40 commits on
+`main` at deployment time; uploaded folder-by-folder via the browser because
+connector writes returned 403). Vercel projects on account
+`suhailpmtdr2222-6269` (Hobby): orbis-money / orbis-pos / orbis-one, root
+directories `apps/money|pos|one`, **demo mode, no env vars, no Supabase**.
+Live: https://orbis-money.vercel.app · https://orbis-pos.vercel.app ·
+https://orbis-one-psi.vercel.app (HTTP 200 verified 2026-12-16). First
+deployments were blocked by Vercel for vulnerable Next.js 15.5.4
+(CVE-2025-66478); upgraded to `next ^15.5.31` and redeployed Ready.
+**Not done (by instruction):** no Supabase cloud provisioning, no spending.
+Hobby is non-commercial — revisit before any paid use.
+**Preparation phase (2026-12-16, PM Decisions 01–10):** local branch
+`audit-fixes`, 32/32 tests, migration `20261216000100_audit_fixes.sql`
+unapplied. **Merge and production NOT approved.** Supabase provisioning
+approved in principle by PM, still needs Suhail account authorization — not
+done. Preview deployments only after DB tests + Suhail authorization. Partial
+POS refunds approved for next milestone after DB validation. Audit docs in
+`docs/audit/` (PM_DECISIONS, KNOWN_LIMITATIONS, RLS_PERMISSION_MATRIX,
+SQL_ACCEPTANCE_RESULTS — NOT YET EXECUTED, FINANCIAL_RECONCILIATION,
+DEPENDENCY_SECURITY, MIGRATION_VERIFICATION, PARTIAL_POS_REFUNDS_PLAN).
+Blockers: live SQL acceptance, `npm audit` blocked (≠ pass), GitHub Actions
+unverified, screenshots pending, repo visibility re-check needed (private vs
+connector `private: false` conflict — not asserted).
 
 ## What exists
 
@@ -17,11 +57,11 @@
 | Check | Result |
 |---|---|
 | `npm install` | OK, lockfile committed in tree (`package-lock.json`) |
-| `npm test` (vitest) | **16/16 passed** — money arithmetic (5), Money acceptance fixture (7), POS + One fixtures (4) |
+| `npm test` (vitest) | **16/16 passed** at first build; **32/32** on `audit-fixes` branch after PM audit regression tests |
 | Acceptance fixtures | Money ₹10k+₹30k−₹8k, transfer ₹5k → combined ₹32,000, budget 80%, duplicate-post, zero-income rate, month cutoff ✓ · POS ₹350−₹20+5% = ₹346.50 ✓ · One business ₹20,000 + personal ₹12,000 = ₹32,000, external ₹150,000/₹118,000 ✓ |
 | `npm run typecheck` | Pass, all 3 apps (TypeScript strict) |
 | `npm run lint` | Pass, all 3 apps, `--max-warnings=0` |
-| `npm run build` | Pass, all 3 apps (Next.js 15.5.4 static `/`) |
+| `npm run build` | Pass, all 3 apps (Next.js 15.5.31 static `/`; 15.5.4 was blocked by Vercel, CVE-2025-66478) |
 | Smoke test | All 3 production servers returned HTTP 200 with correct titles; manifest + service worker 200; servers stopped after |
 | Secrets scan | No secret patterns in code/docs/SQL; `.env.example` only |
 | RLS coverage (static) | 23/23 tables have RLS enabled; 46 policies |
@@ -29,8 +69,9 @@
 ## NOT verified — audit items (honest list)
 
 1. **Supabase mode has never run against a live project.** Migrations, RLS policies, RPCs and `supabase/tests/acceptance.sql` are written and statically checked only — no Postgres/Docker/Supabase CLI exists in this environment. First `supabase db reset` + acceptance run may surface issues to fix forward. Cross-user isolation is asserted in SQL tests, not yet executed.
-2. **Some Supabase-mode writes are intentionally gated** with explicit errors until live policy verification: POS product/profile writes, POS refund RPC (absent in DB — finalized invoices immutable there), Money account-deletion self-service. Demo mode implements these flows locally.
-3. **Debt principal repayment** updates outstanding + records interest expense, but the principal cash outflow is not auto-posted to an account (debts are tracked outside the ledger; net worth excludes debt-table balances). Decide modelling (liability account per debt) before real use.
+2. **Some Supabase-mode writes are intentionally gated** until live policy verification: POS product/profile writes (DB policies already allow owner/admin/manager; app-side gate), Money account-deletion self-service. POS refund RPC is implemented in the unapplied audit-fixes migration (`pos_refund_order`) and wired in the UI, but is **not live-verified**.
+3. **Debt accounting (ORB-001, fixed on `audit-fixes` branch, not merged/deployed):** debts link to a `loan` liability account; EMI principal reduces cash + outstanding, interest is the only expense; net worth includes debts. SQL equivalent is in the unapplied migration.
+11. **PM audit fixes branch:** `audit-fixes` (local only, not pushed/merged/deployed) addresses ORB-001..007 in domain code + regression tests (32/32) and adds `supabase/migrations/20261216000100_audit_fixes.sql` (**unapplied/unverified live**). See the PM audit findings report before merging.
 4. **Thermal printing** is browser print CSS (58/80mm layouts) — untested on hardware. PDF = print-to-PDF. No direct printer integration, no offline checkout/writes (online-first shell only, by design).
 5. **GST/statutory invoicing compliance not claimed.** Tax is a configurable % added on top; tax sits inside the sale total (no tax-payable account). Verify with official sources/accountant before real invoicing.
 6. **Admin/manager roles** exist in schema only; UI activates owner/cashier.
@@ -44,7 +85,7 @@
 - [ ] Run each app in demo mode; walk Money fixture numbers, POS checkout ₹346.50 case, One draw + staff-view privacy.
 - [ ] Create dedicated ORBIS Supabase project; apply migrations; run `supabase/tests/acceptance.sql` with real auth user IDs; fix forward.
 - [ ] Test RLS with owner/cashier/outsider identities incl. aggregates + exports.
-- [ ] Decide: GitHub repo public vs private; debt modelling; POS refund RPC; admin/manager activation.
+- [ ] Decide: GitHub repo public vs private (currently **private**); merge `audit-fixes` after PM review; partial POS refunds; admin/manager activation; cashier ledger visibility policy.
 - [ ] Verify GST/invoice requirements; test 58/80mm print on real printer; PWA install on phone.
 - [ ] Re-verify hosting free-tier terms before deployment approval.
 
@@ -57,3 +98,6 @@ npm run dev:pos     # :3002
 npm run dev:one     # :3003
 npm test && npm run typecheck && npm run lint && npm run build
 ```
+
+## PM Directive 003 (2026-12-17)
+Local Phases A–C prep done: secret scan clean, npm ci/test/typecheck/lint/build pass, npm audit BLOCKED (403, not a pass), migration checksums recorded, expanded live acceptance 35/35. Push/PR/previews pending Suhail/browser route; remote audit-fixes diverges (migration-only) — no force-push. See docs/audit/PM_DIRECTIVE_003.md. Merge/production not approved.

@@ -1,5 +1,17 @@
 # ORBIS — SQL Acceptance Results (ORB-004)
 
+## Fresh-install run — 2026-12-17, Supabase `orbis-schema-test` (Directive 005)
+- Environment: https://ysmspulzmnfmccfrfdnd.supabase.co (free disposable,
+  Mumbai ap-south-1), migrations 1–6 applied from scratch in
+  chronological order, all succeeded.
+- Schema counts match upgraded `orbis-dev`: 24 tables, RLS enabled on
+  all 24, 30 functions, 43 policies.
+- **Result: 35/35 passed (run mxrawuf0)** — the complete expanded
+  acceptance suite (same suite that passed 35/35 on orbis-dev, run
+  mxr336oi) passes against a fresh installation.
+- `orbis-dev` untouched. Disposable project retained pending Suhail's
+  final confirmation before deletion.
+
 ## Live run — 2026-12-17, Supabase `orbis-dev`
 - Environment: https://xqpnndiyueowuklpwjil.supabase.co (free, ap-south-1),
   migrations 1–5 + fix-forward `20261217000100` applied (24 tables, RLS on all, 30 functions, 43 policies).
@@ -78,5 +90,9 @@ POS fixture, checkout idempotency, concurrent checkout (exactly one
 posting), invoice-number uniqueness under 8 parallel checkouts, and POS
 refund (cashier denied / manager OK / concurrent capped) all pass live
 after migration 20261217000100 (run mxr2m6uk, 30/30).
-Not covered by API suite: fresh-vs-upgrade migration paths, direct SQL
-acceptance.sql, app-level Supabase-mode UI flows (preview stage).
+Fresh-vs-upgrade: covered 2026-12-17 — fresh `orbis-schema-test`
+(migrations 1–6 from scratch) matches upgraded `orbis-dev` counts
+(24/24 RLS/30 functions/43 policies) and passes the full suite 35/35
+(run mxrawuf0). Not covered by API suite: direct SQL acceptance.sql,
+app-level Supabase-mode UI flows (preview/E2E stage, Directive 005
+Phases D–E).

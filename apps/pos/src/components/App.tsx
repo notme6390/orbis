@@ -168,7 +168,7 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
   const run = async (fn: () => Promise<void> | void, ok?: string) => {
     setError(""); setNotice("");
     try { await fn(); if (SUPABASE_MODE) await reload(); if (ok) setNotice(ok); }
-    catch (e) { setError(e instanceof Error ? e.message : "Something went wrong"); }
+    catch (e) { setError(e instanceof Error ? e.message : (e as {message?:string})?.message ?? "Something went wrong"); }
   };
   const apply = (next: PosAppState) => { if (!SUPABASE_MODE) setLocal(next); };
 
@@ -237,7 +237,8 @@ function Checkout({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
   const [method, setMethod] = useState<"cash" | "upi" | "card">("cash");
   const [tendered, setTendered] = useState(""); const [accountId, setAccountId] = useState("");
   const [lastInvoice, setLastInvoice] = useState<PosInvoice | null>(null);
-  const accounts = state.ledger.accounts.filter((a) => a.workspaceId === ws && !a.archivedAt);
+  const accounts = state.ledger.accounts.filter((a) => a.workspaceId === ws && !a.archivedAt && a.kind === "asset")
+    .sort((x, y) => (x.type === "cash" ? 0 : 1) - (y.type === "cash" ? 0 : 1));
   const products = state.pos.products.filter((p) => !p.archivedAt && p.isAvailable)
     .filter((p) => catFilter === "all" || p.categoryId === catFilter)
     .filter((p) => p.name.toLowerCase().includes(search.toLowerCase()));
@@ -421,7 +422,7 @@ function Orders({ state, ws, user, apply, run }: Ctx & { user: { id: string } })
     const reason = window.prompt("Refund reason (original invoice is preserved, marked credited):");
     if (!reason) return;
     void run(async () => {
-      const settle = state.ledger.accounts.find((a) => a.workspaceId === ws && !a.archivedAt);
+      const settle = state.ledger.accounts.find((a) => a.workspaceId === ws && !a.archivedAt && a.kind === "asset");
       if (!settle) throw new Error("No settlement account");
       if (SUPABASE_MODE) {
         await db.rpcPosRefund({ orderId, reason, accountId: settle.id, idempotencyKey: promptKey("idem", `pos-refund:${orderId}`, reason) });
@@ -581,7 +582,7 @@ function Expenses({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
   const [label, setLabel] = useState("Rent"); const [amount, setAmount] = useState("");
   const [vendor, setVendor] = useState(""); const [method, setMethod] = useState<"cash" | "upi" | "card">("cash");
   const [accountId, setAccountId] = useState("");
-  const accounts = state.ledger.accounts.filter((a) => a.workspaceId === ws && !a.archivedAt);
+  const accounts = state.ledger.accounts.filter((a) => a.workspaceId === ws && !a.archivedAt && a.kind === "asset");
   const expenseKey = useFormIdempotencyKey("exp",
     JSON.stringify([label, amount, vendor, method, accountId]));
   const expenses = state.ledger.transactions.filter((t) => t.workspaceId === ws && (t.type === "business_expense" || t.type === "expense"))

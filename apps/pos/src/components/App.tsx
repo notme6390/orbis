@@ -465,9 +465,9 @@ function Products({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
   const [stock, setStock] = useState(""); const [newCat, setNewCat] = useState("");
   const [supplier, setSupplier] = useState("");
   const promptKey = usePromptIdempotencyKeys();
-  const mutate = (fn: (s: PosAppState) => void, ok: string) => void run(() => {
+  const mutate = (fn: (s: PosAppState) => void, ok: string, remote?: () => Promise<void>) => void run(async () => {
     if (state.role === "cashier") throw new Error("Cashiers cannot edit products.");
-    if (SUPABASE_MODE) throw new Error("Supabase-mode product writes need pos_products policies verified against a live project — audit item. Demo mode fully supports this.");
+    if (SUPABASE_MODE) { if (!remote) throw new Error("Not available in Supabase mode."); await remote(); return; }
     const next = JSON.parse(JSON.stringify(state)) as PosAppState; fn(next); apply(next);
   }, ok);
   const submit = (e: React.FormEvent) => {
@@ -485,7 +485,16 @@ function Products({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
         id: uid("prod"), workspaceId: ws, categoryId: catId || null, name: name.trim(), sku: "",
         pricePaise, taxBps, stockQty, isAvailable: true, archivedAt: null,
       });
-    }, "Product added.");
+    }, "Product added.", async () => {
+      const pricePaise = parseRupees(price);
+      if (pricePaise < 0) throw new Error("Price cannot be negative");
+      const taxBps = Math.round(Number(tax) * 100);
+      if (!Number.isFinite(taxBps) || taxBps < 0 || taxBps > 10000) throw new Error("Tax must be between 0% and 100%");
+      const stockQty = stock === "" ? null : Number(stock);
+      if (stockQty !== null && (!Number.isSafeInteger(stockQty) || stockQty < 0)) throw new Error("Stock must be a non-negative integer (blank = untracked)");
+      await db.insertPosProduct({ workspace_id: ws, category_id: catId || null, name: name.trim(),
+        price_paise: pricePaise, tax_rate_basis_points: taxBps, stock_quantity: stockQty, is_available: true });
+    });
     setName(""); setPrice("");
   };
   return (
@@ -503,11 +512,11 @@ function Products({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
               <td>{p.isAvailable ? "Yes" : "No"}</td>
               <td className="space-x-2 text-right">
                 {!p.archivedAt && <>
-                  <button className="underline" onClick={() => mutate((n) => { const x = n.pos.products.find((y) => y.id === p.id); if (x) x.isAvailable = !x.isAvailable; }, "Availability updated.")}>
+                  <button className="underline" onClick={() => mutate((n) => { const x = n.pos.products.find((y) => y.id === p.id); if (x) x.isAvailable = !x.isAvailable; }, "Availability updated.", () => db.updatePosProduct(p.id, { is_available: !p.isAvailable }))}>
                     {p.isAvailable ? "Hide" : "Show"}</button>
                   <button className="underline" onClick={() => { const v = window.prompt(`New price for ${p.name} in ₹:`, String(p.pricePaise / 100));
-                    if (v) mutate((n) => { const x = n.pos.products.find((y) => y.id === p.id); if (x) x.pricePaise = parseRupees(v); }, "Price updated. Past invoices keep their snapshot."); }}>Price</button>
-                  <button className="underline" onClick={() => mutate((n) => { const x = n.pos.products.find((y) => y.id === p.id); if (x) x.archivedAt = new Date().toISOString(); }, "Product archived.")}>Archive</button>
+                    if (v) mutate((n) => { const x = n.pos.products.find((y) => y.id === p.id); if (x) x.pricePaise = parseRupees(v); }, "Price updated. Past invoices keep their snapshot.", () => db.updatePosProduct(p.id, { price_paise: parseRupees(v) })); }}>Price</button>
+                  <button className="underline" onClick={() => mutate((n) => { const x = n.pos.products.find((y) => y.id === p.id); if (x) x.archivedAt = new Date().toISOString(); }, "Product archived.", () => db.updatePosProduct(p.id, { archived_at: new Date().toISOString() }))}>Archive</button>
                   {state.role !== "cashier" && <button className="underline" onClick={() => {
                     const v = window.prompt(`Set stock for ${p.name} to (current: ${p.stockQty === null ? "untracked" : p.stockQty}):`);
                     if (v === null || v.trim() === "") return;
@@ -552,7 +561,7 @@ function Products({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
           <div className="flex gap-2">
             <input aria-label="New category" placeholder="New category" value={newCat} onChange={(e) => setNewCat(e.target.value)} />
             <button className="btn" onClick={() => { if (!newCat.trim()) return;
-              mutate((n) => { n.pos.categories.push({ id: uid("pcat"), workspaceId: ws, name: newCat.trim(), archivedAt: null }); }, "Category added."); setNewCat(""); }}>Add</button>
+              mutate((n) => { n.pos.categories.push({ id: uid("pcat"), workspaceId: ws, name: newCat.trim(), archivedAt: null }); }, "Category added.", () => db.insertPosCategory(ws, newCat.trim())); setNewCat(""); }}>Add</button>
           </div>
           <p className="mt-2 text-sm text-slate-500">{state.pos.categories.filter((c) => !c.archivedAt).map((c) => c.name).join(" · ")}</p>
           <div className="mt-4 flex gap-2">
@@ -671,13 +680,23 @@ function Settings({ state, apply, run, setLocal }: { state: PosAppState; apply: 
   if (state.role === "cashier") return <EmptyState title="Cashiers cannot access business settings or staff management" />;
   const save = (e: React.FormEvent) => {
     e.preventDefault();
-    void run(() => {
-      if (SUPABASE_MODE) throw new Error("Supabase-mode profile update needs business_profiles policy verification — audit item.");
+    void run(async () => {
+      if (SUPABASE_MODE) {
+        await db.upsertBusinessProfile({ workspace_id: profile.workspaceId, display_name: profile.name.trim(),
+          address: profile.address || null, phone: profile.phone || null, email: profile.email || null,
+          tax_identifier: profile.taxId || null, receipt_footer: profile.receiptFooter || null });
+        return;
+      }
       apply({ ...state, pos: { ...state.pos, profile } });
     }, "Business profile saved. Existing invoices keep their snapshot.");
   };
   const addAccount = () => void run(async () => {
-    if (SUPABASE_MODE) throw new Error("Use create_account_with_opening RPC after live verification — audit item.");
+    if (SUPABASE_MODE) {
+      await db.rpcCreateBusinessAccount({ workspaceId: state.pos.profile.workspaceId, name: accName.trim(),
+        openingPaise: parseRupees(accOpening || "0"), openedOn: dateInTimezone(state.pos.profile.timezone),
+        idempotencyKey: `pos-acc:${accName.trim().toLowerCase()}:${accOpening}` });
+      setAccName(""); return;
+    }
     const { createAccountWithOpening } = await import("@orbis/personal");
     const r = createAccountWithOpening(state.ledger, { workspaceId: state.pos.profile.workspaceId, name: accName, type: "bank",
       openingPaise: parseRupees(accOpening || "0"), openingOn: dateInTimezone(state.pos.profile.timezone), actorId: "demo-owner", idempotencyKey: `pos-acc:${accName.trim().toLowerCase()}:${accOpening}` });

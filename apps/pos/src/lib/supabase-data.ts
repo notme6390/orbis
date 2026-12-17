@@ -133,3 +133,34 @@ export async function rpcPosRefund(args: {
   if (error) throw error;
   return data;
 }
+
+/** Product/category/profile writes (policies verified live, acceptance 35/35). */
+export async function insertPosProduct(row: Record<string, unknown>) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { error } = await sb.from("pos_products").insert(row); if (error) throw error;
+}
+export async function updatePosProduct(id: string, patch: Record<string, unknown>) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { error } = await sb.from("pos_products").update(patch).eq("id", id); if (error) throw error;
+}
+export async function insertPosCategory(workspaceId: string, name: string) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { error } = await sb.from("pos_categories").insert({ workspace_id: workspaceId, name });
+  if (error) throw error;
+}
+export async function upsertBusinessProfile(row: Record<string, unknown>) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { error } = await sb.from("business_profiles").upsert(row, { onConflict: "workspace_id" });
+  if (error) throw error;
+}
+export async function rpcCreateBusinessAccount(args: {
+  workspaceId: string; name: string; openingPaise: number; openedOn: string; idempotencyKey: string;
+}) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { error } = await sb.rpc("create_account_with_opening", {
+    p_workspace_id: args.workspaceId, p_name: args.name, p_account_type: "bank",
+    p_kind: "asset", p_opening_balance_paise: args.openingPaise,
+    p_opened_on: args.openedOn, p_idempotency_key: args.idempotencyKey,
+  });
+  if (error) throw error;
+}

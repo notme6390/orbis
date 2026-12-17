@@ -59,7 +59,7 @@ function MoneyApp({ user }: { user: { id: string; email: string } }) {
   const metrics = dashboardMetrics(state, ws, month);
   const accounts = state.accounts.filter((a) => a.workspaceId === ws);
   const categories = state.categories.filter((c) => c.workspaceId === ws);
-  const catName = (id: string | null) => categories.find((c) => c.id === id)?.name ?? "—";
+  const catName = (id: string | null) => id === "__uncategorised__" ? "Uncategorised" : categories.find((c) => c.id === id)?.name ?? "—";
   const accName = (id: string) => accounts.find((a) => a.id === id)?.name ?? "Account";
 
   return (

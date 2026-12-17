@@ -1,5 +1,17 @@
 # ORBIS — Project Status
 
+**PM Directive 005 Phase C PASSED (2026-12-17):** fresh disposable
+Supabase `orbis-schema-test` (`ysmspulzmnfmccfrfdnd`, Mumbai, free) —
+migrations 1–6 applied from scratch, all succeeded; schema counts match
+upgraded `orbis-dev` (24 tables, RLS 24/24, 30 functions, 43 policies);
+fresh-install acceptance **35/35 (run mxrawuf0)**. `orbis-dev`
+preserved untouched; disposable project deletion awaits Suhail's final
+confirmation. Next: Phase D connected Vercel previews (Money/POS/One,
+orbis-dev only, demos unchanged) + Phase E E2E, as authorized by
+Suhail. PR #1 open, CI green (npm audit 0 vulnerabilities, tests 44/44);
+merge/production still NOT approved. See
+`docs/audit/PM_DIRECTIVE_005.md`.
+
 **ORB-004 live acceptance (2026-12-17): 30/30 PASSED** (run mxr2m6uk).
 `orbis-dev` Supabase provisioned (free, Mumbai ap-south-1), migrations
 1–5 + fix-forward `20261217000100_pos_checkout_safeupdate.sql` applied
@@ -104,3 +116,13 @@ Local Phases A–C prep done: secret scan clean, npm ci/test/typecheck/lint/buil
 
 ## PM Directive 004 local P1 (2026-12-17)
 React 19.1.2/19.1.10 upgrades tested, build fails (Next bundled-React mismatch), reverted to 19.1.1 pin; next 15.5.31 carries RSC fixes, no react-server-dom packages present. CI now runs npm audit (full report + fail high/critical), awaiting first audit-fixes-full CI run. Fresh-vs-upgrade: no local Postgres/Docker; static equivalence documented, second free disposable Supabase project plan needs Suhail approval. See docs/audit/PM_DIRECTIVE_004.md. Tests 44/44, build pass after revert.
+
+## PM Directive 005 (2026-12-17)
+Phase C final migration verification PASSED: disposable free
+`orbis-schema-test` (ysmspulzmnfmccfrfdnd, ap-south-1) created under
+Suhail's authorization; migrations 1–6 applied fresh in order, all
+succeeded; counts match orbis-dev (24 tables, RLS 24, 30 functions,
+43 policies); acceptance 35/35 (run mxrawuf0). orbis-dev untouched.
+Deletion of the disposable project needs Suhail's final confirmation.
+Phases D (connected previews) and E (E2E) authorized, pending execution.
+No merge, no production, no paid resources, demos/Zylocart unchanged.

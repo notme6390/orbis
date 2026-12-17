@@ -411,6 +411,8 @@ function Orders({ state, ws, user, apply, run }: Ctx & { user: { id: string } })
   const promptKey = usePromptIdempotencyKeys();
   const [search, setSearch] = useState(""); const [date, setDate] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
+  const [refundingId, setRefundingId] = useState<string | null>(null);
+  const [refundReason, setRefundReason] = useState("");
   const orders = state.pos.orders.filter((o) => o.workspaceId === ws)
     .filter((o) => !date || o.businessDate === date)
     .filter((o) => {
@@ -419,8 +421,9 @@ function Orders({ state, ws, user, apply, run }: Ctx & { user: { id: string } })
     })
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   const refund = (orderId: string) => {
-    const reason = window.prompt("Refund reason (original invoice is preserved, marked credited):")?.trim();
+    const reason = refundReason.trim();
     if (!reason) return;
+    setRefundingId(null); setRefundReason("");
     void run(async () => {
       const settle = state.ledger.accounts.filter((a) => a.workspaceId === ws && !a.archivedAt && a.kind === "asset")
         .sort((x, y) => (x.type === "cash" ? 0 : 1) - (y.type === "cash" ? 0 : 1))[0];
@@ -450,9 +453,17 @@ function Orders({ state, ws, user, apply, run }: Ctx & { user: { id: string } })
                     {pay ? ` · ${pay.method.toUpperCase()}` : ""}{o.status === "refunded" ? ` · REFUNDED (${o.refundReason ?? ""})` : ""}</span></span>
                 <span className="flex items-center gap-2"><span className="font-semibold">{formatINR(o.totalPaise)}</span>
                   {inv && <button className="btn-ghost" onClick={() => setSelected(selected === inv.id ? null : inv.id)}>Invoice</button>}
-                  {o.status === "completed" && state.role !== "cashier" && <button className="btn-ghost" onClick={() => refund(o.id)}>Refund</button>}
+                  {o.status === "completed" && state.role !== "cashier" && refundingId !== o.id && <button className="btn-ghost" onClick={() => { setRefundingId(o.id); setRefundReason(""); }}>Refund</button>}
                 </span>
               </div>
+              {refundingId === o.id && (
+                <form className="mt-2 flex flex-wrap items-end gap-2" onSubmit={(e) => { e.preventDefault(); refund(o.id); }}>
+                  <div className="min-w-56 flex-1"><label htmlFor={`refund-reason-${o.id}`}>Refund reason (original invoice is preserved, marked credited)</label>
+                    <input id={`refund-reason-${o.id}`} value={refundReason} onChange={(e) => setRefundReason(e.target.value)} required autoFocus placeholder="e.g. Wrong item served" /></div>
+                  <button className="btn-primary" type="submit" disabled={!refundReason.trim()}>Confirm refund</button>
+                  <button className="btn-ghost" type="button" onClick={() => { setRefundingId(null); setRefundReason(""); }}>Cancel</button>
+                </form>
+              )}
               {inv && selected === inv.id && <InvoiceView invoice={inv} />}
             </li>); })}
         </ul>)}

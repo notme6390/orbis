@@ -13,13 +13,13 @@ export async function loadPersonalLedger(): Promise<{ workspaceId: string; state
   if (!userData.user) throw new Error("Not signed in");
   const { data: memberships, error: mErr } = await sb
     .from("workspace_memberships")
-    .select("workspace_id, role, workspaces!inner(id,type,name)")
+    .select("workspace_id, role, workspaces!inner(id,type,name,timezone,archived_at)")
     .eq("user_id", userData.user.id);
   if (mErr) throw mErr;
   const personal = (memberships ?? []).find((m: { workspaces: { type: string } | { type: string }[] }) => {
     const w = Array.isArray(m.workspaces) ? m.workspaces[0] : m.workspaces;
     return w?.type === "personal";
-  }) as { workspace_id: string } | undefined;
+  }) as { workspace_id: string; workspaces: { id: string; type: string; name: string; timezone: string | null; archived_at: string | null } | { id: string; type: string; name: string; timezone: string | null; archived_at: string | null }[] } | undefined;
   if (!personal) throw new Error("No personal workspace found — signup trigger should create one");
   const workspaceId = personal.workspace_id;
   const [accounts, categories, transactions, entries, budgets, goals, contributions, recurring, debts] = await Promise.all([
@@ -37,6 +37,11 @@ export async function loadPersonalLedger(): Promise<{ workspaceId: string; state
     if (r.error) throw r.error;
   }
   const state = emptyLedger();
+  const wsRow = Array.isArray(personal.workspaces) ? personal.workspaces[0] : personal.workspaces;
+  state.workspaces = [{
+    id: workspaceId, type: "personal", name: wsRow?.name ?? "Personal",
+    timezone: wsRow?.timezone ?? "Asia/Kolkata", archivedAt: wsRow?.archived_at ?? null,
+  }];
   state.accounts = (accounts.data ?? []).map((a: Record<string, unknown>) => ({
     id: a.id as string, workspaceId, name: a.name as string,
     type: a.account_type as LedgerState["accounts"][0]["type"],
@@ -76,7 +81,8 @@ export async function loadPersonalLedger(): Promise<{ workspaceId: string; state
   state.goalContributions = (contributions.data ?? [])
     .filter((c: Record<string, unknown>) => goalIds.has(c.goal_id as string))
     .map((c: Record<string, unknown>) => ({
-      id: c.id as string, goalId: c.goal_id as string, amountPaise: Number(c.amount_paise),
+      id: c.id as string, goalId: c.goal_id as string, workspaceId,
+      amountPaise: Number(c.amount_paise),
       occurredOn: c.occurred_on as string, note: (c.note as string) ?? "",
     }));
   state.recurring = (recurring.data ?? []).map((r: Record<string, unknown>) => ({
@@ -87,6 +93,7 @@ export async function loadPersonalLedger(): Promise<{ workspaceId: string; state
     lastPaidOn: (r.last_paid_on as string | null) ?? null, archivedAt: (r.archived_at as string | null) ?? null,
   }));
   state.debts = (debts.data ?? []).map((d: Record<string, unknown>) => ({
+    accountId: (d.account_id as string | null) ?? null,
     id: d.id as string, workspaceId, name: d.name as string, lender: (d.lender as string) ?? "",
     principalPaise: Number(d.principal_paise), outstandingPaise: Number(d.outstanding_paise),
     interestRateBps: Number(d.interest_rate_bps), emiPaise: Number(d.emi_paise),
@@ -137,8 +144,8 @@ export async function rpcCreateAccount(args: {
   const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
   const { error } = await sb.rpc("create_account_with_opening", {
     p_workspace_id: args.workspaceId, p_name: args.name, p_account_type: args.type,
-    p_kind: args.type === "credit_card" ? "liability" : "asset",
-    p_opening_balance_paise: args.openingPaise, p_idempotency_key: args.idempotencyKey,
+    p_kind: args.type === "credit_card" || args.type === "loan" ? "liability" : "asset",
+    p_opening_balance_paise: args.type === "credit_card" || args.type === "loan" ? -Math.abs(args.openingPaise) : args.openingPaise, p_idempotency_key: args.idempotencyKey,
   });
   if (error) throw error;
 }
@@ -150,5 +157,51 @@ export async function insertRow(table: string, row: Record<string, unknown>) {
 export async function updateRow(table: string, id: string, patch: Record<string, unknown>) {
   const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
   const { error } = await sb.from(table).update(patch).eq("id", id);
+  if (error) throw error;
+}
+
+/** Upsert honoring the budgets unique (workspace_id, category_id, month). */
+export async function upsertRow(table: string, row: Record<string, unknown>, onConflict: string) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { error } = await sb.from(table).upsert(row, { onConflict });
+  if (error) throw error;
+}
+
+/** Atomic recurring mark-paid (posting + schedule advance in one RPC). */
+export async function rpcMarkRecurringPaid(args: { itemId: string; paidOn: string }) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { error } = await sb.rpc("mark_recurring_paid", {
+    p_item_id: args.itemId, p_paid_on: args.paidOn,
+  });
+  if (error) throw error;
+}
+
+export async function rpcCreateDebt(args: {
+  workspaceId: string; name: string; lender: string; principalPaise: number;
+  outstandingPaise: number; interestRateBps: number; emiPaise: number; dueDay: number;
+  idempotencyKey: string; proceedsAccountId?: string | null; proceedsPaise?: number;
+}) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { error } = await sb.rpc("create_debt_with_liability", {
+    p_workspace_id: args.workspaceId, p_name: args.name, p_lender: args.lender,
+    p_principal_paise: args.principalPaise, p_outstanding_paise: args.outstandingPaise,
+    p_interest_rate_bps: args.interestRateBps, p_emi_paise: args.emiPaise,
+    p_due_day: args.dueDay, p_idempotency_key: args.idempotencyKey,
+    p_proceeds_account_id: args.proceedsAccountId ?? null,
+    p_proceeds_paise: args.proceedsPaise ?? 0,
+  });
+  if (error) throw error;
+}
+export async function rpcRecordDebtPayment(args: {
+  workspaceId: string; debtId: string; fromAccountId: string; totalPaise: number;
+  interestPaise: number; categoryId: string | null; occurredOn: string; idempotencyKey: string;
+}) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { error } = await sb.rpc("record_debt_payment", {
+    p_workspace_id: args.workspaceId, p_debt_id: args.debtId,
+    p_from_account_id: args.fromAccountId, p_total_paise: args.totalPaise,
+    p_interest_paise: args.interestPaise, p_category_id: args.categoryId,
+    p_occurred_on: args.occurredOn, p_idempotency_key: args.idempotencyKey,
+  });
   if (error) throw error;
 }

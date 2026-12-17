@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   emptyLedger, seedCategories, createAccountWithOpening, postTransaction, postTransfer,
   reverseTransaction, accountBalance, netWorth, dashboardMetrics, refundableRemainingPaise,
-  createDebtWithLiability, recordDebtPayment, type LedgerState,
+  createDebtWithLiability, recordDebtPayment, categorySpending, UNCATEGORISED, type LedgerState,
 } from "../index";
 
 const WS = "ws_personal", ACTOR = "user1";
@@ -127,5 +127,17 @@ describe("ORB-005 idempotency payload mismatch", () => {
     expect(second.duplicate).toBe(true);
     expect(second.account.id).toBe(first.account.id);
     expect(() => createAccountWithOpening(first.state, { ...input, name: "Bank2", openingPaise: 5000000 })).toThrow(/different payload/);
+  });
+});
+
+describe("uncategorised spending", () => {
+  it("shows uncategorised expense in categorySpending", () => {
+    let { state, aId } = fixture();
+    const r = postTransaction(state, { workspaceId: WS, type: "expense", accountId: aId,
+      categoryId: null, amountPaise: 12300, occurredOn: "2026-12-10",
+      description: "Misc", actorId: ACTOR, idempotencyKey: "uncat-1" });
+    state = r.state;
+    expect(categorySpending(state, WS, "2026-12"))
+      .toContainEqual({ categoryId: UNCATEGORISED, spentPaise: 12300 });
   });
 });

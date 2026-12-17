@@ -101,3 +101,6 @@ npm test && npm run typecheck && npm run lint && npm run build
 
 ## PM Directive 003 (2026-12-17)
 Local Phases A–C prep done: secret scan clean, npm ci/test/typecheck/lint/build pass, npm audit BLOCKED (403, not a pass), migration checksums recorded, expanded live acceptance 35/35. Push/PR/previews pending Suhail/browser route; remote audit-fixes diverges (migration-only) — no force-push. See docs/audit/PM_DIRECTIVE_003.md. Merge/production not approved.
+
+## PM Directive 004 local P1 (2026-12-17)
+React 19.1.2/19.1.10 upgrades tested, build fails (Next bundled-React mismatch), reverted to 19.1.1 pin; next 15.5.31 carries RSC fixes, no react-server-dom packages present. CI now runs npm audit (full report + fail high/critical), awaiting first audit-fixes-full CI run. Fresh-vs-upgrade: no local Postgres/Docker; static equivalence documented, second free disposable Supabase project plan needs Suhail approval. See docs/audit/PM_DIRECTIVE_004.md. Tests 44/44, build pass after revert.

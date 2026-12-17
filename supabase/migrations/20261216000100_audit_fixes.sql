@@ -1,9 +1,14 @@
 -- ORBIS PM audit fixes (ORB-001..007). NEW migration only; earlier migrations
 -- are already uploaded and must never be edited in place.
--- STATUS: UNAPPLIED / UNVERIFIED LIVE. No Supabase project has been provisioned
--- (ORB-004 requires Suhail/PM approval first). Apply to a dedicated dev/test
--- project, run supabase/tests/acceptance.sql + the audit regression cases in
--- docs/PROJECT_STATUS.md, and only then consider production.
+-- STATUS: orbis-dev provisioned (ORB-004, free tier, ap-south-1) and
+-- migrations 1-4 applied successfully (23 tables, RLS on all 23). First
+-- attempt at this migration failed at the financial_accounts kind check
+-- (42710: name already used by the original kind in ('asset','liability')
+-- column check, which must be kept); fixed by renaming the new constraint
+-- to financial_accounts_type_kind_check and adding drop-if-exists guards so
+-- a re-run is safe whether or not earlier statements persisted. After
+-- applying, run supabase/tests/acceptance.sql + the audit regression cases
+-- in docs/PROJECT_STATUS.md, and only then consider production.
 -- Money remains integer paise (bigint). All RPCs re-check role in-function.
 
 -- ------------------------------------------------------------ schema alignment
@@ -22,13 +27,21 @@ end $$;
 
 -- ORB-001: loan liability accounts + debt_payment / sale_refund ledger types.
 select pg_temp.drop_check_like('financial_accounts', '%account_type%');
+alter table public.financial_accounts
+  drop constraint if exists financial_accounts_account_type_check;
 alter table public.financial_accounts add constraint financial_accounts_account_type_check
   check (account_type in ('cash', 'bank', 'wallet', 'savings', 'credit_card', 'loan'));
 select pg_temp.drop_check_like('financial_accounts', '%credit_card%kind%');
-alter table public.financial_accounts add constraint financial_accounts_kind_check
+-- NOTE: financial_accounts_kind_check is the ORIGINAL kind in
+-- ('asset','liability') column check from migration 1 and must be kept;
+-- the type/kind consistency check therefore uses a distinct name.
+alter table public.financial_accounts
+  drop constraint if exists financial_accounts_type_kind_check;
+alter table public.financial_accounts add constraint financial_accounts_type_kind_check
   check ((account_type in ('credit_card', 'loan')) = (kind = 'liability'));
 
 select pg_temp.drop_check_like('transactions', '%owner_contribution_in%');
+alter table public.transactions drop constraint if exists transactions_type_check;
 alter table public.transactions add constraint transactions_type_check check (type in (
   'opening', 'income', 'expense', 'transfer', 'refund', 'reversal',
   'sale', 'business_expense', 'debt_payment', 'sale_refund',
@@ -39,14 +52,17 @@ alter table public.transactions
   add column if not exists principal_paise bigint check (principal_paise is null or principal_paise >= 0),
   add column if not exists interest_paise bigint check (interest_paise is null or interest_paise >= 0);
 -- Composite FKs: related/reversal targets must live in the same workspace.
-alter table public.transactions drop constraint transactions_related_transaction_id_fkey;
+alter table public.transactions drop constraint if exists transactions_related_transaction_id_fkey;
+alter table public.transactions drop constraint if exists transactions_related_fk;
 alter table public.transactions add constraint transactions_related_fk
   foreign key (related_transaction_id, workspace_id)
   references public.transactions (id, workspace_id);
-alter table public.transactions drop constraint transactions_reversal_of_id_fkey;
+alter table public.transactions drop constraint if exists transactions_reversal_of_id_fkey;
+alter table public.transactions drop constraint if exists transactions_reversal_fk;
 alter table public.transactions add constraint transactions_reversal_fk
   foreign key (reversal_of_id, workspace_id)
   references public.transactions (id, workspace_id);
+alter table public.transactions drop constraint if exists transactions_refund_link_check;
 alter table public.transactions add constraint transactions_refund_link_check
   check ((type = 'refund') = (related_transaction_id is not null)
          or type = 'sale_refund');
@@ -64,10 +80,12 @@ alter table public.debts
 update public.debts set name = coalesce(name, counterparty), lender = coalesce(lender, counterparty);
 alter table public.debts alter column counterparty drop not null;
 alter table public.debts alter column direction set default 'i_owe';
+alter table public.debts drop constraint if exists debts_account_fk;
 alter table public.debts add constraint debts_account_fk
   foreign key (account_id, workspace_id) references public.financial_accounts (id, workspace_id);
 create unique index if not exists debts_account_uidx
   on public.debts (account_id) where account_id is not null;
+alter table public.transactions drop constraint if exists transactions_debt_fk;
 alter table public.transactions add constraint transactions_debt_fk
   foreign key (debt_id) references public.debts (id);
 -- Debt rows are RPC-maintained only; direct client writes could desync the ledger.
@@ -82,11 +100,13 @@ alter table public.recurring_items
   add column if not exists last_paid_on date,
   add column if not exists archived_at timestamptz;
 select pg_temp.drop_check_like('recurring_items', '%kind%income%expense%');
+alter table public.recurring_items drop constraint if exists recurring_items_kind_check;
 alter table public.recurring_items add constraint recurring_items_kind_check
   check (kind in ('income', 'expense', 'bill', 'subscription'));
 
 -- POS refund support (ORB-007 + missing production refund).
 select pg_temp.drop_check_like('pos_orders', '%status%completed%cancelled%');
+alter table public.pos_orders drop constraint if exists pos_orders_status_check;
 alter table public.pos_orders add constraint pos_orders_status_check
   check (status in ('completed', 'cancelled', 'refunded'));
 alter table public.pos_orders

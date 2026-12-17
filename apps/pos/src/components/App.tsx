@@ -2,14 +2,16 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { formatINR, parseRupees, toCsv } from "@orbis/money";
 import {
-  computeCheckout, checkout, refundOrder, dailySales,
+  computeCheckout, checkout, refundOrder, dailySales, adjustInventory,
   type CartLine, type PosInvoice, type Role,
 } from "@orbis/business";
 import {
-  accountBalance, postTransaction, todayIST, uid, currentMonthIST, monthlyFlows,
+  accountBalance, postTransaction, uid, monthlyFlows,
+  dateInTimezone, currentMonthInTimezone, lastBusinessDates, emptyLedger,
+  type LedgerState,
 } from "@orbis/personal";
 import { Card, Stat, EmptyState, BarChart } from "@orbis/ui";
-import { Shell, AuthGate, useLocalState, download, signOut, SUPABASE_MODE } from "@/lib/shell";
+import { Shell, AuthGate, useLocalState, useFormIdempotencyKey, usePromptIdempotencyKeys, download, signOut, SUPABASE_MODE } from "@/lib/shell";
 import { demoSeed, BIZ_WS, type PosAppState } from "@/lib/seed";
 import * as db from "@/lib/supabase-data";
 
@@ -35,7 +37,7 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
   const reload = async () => {
     if (!SUPABASE_MODE) return;
     try {
-      const { workspaceId: wsId, role } = await db.loadBusinessWorkspace();
+      const { workspaceId: wsId, role, timezone, archivedAt } = await db.loadBusinessWorkspace();
       setWorkspaceId(wsId);
       const t = await db.fetchPosTables(wsId);
       const base = demoSeed();
@@ -47,10 +49,10 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
           phone: ((t.profile as Record<string, unknown>).phone as string) ?? "",
           email: ((t.profile as Record<string, unknown>).email as string) ?? "",
           taxId: ((t.profile as Record<string, unknown>).tax_identifier as string) ?? "",
-          currency: "INR" as const, timezone: "Asia/Kolkata",
+          currency: "INR" as const, timezone,
           receiptFooter: ((t.profile as Record<string, unknown>).receipt_footer as string) ?? "Thank you",
           invoicePrefix: "INV-", defaultTaxBps: 500,
-        } : { ...base.pos.profile, workspaceId: wsId, name: "My Business" },
+        } : { ...base.pos.profile, workspaceId: wsId, name: "My Business", timezone },
         categories: (t.categories as Record<string, unknown>[]).map((c) => ({ id: c.id as string, workspaceId: wsId, name: c.name as string, archivedAt: (c.archived_at as string | null) ?? null })),
         products: (t.products as Record<string, unknown>[]).map((p) => ({
           id: p.id as string, workspaceId: wsId, categoryId: (p.category_id as string | null) ?? null,
@@ -61,27 +63,104 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
         })),
         orders: (t.orders as Record<string, unknown>[]).map((o) => ({
           id: o.id as string, workspaceId: wsId, status: o.status === "refunded" ? "refunded" as const : "completed" as const,
-          orderType: o.order_type as "dine_in" | "takeaway", items: [],
+          orderType: o.order_type as "dine_in" | "takeaway",
+          items: (t.orderItems as Record<string, unknown>[])
+            .filter((i) => i.order_id === o.id)
+            .map((i) => ({
+              productId: i.product_id as string, productName: i.product_name as string,
+              unitPricePaise: Number(i.unit_price_paise), quantity: Number(i.quantity),
+              lineSubtotalPaise: Number(i.line_subtotal_paise),
+              discountAllocatedPaise: Number(i.discount_allocated_paise),
+              taxBps: Number(i.tax_rate_basis_points), taxPaise: Number(i.tax_paise),
+              lineTotalPaise: Number(i.line_total_paise),
+            })),
           subtotalPaise: Number(o.subtotal_paise), discountPaise: Number(o.discount_paise),
           taxablePaise: Number(o.taxable_paise), taxPaise: Number(o.tax_paise), totalPaise: Number(o.total_paise),
           idempotencyKey: o.idempotency_key as string, createdBy: o.created_by as string,
-          businessDate: o.business_date as string, createdAt: o.created_at as string, refundReason: null,
+          businessDate: o.business_date as string, createdAt: o.created_at as string,
+          refundReason: (o.refund_reason as string | null) ?? null,
+          refundBusinessDate: (o.refund_business_date as string | null) ?? null,
+          refundedPaise: Number(o.refunded_paise ?? 0),
+          payloadHash: (o.payload_hash as string | null) ?? undefined,
         })),
-        invoices: (t.invoices as Record<string, unknown>[]).map((i) => ({
-          id: i.id as string, workspaceId: wsId, orderId: i.order_id as string,
-          invoiceNumber: i.invoice_number as string, sequenceValue: Number(i.sequence_value),
-          issuedAt: i.issued_at as string, status: i.status === "credited" ? "credited" as const : "issued" as const,
-          snapshot: (i.snapshot as PosInvoice["snapshot"]) ?? { businessName: "", address: "", taxId: "", receiptFooter: "", items: [], subtotalPaise: 0, discountPaise: 0, taxPaise: 0, totalPaise: 0, paymentMethod: "" },
+        invoices: (t.invoices as Record<string, unknown>[]).map((i) => {
+          // SQL snapshot keys are snake_case; map to the domain snapshot shape.
+          const snap = (i.snapshot ?? {}) as Record<string, unknown>;
+          const biz = (snap.business ?? {}) as Record<string, unknown>;
+          return {
+            id: i.id as string, workspaceId: wsId, orderId: i.order_id as string,
+            invoiceNumber: i.invoice_number as string, sequenceValue: Number(i.sequence_value),
+            issuedAt: i.issued_at as string, status: i.status === "credited" ? "credited" as const : "issued" as const,
+            snapshot: {
+              businessName: (biz.display_name as string) ?? "",
+              address: (biz.address as string) ?? "",
+              taxId: (biz.tax_identifier as string) ?? "",
+              receiptFooter: (biz.receipt_footer as string) ?? "",
+              items: ((snap.items ?? []) as Record<string, unknown>[]).map((x) => ({
+                productId: "", productName: x.product_name as string,
+                unitPricePaise: Number(x.unit_price_paise), quantity: Number(x.quantity),
+                lineSubtotalPaise: Number(x.line_subtotal_paise),
+                discountAllocatedPaise: Number(x.discount_allocated_paise),
+                taxBps: Number(x.tax_rate_basis_points), taxPaise: Number(x.tax_paise),
+                lineTotalPaise: Number(x.line_subtotal_paise) - Number(x.discount_allocated_paise) + Number(x.tax_paise),
+              })),
+              subtotalPaise: Number(snap.subtotal_paise ?? 0),
+              discountPaise: Number(snap.discount_paise ?? 0),
+              taxPaise: Number(snap.tax_paise ?? 0),
+              totalPaise: Number(snap.total_paise ?? 0),
+              paymentMethod: (snap.payment_method as string) ?? "",
+            },
+          };
+        }),
+        payments: (t.payments as Record<string, unknown>[]).map((pay) => ({
+          id: pay.id as string, orderId: pay.order_id as string,
+          method: pay.method as "cash" | "upi" | "card",
+          amountPaise: Number(pay.amount_paise),
+          tenderedPaise: pay.tendered_paise === null ? null : Number(pay.tendered_paise),
+          changePaise: pay.change_paise === null ? null : Number(pay.change_paise),
+          referenceNote: (pay.reference_note as string) ?? "",
+          status: pay.status === "refunded" ? "refunded" as const : "recorded" as const,
         })),
-        payments: [], suppliers: [], held: [], nextInvoiceSeq: (t.invoices as unknown[]).length + 1,
+        suppliers: [], held: [], nextInvoiceSeq: (t.invoices as unknown[]).length + 1,
+        inventoryAdjustments: [],
       };
-      const ledger = { ...base.ledger, accounts: (t.accounts as Record<string, unknown>[]).map((a) => ({
-        id: a.id as string, workspaceId: wsId, name: a.name as string,
-        type: a.account_type as "cash" | "bank" | "wallet" | "savings" | "credit_card",
-        kind: a.kind as "asset" | "liability", currency: "INR" as const,
-        archivedAt: (a.archived_at as string | null) ?? null,
-      })), transactions: [], entries: [], budgets: [], goals: [], goalContributions: [], recurring: [], debts: [], audit: [] };
-      setRemote({ pos, ledger, role: role === "cashier" ? "cashier" : "owner" });
+      const ledger: LedgerState = {
+        ...emptyLedger(),
+        workspaces: [{ id: wsId, type: "business", name: pos.profile.name, timezone, archivedAt }],
+        accounts: (t.accounts as Record<string, unknown>[]).map((a) => ({
+          id: a.id as string, workspaceId: wsId, name: a.name as string,
+          type: a.account_type as LedgerState["accounts"][0]["type"],
+          kind: a.kind as "asset" | "liability", currency: "INR" as const,
+          archivedAt: (a.archived_at as string | null) ?? null,
+        })),
+        categories: (t.ledgerCategories as Record<string, unknown>[]).map((c) => ({
+          id: c.id as string, workspaceId: wsId, name: c.name as string,
+          kind: c.kind as "income" | "expense", isSystem: Boolean(c.is_system),
+          archivedAt: (c.archived_at as string | null) ?? null,
+        })),
+        transactions: (t.transactions as Record<string, unknown>[]).map((x) => ({
+          id: x.id as string, workspaceId: wsId,
+          type: x.type as LedgerState["transactions"][0]["type"],
+          categoryId: (x.category_id as string | null) ?? null,
+          occurredOn: x.occurred_on as string, description: (x.description as string) ?? "",
+          notes: (x.notes as string) ?? "", status: x.status as "posted" | "reversed",
+          reversalOfId: (x.reversal_of_id as string | null) ?? null,
+          refundOfId: (x.related_transaction_id as string | null) ?? null,
+          transferGroupId: (x.transfer_group_id as string | null) ?? null,
+          idempotencyKey: x.idempotency_key as string, createdBy: x.created_by as string,
+          createdAt: x.created_at as string,
+          payloadHash: (x.payload_hash as string | null) ?? undefined,
+        })),
+        entries: (t.entries as Record<string, unknown>[]).map((e) => ({
+          id: e.id as string, transactionId: e.transaction_id as string,
+          accountId: e.account_id as string, amountPaise: Number(e.amount_paise),
+        })),
+      };
+      // Preserve the real membership role (Decision 04): admin/manager must
+      // never be presented as owner.
+      const safeRole: Role = (["owner", "admin", "manager", "cashier"] as const)
+        .includes(role as Role) ? role as Role : "cashier";
+      setRemote({ pos, ledger, role: safeRole });
     } catch (e) { setError(e instanceof Error ? e.message : "Failed to load business data"); }
   };
   useEffect(() => { void reload(); }, []);
@@ -95,11 +174,16 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
 
   if (!hydrated || !state) return <main className="p-8 text-center text-slate-500">Loading Orbis POS…</main>;
   const ws = workspaceId;
-  const today = dailySales(state.pos, ws, todayIST());
+  const isCashier = state.role === "cashier";
+  const visibleViews = isCashier
+    ? VIEWS.filter((v) => ["dashboard", "checkout", "orders", "products"].includes(v.id))
+    : VIEWS;
+  const effectiveView = visibleViews.some((v) => v.id === view) ? view : "checkout";
+  const today = dailySales(state.pos, ws, dateInTimezone(state.pos.profile.timezone));
   const accounts = state.ledger.accounts.filter((a) => a.workspaceId === ws && !a.archivedAt);
 
   return (
-    <Shell appName="Orbis POS" tagline="Smart Business Management" accent="#B45309" views={VIEWS} view={view} setView={setView}
+    <Shell appName="Orbis POS" tagline="Smart Business Management" accent="#B45309" views={visibleViews} view={effectiveView} setView={setView}
       userLabel={`${user.email} (${state.role})`} onSignOut={signOut}>
       {error && <p className="mb-4 rounded-xl bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950 dark:text-red-200" role="alert">{error}</p>}
       {notice && <p className="mb-4 rounded-xl bg-emerald-50 p-3 text-sm text-emerald-700 dark:bg-emerald-950 dark:text-emerald-200" role="status">{notice}</p>}
@@ -113,13 +197,13 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
         <span className="text-xs text-slate-500">{SUPABASE_MODE ? "Role from workspace membership." : "Demo role switch — cashier limits apply (10% discount cap, no refunds/expenses/settings edits)."}</span>
       </div>
 
-      {view === "dashboard" && (
+      {effectiveView === "dashboard" && (
         <div className="space-y-4">
           <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-            <Stat label="Today's sales" value={formatINR(today.grossPaise)} sub={`${today.orderCount} order(s)`} tone="pos" />
+            <Stat label="Today's sales" value={formatINR(today.netPaise)} sub={`${today.orderCount} order(s)`} tone="pos" />
             <Stat label="Tax collected today" value={formatINR(today.taxPaise)} sub="Inside sale totals" />
             <Stat label="Discounts today" value={formatINR(today.discountPaise)} />
-            <Stat label="Business cash + bank" value={formatINR(accounts.reduce((s, a) => s + accountBalance(state.ledger, a.id), 0))} sub="Ledger-derived (demo)" />
+            {!isCashier && <Stat label="Business cash + bank" value={formatINR(accounts.reduce((s, a) => s + accountBalance(state.ledger, a.id), 0))} sub="Ledger-derived" />}
           </div>
           <Card><BarChart title="Today by payment method (recorded only)"
             data={Object.entries(today.byMethod).map(([k, v]) => ({ label: k.toUpperCase(), value: v, display: formatINR(v) }))} />
@@ -133,12 +217,12 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
           </Card>
         </div>
       )}
-      {view === "checkout" && <Checkout state={state} ws={ws} user={user} apply={apply} run={run} />}
-      {view === "orders" && <Orders state={state} ws={ws} user={user} apply={apply} run={run} />}
-      {view === "products" && <Products state={state} ws={ws} apply={apply} run={run} />}
-      {view === "expenses" && <Expenses state={state} ws={ws} user={user} apply={apply} run={run} />}
-      {view === "reports" && <Reports state={state} ws={ws} />}
-      {view === "settings" && <Settings state={state} apply={apply} run={run} setLocal={setLocal} />}
+      {effectiveView === "checkout" && <Checkout state={state} ws={ws} user={user} apply={apply} run={run} />}
+      {effectiveView === "orders" && <Orders state={state} ws={ws} user={user} apply={apply} run={run} />}
+      {effectiveView === "products" && <Products state={state} ws={ws} user={user} apply={apply} run={run} />}
+      {effectiveView === "expenses" && <Expenses state={state} ws={ws} user={user} apply={apply} run={run} />}
+      {effectiveView === "reports" && <Reports state={state} ws={ws} />}
+      {effectiveView === "settings" && <Settings state={state} apply={apply} run={run} setLocal={setLocal} />}
     </Shell>
   );
 }
@@ -184,11 +268,13 @@ function Checkout({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
     next.pos.held = next.pos.held.filter((h) => h.id !== id); apply(next);
   };
 
+  const checkoutKey = useFormIdempotencyKey("checkout",
+    JSON.stringify([cart, discount, orderType, method, tendered, accountId]));
   const complete = () => void run(async () => {
     if (!totals) throw new Error("Cart is empty or invalid");
     const settle = accountId || accounts[0]?.id;
     if (!settle) throw new Error("Add a business cash/bank account in Settings first");
-    const key = uid("checkout");
+    const key = checkoutKey;
     if (SUPABASE_MODE) {
       await db.rpcCheckout({ workspaceId: ws, items: cart.map((l) => ({ product_id: l.productId, quantity: l.quantity })),
         discountPaise, orderType, paymentMethod: method,
@@ -199,7 +285,7 @@ function Checkout({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
       const r = checkout(state.pos, state.ledger, {
         workspaceId: ws, lines: cart, discountPaise, orderType, paymentMethod: method,
         tenderedPaise: method === "cash" && tendered ? parseRupees(tendered) : null,
-        businessDate: todayIST(), actorId: user.id, role: state.role as Role,
+        businessDate: dateInTimezone(state.pos.profile.timezone), actorId: user.id, role: state.role as Role,
         idempotencyKey: key, ledgerAccountId: settle,
       });
       apply({ ...state, pos: r.pos, ledger: r.ledger });
@@ -321,6 +407,7 @@ export function InvoiceView({ invoice }: { invoice: PosInvoice }) {
 }
 
 function Orders({ state, ws, user, apply, run }: Ctx & { user: { id: string } }) {
+  const promptKey = usePromptIdempotencyKeys();
   const [search, setSearch] = useState(""); const [date, setDate] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
   const orders = state.pos.orders.filter((o) => o.workspaceId === ws)
@@ -333,11 +420,14 @@ function Orders({ state, ws, user, apply, run }: Ctx & { user: { id: string } })
   const refund = (orderId: string) => {
     const reason = window.prompt("Refund reason (original invoice is preserved, marked credited):");
     if (!reason) return;
-    void run(() => {
-      if (SUPABASE_MODE) throw new Error("Supabase-mode refund RPC is an audit item — refunds currently run in demo mode; finalized invoices stay immutable in the database.");
+    void run(async () => {
       const settle = state.ledger.accounts.find((a) => a.workspaceId === ws && !a.archivedAt);
       if (!settle) throw new Error("No settlement account");
-      const r = refundOrder(state.pos, state.ledger, { orderId, reason, actorId: user.id, role: state.role as Role, businessDate: todayIST(), ledgerAccountId: settle.id });
+      if (SUPABASE_MODE) {
+        await db.rpcPosRefund({ orderId, reason, accountId: settle.id, idempotencyKey: promptKey("idem", `pos-refund:${orderId}`, reason) });
+        return;
+      }
+      const r = refundOrder(state.pos, state.ledger, { orderId, reason, actorId: user.id, role: state.role as Role, businessDate: dateInTimezone(state.pos.profile.timezone), ledgerAccountId: settle.id });
       apply({ ...state, pos: r.pos, ledger: r.ledger });
     }, "Refund recorded; stock and ledger restored.");
   };
@@ -358,7 +448,7 @@ function Orders({ state, ws, user, apply, run }: Ctx & { user: { id: string } })
                     {pay ? ` · ${pay.method.toUpperCase()}` : ""}{o.status === "refunded" ? ` · REFUNDED (${o.refundReason ?? ""})` : ""}</span></span>
                 <span className="flex items-center gap-2"><span className="font-semibold">{formatINR(o.totalPaise)}</span>
                   {inv && <button className="btn-ghost" onClick={() => setSelected(selected === inv.id ? null : inv.id)}>Invoice</button>}
-                  {o.status === "completed" && <button className="btn-ghost" onClick={() => refund(o.id)}>Refund</button>}
+                  {o.status === "completed" && state.role !== "cashier" && <button className="btn-ghost" onClick={() => refund(o.id)}>Refund</button>}
                 </span>
               </div>
               {inv && selected === inv.id && <InvoiceView invoice={inv} />}
@@ -369,22 +459,33 @@ function Orders({ state, ws, user, apply, run }: Ctx & { user: { id: string } })
   );
 }
 
-function Products({ state, ws, apply, run }: Ctx) {
+function Products({ state, ws, user, apply, run }: Ctx & { user: { id: string } }) {
   const [name, setName] = useState(""); const [price, setPrice] = useState("");
   const [catId, setCatId] = useState(""); const [tax, setTax] = useState("5");
   const [stock, setStock] = useState(""); const [newCat, setNewCat] = useState("");
   const [supplier, setSupplier] = useState("");
+  const promptKey = usePromptIdempotencyKeys();
   const mutate = (fn: (s: PosAppState) => void, ok: string) => void run(() => {
+    if (state.role === "cashier") throw new Error("Cashiers cannot edit products.");
     if (SUPABASE_MODE) throw new Error("Supabase-mode product writes need pos_products policies verified against a live project — audit item. Demo mode fully supports this.");
     const next = JSON.parse(JSON.stringify(state)) as PosAppState; fn(next); apply(next);
   }, ok);
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
-    mutate((next) => { next.pos.products.push({
-      id: uid("prod"), workspaceId: ws, categoryId: catId || null, name, sku: "",
-      pricePaise: parseRupees(price), taxBps: Math.round(Number(tax) * 100),
-      stockQty: stock === "" ? null : Number(stock), isAvailable: true, archivedAt: null,
-    }); }, "Product added.");
+    mutate((next) => {
+      const pricePaise = parseRupees(price);
+      if (pricePaise < 0) throw new Error("Price cannot be negative");
+      const taxBps = Math.round(Number(tax) * 100);
+      if (!Number.isFinite(taxBps) || taxBps < 0 || taxBps > 10000) throw new Error("Tax must be between 0% and 100%");
+      const stockQty = stock === "" ? null : Number(stock);
+      if (stockQty !== null && (!Number.isSafeInteger(stockQty) || stockQty < 0)) {
+        throw new Error("Stock must be a non-negative integer (blank = untracked)");
+      }
+      next.pos.products.push({
+        id: uid("prod"), workspaceId: ws, categoryId: catId || null, name: name.trim(), sku: "",
+        pricePaise, taxBps, stockQty, isAvailable: true, archivedAt: null,
+      });
+    }, "Product added.");
     setName(""); setPrice("");
   };
   return (
@@ -407,6 +508,25 @@ function Products({ state, ws, apply, run }: Ctx) {
                   <button className="underline" onClick={() => { const v = window.prompt(`New price for ${p.name} in ₹:`, String(p.pricePaise / 100));
                     if (v) mutate((n) => { const x = n.pos.products.find((y) => y.id === p.id); if (x) x.pricePaise = parseRupees(v); }, "Price updated. Past invoices keep their snapshot."); }}>Price</button>
                   <button className="underline" onClick={() => mutate((n) => { const x = n.pos.products.find((y) => y.id === p.id); if (x) x.archivedAt = new Date().toISOString(); }, "Product archived.")}>Archive</button>
+                  {state.role !== "cashier" && <button className="underline" onClick={() => {
+                    const v = window.prompt(`Set stock for ${p.name} to (current: ${p.stockQty === null ? "untracked" : p.stockQty}):`);
+                    if (v === null || v.trim() === "") return;
+                    const reason = window.prompt("Reason for stock adjustment (required, audited):");
+                    if (!reason) return;
+                    void run(async () => {
+                      const resultingQty = Number(v);
+                      const key = promptKey("adj", `stock:${p.id}`, `${v}:${reason}`);
+                      if (SUPABASE_MODE) {
+                        await db.rpcAdjustInventory({ workspaceId: ws, productId: p.id, resultingQty, reason, idempotencyKey: key });
+                      } else {
+                        const r = adjustInventory(state.pos, state.ledger, {
+                          workspaceId: ws, productId: p.id, resultingQty, reason,
+                          actorId: user.id, role: state.role as Role, idempotencyKey: key,
+                        });
+                        apply({ ...state, pos: r.pos, ledger: r.ledger });
+                      }
+                    }, "Stock adjusted (audited).");
+                  }}>Stock</button>}
                 </>}
               </td></tr>))}
           </tbody></table></div>
@@ -453,6 +573,8 @@ function Expenses({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
   const [vendor, setVendor] = useState(""); const [method, setMethod] = useState<"cash" | "upi" | "card">("cash");
   const [accountId, setAccountId] = useState("");
   const accounts = state.ledger.accounts.filter((a) => a.workspaceId === ws && !a.archivedAt);
+  const expenseKey = useFormIdempotencyKey("exp",
+    JSON.stringify([label, amount, vendor, method, accountId]));
   const expenses = state.ledger.transactions.filter((t) => t.workspaceId === ws && (t.type === "business_expense" || t.type === "expense"))
     .sort((a, b) => b.occurredOn.localeCompare(a.occurredOn));
   const submit = (e: React.FormEvent) => {
@@ -460,13 +582,13 @@ function Expenses({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
     void run(async () => {
       const settle = accountId || accounts[0]?.id;
       if (!settle) throw new Error("Add a business account first");
-      const amountPaise = parseRupees(amount); const key = uid("exp");
-      if (SUPABASE_MODE) await db.rpcPosExpense({ workspaceId: ws, categoryLabel: label, amountPaise, expenseDate: todayIST(), paymentMethod: method, accountId: settle, vendor, notes: "", idempotencyKey: key });
+      const amountPaise = parseRupees(amount); const key = expenseKey;
+      if (SUPABASE_MODE) await db.rpcPosExpense({ workspaceId: ws, categoryLabel: label, amountPaise, expenseDate: dateInTimezone(state.pos.profile.timezone), paymentMethod: method, accountId: settle, vendor, notes: "", idempotencyKey: key });
       else {
         const cat = state.ledger.categories.find((c) => c.workspaceId === ws && c.kind === "expense" && c.name.toLowerCase().includes(label.toLowerCase()))
           ?? state.ledger.categories.find((c) => c.workspaceId === ws && c.name === "Other Expense");
         const r = postTransaction(state.ledger, { workspaceId: ws, type: "expense", accountId: settle, categoryId: cat?.id ?? null,
-          amountPaise, occurredOn: todayIST(), description: `${label}${vendor ? ` — ${vendor}` : ""}`, actorId: user.id, idempotencyKey: key });
+          amountPaise, occurredOn: dateInTimezone(state.pos.profile.timezone), description: `${label}${vendor ? ` — ${vendor}` : ""}`, actorId: user.id, idempotencyKey: key });
         apply({ ...state, ledger: r.state });
       }
       setAmount(""); setVendor("");
@@ -509,18 +631,13 @@ function Expenses({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
 }
 
 function Reports({ state, ws }: { state: PosAppState; ws: string }) {
-  const month = currentMonthIST();
+  const timezone = state.pos.profile.timezone || "Asia/Kolkata";
+  const month = currentMonthInTimezone(timezone);
   const flows = monthlyFlows(state.ledger, ws, month);
-  const days = useMemo(() => {
-    const out: { label: string; value: number; display: string }[] = [];
-    for (let i = 6; i >= 0; i--) {
-      const d = new Date(); d.setDate(d.getDate() - i);
-      const iso = d.toISOString().slice(0, 10);
-      const s = dailySales(state.pos, ws, iso);
-      out.push({ label: iso.slice(5), value: s.grossPaise, display: formatINR(s.grossPaise) });
-    }
-    return out;
-  }, [state.pos, ws]);
+  const days = useMemo(() => lastBusinessDates(7, timezone).map((iso) => {
+    const s = dailySales(state.pos, ws, iso);
+    return { label: iso.slice(5), value: s.netPaise, display: formatINR(s.netPaise) };
+  }), [state.pos, ws, timezone]);
   const exportCsv = () => {
     const rows: (string | number)[][] = [["invoice", "date", "type", "status", "subtotal_paise", "discount_paise", "tax_paise", "total_paise"]];
     for (const o of state.pos.orders.filter((x) => x.workspaceId === ws)) {
@@ -537,7 +654,7 @@ function Reports({ state, ws }: { state: PosAppState; ws: string }) {
         <Stat label="Cash result (simplified)" value={formatINR(flows.incomePaise - flows.expensePaise)} sub="Not statutory profit — no COGS/depreciation" />
         <Stat label="Orders total" value={String(state.pos.orders.filter((o) => o.workspaceId === ws && o.status === "completed").length)} />
       </div>
-      <Card><BarChart title="Daily sales, last 7 days" data={days} /></Card>
+      <Card><BarChart title={`Daily net sales, last 7 days (${timezone})`} data={days} /></Card>
       <Card>
         <h2 className="mb-2 font-semibold">Export</h2>
         <button className="btn" onClick={exportCsv}>Export orders CSV</button>
@@ -563,7 +680,7 @@ function Settings({ state, apply, run, setLocal }: { state: PosAppState; apply: 
     if (SUPABASE_MODE) throw new Error("Use create_account_with_opening RPC after live verification — audit item.");
     const { createAccountWithOpening } = await import("@orbis/personal");
     const r = createAccountWithOpening(state.ledger, { workspaceId: state.pos.profile.workspaceId, name: accName, type: "bank",
-      openingPaise: parseRupees(accOpening || "0"), openingOn: todayIST(), actorId: "demo-owner", idempotencyKey: uid("idem") });
+      openingPaise: parseRupees(accOpening || "0"), openingOn: dateInTimezone(state.pos.profile.timezone), actorId: "demo-owner", idempotencyKey: `pos-acc:${accName.trim().toLowerCase()}:${accOpening}` });
     apply({ ...state, ledger: r.state }); setAccName("");
   }, "Business account added.");
   return (
@@ -578,6 +695,13 @@ function Settings({ state, apply, run, setLocal }: { state: PosAppState; apply: 
           <div><label htmlFor="bt">Tax ID / GSTIN (only if you have one — never invented)</label><input id="bt" value={profile.taxId} onChange={(e) => setProfile({ ...profile, taxId: e.target.value })} /></div>
           <div><label htmlFor="bf">Receipt footer</label><input id="bf" value={profile.receiptFooter} onChange={(e) => setProfile({ ...profile, receiptFooter: e.target.value })} /></div>
           <div><label htmlFor="bpre">Invoice prefix</label><input id="bpre" value={profile.invoicePrefix} onChange={(e) => setProfile({ ...profile, invoicePrefix: e.target.value })} /></div>
+          <div><label htmlFor="btz">Business timezone (reports)</label>
+            <select id="btz" value={profile.timezone} onChange={(e) => setProfile({ ...profile, timezone: e.target.value })}>
+              <option value="Asia/Kolkata">Asia/Kolkata (default)</option>
+              <option value="UTC">UTC</option>
+              <option value="Asia/Dubai">Asia/Dubai</option>
+              <option value="Asia/Singapore">Asia/Singapore</option>
+            </select></div>
           <div className="flex items-end"><button className="btn w-full justify-center">Save profile</button></div>
         </form>
       </Card>

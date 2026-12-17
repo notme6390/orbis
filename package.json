@@ -3,7 +3,7 @@
   "devDependencies": {
     "@types/node": "22.18.6",
     "typescript": "5.9.3",
-    "vitest": "3.2.4"
+    "vitest": "^5.1.2"
   },
   "engines": {
     "node": ">=20"
@@ -23,5 +23,10 @@
   "workspaces": [
     "apps/*",
     "packages/*"
-  ]
+  ],
+  "overrides": {
+    "next": {
+      "postcss": "8.5.35"
+    }
+  }
 }

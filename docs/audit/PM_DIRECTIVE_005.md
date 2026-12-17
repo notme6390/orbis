@@ -61,3 +61,30 @@ be recorded here; nothing marked passed until executed.
 - Remaining blockers: Phase D preview URLs, Phase E E2E results +
   screenshots, disposable-project deletion confirmation, merge
   approval (not granted), partial POS refunds (next milestone).
+
+## Phase D/E update (2026-12-17 evening)
+- Previews live connected only to orbis-dev (branch aliases):
+  Money/POS/One `*-git-audit-fixes-full-suhailpmtdr2222-6269.vercel.app`;
+  Preview env vars only, production demos unchanged. No TEST indicator yet (P1 backlog).
+- E2E: Money register/login/account/income/expense/persistence PASS (₹13,800);
+  One cross-app/switching/owner-draw ₹500 PASS; POS profile/account/product/
+  checkout INV-000001 ₹105 PASS after ungating writes; default settlement +
+  blank tendered fixed PASS (INV-000002/3).
+- Refund: in-page reason form committed `5b6c958`, uploaded `12a0962`, CI green;
+  preview deploy blocked by Vercel free 100 deployments/day — retest Dec 18.
+  Do not buy plan/retry repeatedly (PM instruction).
+- Tests 46/46, npm audit 0, CI green, PR #1 open unmerged.
+
+## Dec 18 retest checklist
+1. Deploy POS preview from audit-fixes-full HEAD; confirm deployed commit = GitHub HEAD.
+2. Refund INV-000001 in-page reason; verify message, invoice preserved, refund
+   amount ₹105, ledger sale_refund entry, stock 7→8 if restocked, daily sales net.
+3. Duplicate refund attempt denied/capped; reload persistence.
+4. Manager allowed, cashier denied (UI + RPC).
+5. Screenshots desktop+mobile; CI green confirm; final report to PM.
+6. Ask Suhail final confirmation before deleting orbis-schema-test (ysmspulzmnfmccfrfdnd).
+
+## Sanitized evidence summary
+Phase C fresh 35/35 (mxrawuf0), orbis-dev 35/35 (mxr336oi), schema 24/24 RLS/
+30 functions/43 policies both, migrations 1–6 Success, CI green, audit 0.
+No secrets/passwords/service-role keys in docs.

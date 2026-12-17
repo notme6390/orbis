@@ -1,4 +1,11 @@
-# ORBIS — Known Limitations (16 December 2026)
+# ORBIS — Known Limitations (updated 17 December 2026)
+
+## Update 2026-12-17 (supersedes stale items below)
+- SQL HAS run live: orbis-dev + fresh orbis-schema-test, acceptance 35/35 both.
+- npm audit 0 via CI; GitHub Actions green; repo public by Suhail decision.
+- POS Supabase writes ungated; refund in-page fix awaiting Dec 18 preview deploy (Vercel quota).
+- Partial refunds: detailed plan ready, not implemented. TEST indicator + mobile E2E pending.
+- Disposable orbis-schema-test deletion needs Suhail final confirmation.
 
 Honest list. Nothing here is dressed up; "unverified" means exactly that.
 

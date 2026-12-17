@@ -8,6 +8,12 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: 22, cache: npm }
       - run: npm ci
+      # Dependency audit (PM Directive 004): full report in logs, CI fails
+      # only on high/critical. See docs/audit/DEPENDENCY_SECURITY.md.
+      - name: npm audit (full report)
+        run: npm audit || true
+      - name: npm audit (fail on high/critical)
+        run: npm audit --audit-level=high
       - run: npm test
       - run: npm run typecheck
       - run: npm run lint

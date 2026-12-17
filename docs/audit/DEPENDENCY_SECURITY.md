@@ -115,3 +115,21 @@ print-to-PDF; PWA is a hand-written `public/sw.js` service worker +
 `npm audit --audit-level=high` (CI fails on high/critical; low/moderate
 visible but non-blocking). Local audit remains policy-blocked (403, not a
 pass) until the first CI run on audit-fixes-full records a real result.
+
+### CI audit findings fixed (2026-12-17)
+CI `npm audit` reported 5 vulnerabilities (2 moderate, 1 high, 2 critical),
+including postcss high (XSS via unescaped `</style>`, CVE-2026-41305, fixed
+8.5.10; later source-map advisories fixed through 8.5.23) and tinypool
+critical prototype-pollution gadgets (CVE-2026-104848/104849, fixed
+2.1.1/2.1.2) via vitest. Local `npm audit`/`npm audit fix` remain
+policy-blocked (403), so targeted updates were applied via the registry:
+- vitest 3.2.4 → **5.1.2** (removes tinypool and old @vitest/mocker/vite
+  chain entirely; vite now 8.4.4). Tinypool no longer in the tree.
+- postcss direct 8.5.6 → **8.5.35** in all three apps.
+- npm `overrides: { next: { postcss: 8.5.35 } }` lifts Next 15.5.31's
+  bundled postcss 8.4.31; `npm ls postcss` shows only 8.5.35 deduped.
+  Next/React pin unchanged (next 15.5.31, react/react-dom 19.1.1).
+Verification after `npm ci`: tests **44/44**, typecheck pass, lint pass,
+build pass ×3. CI re-run must confirm audit count drops to 0 (or report
+any remainder) — local audit endpoint is blocked, so this is not claimed
+as a local audit pass.

@@ -967,6 +967,33 @@ async function main() {
   });
 
 
+  // Stage C (47th check). Requires migration
+  // 20261219000400_directive_007b2_stage_c.sql.
+  await check('007B.2 Stage C profitability/P&L/ageing/count observation', async () => {
+    const M = U.manager.client, C = U.cashier.client, O = U.owner.client;
+    const prof = await must(M.rpc('pos_profitability_report',
+      { p_workspace_id: biz, p_from_date: '2026-01-01', p_to_date: '2027-12-31' }), 'profitability');
+    assert('fully_costed_gross_profit_paise' in prof, 'matched-population fields present');
+    assert(['complete','incomplete','no_sales'].includes(prof.completeness), 'completeness labelled');
+    eq(Number(prof.fully_costed_net_revenue_paise) + Number(prof.partially_costed_net_revenue_paise)
+      + Number(prof.uncosted_net_revenue_paise), Number(prof.total_net_revenue_paise),
+      'revenue populations sum to total');
+    await mustFail(C.rpc('pos_profitability_report',
+      { p_workspace_id: biz, p_from_date: '2026-01-01', p_to_date: '2027-12-31' }),
+      'cashier profitability', /cashier|manager|permission/);
+    const pnl = await must(O.rpc('management_pnl_report',
+      { p_workspace_id: biz, p_from_date: '2026-01-01', p_to_date: '2027-12-31' }), 'pnl');
+    assert(pnl.cash_flow && pnl.balance_sheet_items, 'cash flow + balance items separate');
+    await mustFail(M.rpc('management_pnl_report',
+      { p_workspace_id: biz, p_from_date: '2026-01-01', p_to_date: '2027-12-31' }),
+      'manager pnl', /owner\/admin/);
+    const ageing = await must(M.rpc('supplier_ageing_report',
+      { p_workspace_id: biz, p_as_of: '2027-02-01' }), 'ageing');
+    assert(Array.isArray(ageing.suppliers), 'ageing suppliers array');
+    return `completeness=${prof.completeness}, populations reconcile, P&L gated, ageing ok`;
+  });
+
+
   const passed = results.filter(r => r.ok).length;
   console.log(`\nSUMMARY ${passed}/${results.length} passed, ${results.length - passed} failed (run ${run})`);
   if (passed !== results.length) process.exitCode = 1;

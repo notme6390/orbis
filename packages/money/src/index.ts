@@ -116,9 +116,16 @@ export function formatPercent(ratio: number | null): string {
 
 /** Escape a CSV cell, including formula-injection neutralization. */
 export function csvCell(value: string | number): string {
-  let s = String(value);
-  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
-  if (/[",\n]/.test(s)) s = '"' + s.replace(/"/g, '""') + '"';
+  // Typed numbers are never formulas: a negative amount_paise must export
+  // as -500, not the text '-500. Only string cells are neutralized,
+  // including when whitespace precedes the formula character.
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new Error(`CSV number cell must be finite, got ${value}`);
+    return String(value);
+  }
+  let s = value;
+  if (/^\s*[=+\-@|]/.test(s) || /^[\t\r]/.test(s)) s = "'" + s;
+  if (/[",\n\r]/.test(s)) s = '"' + s.replace(/"/g, '""') + '"';
   return s;
 }
 export function toCsv(rows: (string | number)[][]): string {
@@ -127,6 +134,7 @@ export function toCsv(rows: (string | number)[][]): string {
 
 /** Parse CSV text (RFC4180-ish: quotes, commas, CRLF). Returns rows of strings. */
 export function parseCsv(text: string): string[][] {
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1); // Excel BOM
   const rows: string[][] = [];
   let row: string[] = [], cell = "", inQuotes = false;
   for (let i = 0; i < text.length; i++) {
@@ -134,7 +142,8 @@ export function parseCsv(text: string): string[][] {
     if (inQuotes) {
       if (c === '"') { if (text[i + 1] === '"') { cell += '"'; i++; } else inQuotes = false; }
       else cell += c;
-    } else if (c === '"') inQuotes = true;
+    } else if (c === '"' && cell === "") inQuotes = true;
+    else if (c === '"') cell += c; // quote inside an unquoted field is literal
     else if (c === ",") { row.push(cell); cell = ""; }
     else if (c === "\n" || c === "\r") {
       if (c === "\r" && text[i + 1] === "\n") i++;
@@ -143,6 +152,7 @@ export function parseCsv(text: string): string[][] {
       row = [];
     } else cell += c;
   }
+  if (inQuotes) throw new Error("Unterminated quoted CSV field");
   row.push(cell);
   if (row.some((v) => v.trim() !== "")) rows.push(row);
   return rows;

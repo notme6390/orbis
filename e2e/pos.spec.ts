@@ -341,10 +341,10 @@ test.describe("Orbis POS failure paths", () => {
     await expect(page.getByText(/Invoice INV-0001/)).toBeVisible();
   });
 
-  test("007B.2 Stage A inventory item + goods receipt + payable", async ({ page }) => {
+  test("007B.2 Stage B inventory item + goods receipt + payable", async ({ page }) => {
     await page.goto("/");
     await navTo(page, "Inventory");
-    await expect(page.getByRole("heading", { name: /Inventory \(007B\.2 Stage A\)/ })).toBeVisible();
+    await expect(page.getByRole("heading", { name: /Inventory \(007B\.2 Stage B\)/ })).toBeVisible();
     const name = marker("Milk");
     await page.getByLabel("Item name").fill(name);
     await page.getByRole("button", { name: "Add item" }).click();
@@ -361,5 +361,52 @@ test.describe("Orbis POS failure paths", () => {
     await page.getByRole("button", { name: "cashier", exact: true }).click();
     const nav = page.getByRole("navigation", { name: "Main" });
     await expect(nav.getByRole("button", { name: "Inventory", exact: true })).toBeHidden();
+  });
+
+  test("007B.2 Stage B recipes, wastage, cutover; cashier has no Inventory nav", async ({ page }) => {
+    await page.goto("/");
+    await navTo(page, "Inventory");
+    await expect(page.getByRole("heading", { name: /Inventory \(007B\.2 Stage B\)/ })).toBeVisible();
+    // Seeded active Cappuccino recipe: Fixture-A theoretical cost ₹28.45.
+    await expect(page.getByRole("heading", { name: "Recipes" })).toBeVisible();
+    const cappuccino = page.locator("li").filter({ hasText: "Cappuccino v1" });
+    await expect(cappuccino).toContainText("active");
+    await expect(cappuccino).toContainText(/theoretical cost ₹28\.45\/unit/);
+    await expect(cappuccino).toContainText(/est\. margin/);
+    // Create + activate a draft recipe for Espresso (100 ml milk).
+    await page.getByLabel("Recipe product").selectOption({ label: "Espresso" });
+    await page.getByLabel("Ingredient 1", { exact: true }).selectOption({ label: "Milk (ml)" });
+    await page.getByLabel(/Ingredient 1 amount/).fill("100");
+    await page.getByRole("button", { name: "Create recipe draft" }).click();
+    await expectNotice(page, /Recipe draft created/);
+    const espresso = page.locator("li").filter({ hasText: "Espresso v1" });
+    await expect(espresso).toContainText("draft");
+    await espresso.getByRole("button", { name: "Activate" }).click();
+    await expectNotice(page, /Recipe activated/);
+    await expect(espresso).toContainText("active");
+    // Wastage 500 ml milk at ₹65/L = ₹32.50, reported separately from COGS.
+    await page.getByLabel("Wastage ingredient").selectOption({ label: "Milk (ml)" });
+    await page.getByLabel(/Wastage amount/).fill("500");
+    await page.getByLabel("Wastage reason").fill("e2e spoiled");
+    await page.getByRole("button", { name: "Post wastage" }).click();
+    await expectNotice(page, /Wastage posted/);
+    await expect(page.getByText(/Total wastage cost/)).toBeVisible();
+    await expect(page.getByText("₹32.50").first()).toBeVisible();
+    await expect(page.getByText(/24,500 ml/)).toBeVisible(); // seeded 25,000 - 500
+    // ORB-018 cutover: legacy tracked products become direct inventory.
+    const cutoverDialog = acceptNextDialog(page);
+    await page.getByRole("button", { name: "Migrate product stock to inventory" }).click();
+    expect(await cutoverDialog).toContain("exactly once");
+    await expectNotice(page, /Stock cutover finished/);
+    await expect(page.getByText(/Cutover: \d+ migrated/)).toBeVisible();
+    await navTo(page, "Products");
+    const sandwich = page.locator("tr").filter({ hasText: "Veg Sandwich" });
+    await expect(sandwich).toContainText("direct");
+    // Cashier: no Inventory/Suppliers nav, no costing column on Products.
+    await page.getByRole("button", { name: "cashier", exact: true }).click();
+    const nav = page.getByRole("navigation", { name: "Main" });
+    await expect(nav.getByRole("button", { name: "Inventory", exact: true })).toBeHidden();
+    await expect(nav.getByRole("button", { name: "Suppliers", exact: true })).toBeHidden();
+    await expect(page.getByRole("columnheader", { name: "Costing" })).toBeHidden();
   });
 });

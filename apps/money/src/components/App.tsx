@@ -7,7 +7,7 @@ import {
   createAccountWithOpening, currentMonthIST, todayIST, uid, prevMonth, nextMonth,
   monthlyFlows, refundableRemainingPaise, createDebtWithLiability, recordDebtPayment,
   upsertBudget, createGoal, addGoalContribution, createRecurringItem, markRecurringPaid,
-  migrateLegacyDebts, monthlyEquivalentPaise, parseTransactionImportRow, transactionImportKey,
+  migrateLegacyDebts, monthlyEquivalentPaise, parseTransactionImportRow, planTransactionImport,
   type RecurringFrequency,
 } from "@orbis/personal";
 import { Card, Stat, EmptyState, ProgressBar, BarChart } from "@orbis/ui";
@@ -492,7 +492,7 @@ function Recurring({ state, ws, accounts, categories, user, apply, run }: Ctx & 
     void run(async () => {
       if (!name.trim()) throw new Error("Recurring item name is required");
       if (parseRupees(amount) <= 0) throw new Error("Recurring amount must be greater than zero");
-      if (SUPABASE_MODE) await db.insertRow("recurring_items", { workspace_id: ws, name: name.trim(), kind, amount_paise: parseRupees(amount), category_id: categoryId || null, account_id: accountId || null, frequency, next_due_on: due });
+      if (SUPABASE_MODE) await db.insertRow("recurring_items", { workspace_id: ws, name: name.trim(), kind, amount_paise: parseRupees(amount), category_id: categoryId || null, account_id: accountId || null, frequency, next_due_on: due, anchor_day: Number(due.slice(8, 10)) });
       else apply(createRecurringItem(state, {
         workspaceId: ws, name, kind, amountPaise: parseRupees(amount),
         categoryId: categoryId || null, accountId: accountId || null,
@@ -776,21 +776,39 @@ function ImportExport({ state, ws, accounts, categories, user, apply, run, catNa
     if (!importAccount) throw new Error("Choose the account these rows belong to");
     const errs: string[] = []; let next = state; let imported = 0; let duplicates = 0;
     const dataRows = rows.filter((r) => !/^date$/i.test(r[0]?.trim() ?? ""));
+    // Parse every row first, then plan occurrence-aware against the keys
+    // already posted (ORB-010): identical rows in one file all import the
+    // first time, a re-import skips them as duplicates, and legacy
+    // pre-007A keys count as already imported. Planning up front gives
+    // Supabase mode real duplicate counting too (duplicates are skipped
+    // without an RPC instead of silently counted as imported).
+    const parsed: { rowNo: number; row: ReturnType<typeof parseTransactionImportRow>; rawDescription?: string }[] = [];
     for (let i = 0; i < dataRows.length; i++) {
       try {
-        const { date, type, description, category, amountPaise } = parseTransactionImportRow(dataRows[i]);
+        parsed.push({ rowNo: i + 1, row: parseTransactionImportRow(dataRows[i]), rawDescription: dataRows[i][2] });
+      } catch (e) { errs.push(`Row ${i + 1}: ${e instanceof Error ? e.message : "invalid"}`); }
+    }
+    const plan = planTransactionImport(
+      state.transactions.filter((t) => t.workspaceId === ws).map((t) => t.idempotencyKey),
+      importAccount,
+      parsed.map((p) => ({ ...p.row, rawDescription: p.rawDescription })),
+    );
+    for (let i = 0; i < parsed.length; i++) {
+      const { date, type, description, category, amountPaise } = parsed[i].row;
+      const entry = plan[i];
+      if (entry.duplicate || !entry.key) { duplicates++; continue; }
+      try {
         const cat = categories.find((c) => !c.archivedAt && c.name.toLowerCase() === category.toLowerCase() && c.kind === type);
-        const key = transactionImportKey(importAccount, { date, type, description, category, amountPaise });
-        const before = next.transactions.length;
         if (SUPABASE_MODE) {
-          await db.rpcPostTransaction({ workspaceId: ws, type, accountId: importAccount, categoryId: cat?.id ?? null, amountPaise, occurredOn: date, description, idempotencyKey: key });
+          await db.rpcPostTransaction({ workspaceId: ws, type, accountId: importAccount, categoryId: cat?.id ?? null, amountPaise, occurredOn: date, description, idempotencyKey: entry.key });
           imported++;
         } else {
-          const r = postTransaction(next, { workspaceId: ws, type, accountId: importAccount, categoryId: cat?.id ?? null, amountPaise, occurredOn: date, description, actorId: user.id, idempotencyKey: key });
+          const before = next.transactions.length;
+          const r = postTransaction(next, { workspaceId: ws, type, accountId: importAccount, categoryId: cat?.id ?? null, amountPaise, occurredOn: date, description, actorId: user.id, idempotencyKey: entry.key });
           next = r.state;
           if (r.duplicate || next.transactions.length === before) duplicates++; else imported++;
         }
-      } catch (e) { errs.push(`Row ${i + 1}: ${e instanceof Error ? e.message : "invalid"}`); }
+      } catch (e) { errs.push(`Row ${parsed[i].rowNo}: ${e instanceof Error ? e.message : "invalid"}`); }
     }
     if (!SUPABASE_MODE) apply(next);
     setErrors(errs);
@@ -807,7 +825,7 @@ function ImportExport({ state, ws, accounts, categories, user, apply, run, catNa
       </Card>
       <Card>
         <h2 className="mb-2 font-semibold">Import CSV</h2>
-        <p className="mb-3 text-sm text-slate-500">Columns: <code>date,type,description,category,amount_rupees</code> — date as YYYY-MM-DD, type income/expense. Duplicates (same date/type/description/amount) are detected by idempotency key and skipped.</p>
+        <p className="mb-3 text-sm text-slate-500">Columns: <code>date,type,description,category,amount_rupees</code> — date as YYYY-MM-DD, type income/expense. Duplicates already imported (including older imports) are detected and skipped; identical rows within one file each import once.</p>
         <div className="grid gap-3 sm:grid-cols-2">
           <div><label htmlFor="imp-acc">Import into account</label>
             <select id="imp-acc" value={importAccount} onChange={(e) => setImportAccount(e.target.value)}>

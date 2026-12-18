@@ -1,6 +1,9 @@
 /**
  * @orbis/business — POS + owner-transfer domain logic shared by Orbis POS and Orbis One.
- * Tax-exclusive pricing: tax is added on the discounted taxable amount.
+ * Pricing modes (007B.1): tax-exclusive adds tax on discounted taxable value;
+ * tax-inclusive extracts tax from the discounted customer total. Discount is
+ * allocated proportionally on gross line amounts (largest remainder), then
+ * per-line taxable/tax are derived and rounded half-up once per line.
  * Percentages are integer basis points (5% = 500). Money is integer paise.
  * Finalized invoices are immutable snapshots. Checkout is idempotent and posts
  * a ledger entry to the business workspace (sale) so Orbis One can consolidate.
@@ -14,15 +17,18 @@ import {
 } from "@orbis/personal";
 
 export type Role = "owner" | "admin" | "manager" | "cashier";
+export type PricingMode = "tax_exclusive" | "tax_inclusive";
 export interface BusinessProfile {
   workspaceId: string; name: string; address: string; phone: string; email: string;
   taxId: string; currency: "INR"; timezone: string; receiptFooter: string;
   invoicePrefix: string; defaultTaxBps: number;
+  defaultPricingMode?: PricingMode;
 }
 export interface PosCategory { id: string; workspaceId: string; name: string; archivedAt: string | null; }
 export interface PosProduct {
   id: string; workspaceId: string; categoryId: string | null; name: string; sku: string;
   pricePaise: Paise; taxBps: number; stockQty: number | null; // null = not tracked
+  pricingMode?: PricingMode; // absent = business default / tax_exclusive (legacy)
   isAvailable: boolean; archivedAt: string | null;
 }
 export interface CartLine { productId: string; quantity: number; }
@@ -32,6 +38,8 @@ export interface OrderItemSnapshot {
   productId: string; productName: string; unitPricePaise: Paise; quantity: number;
   lineSubtotalPaise: Paise; discountAllocatedPaise: Paise; taxBps: number;
   taxPaise: Paise; lineTotalPaise: Paise;
+  /** Immutable pricing snapshot (007B.1); absent in pre-007B data = exclusive. */
+  pricingMode?: PricingMode; taxablePaise?: Paise;
 }
 export interface PosOrder {
   id: string; workspaceId: string; status: "completed" | "partially_refunded" | "refunded";
@@ -108,7 +116,18 @@ export interface PosInvoice {
   sequenceValue: number; issuedAt: string; status: "issued" | "partially_credited" | "credited";
   snapshot: { businessName: string; address: string; taxId: string; receiptFooter: string; items: OrderItemSnapshot[]; subtotalPaise: Paise; discountPaise: Paise; taxPaise: Paise; totalPaise: Paise; paymentMethod: string };
 }
-export interface Supplier { id: string; workspaceId: string; name: string; phone: string; archivedAt: string | null; }
+export interface Supplier {
+  id: string; workspaceId: string; name: string; phone: string; archivedAt: string | null;
+  contactPerson?: string; email?: string; address?: string; category?: string;
+  notes?: string; createdBy?: string; createdAt?: string; updatedAt?: string;
+}
+export interface StaffMember { userId: string; email: string; role: Role; joinedAt: string; }
+export interface StaffInvitation {
+  id: string; workspaceId: string; email: string; role: Exclude<Role, "owner">;
+  tokenHash: string; invitedBy: string; expiresAt: string;
+  status: "pending" | "accepted" | "cancelled" | "expired";
+  acceptedBy?: string | null; createdAt: string;
+}
 export interface HeldOrder { id: string; label: string; lines: CartLine[]; orderType: "dine_in" | "takeaway"; createdAt: string; }
 
 export interface InventoryAdjustment {
@@ -123,6 +142,7 @@ export interface PosState {
   inventoryAdjustments?: InventoryAdjustment[];
   refunds?: PosRefund[]; creditNotes?: CreditNote[]; nextCreditNoteSeq?: number;
   customers?: PosCustomer[]; refundReversals?: PosRefundReversal[];
+  staffMembers?: StaffMember[]; staffInvitations?: StaffInvitation[];
 }
 
 export interface CheckoutTotals {
@@ -136,7 +156,7 @@ export interface CheckoutTotals {
  * tax computed per line on the discounted amount, rounded half-up to paise.
  * Fixture: ₹350 − ₹20 discount + 5% tax = ₹346.50.
  */
-export function computeCheckout(products: PosProduct[], lines: CartLine[], discountPaise: Paise): CheckoutTotals {
+export function computeCheckout(products: PosProduct[], lines: CartLine[], discountPaise: Paise, defaultPricingMode: PricingMode = "tax_exclusive"): CheckoutTotals {
   if (!lines.length) throw new Error("Cart is empty");
   assertPaise(discountPaise, "discount");
   if (discountPaise < 0) throw new Error("Discount cannot be negative");
@@ -168,17 +188,28 @@ export function computeCheckout(products: PosProduct[], lines: CartLine[], disco
   // ORB-006: exact BigInt largest-remainder allocation, no float intermediates.
   const alloc = allocateProportional(discountPaise, resolved.map((r) => r.lineSubtotal));
   const items: OrderItemSnapshot[] = resolved.map((r, i) => {
-    const taxable = r.lineSubtotal - alloc[i];
-    const tax = percentOf(taxable, r.p.taxBps);
+    const mode: PricingMode = r.p.pricingMode ?? defaultPricingMode;
+    if (mode !== "tax_exclusive" && mode !== "tax_inclusive") throw new Error(`${r.p.name} has invalid pricing mode`);
+    const net = r.lineSubtotal - alloc[i]; // customer amount before exclusive tax / incl. tax
+    let taxable: Paise; let tax: Paise; let total: Paise;
+    if (mode === "tax_inclusive") {
+      total = net;
+      // taxable = round-half-up(total * 10000 / (10000 + bps)), exact BigInt.
+      taxable = r.p.taxBps === 0 ? total
+        : Number((2n * BigInt(total) * 10000n + BigInt(10000 + r.p.taxBps)) / (2n * BigInt(10000 + r.p.taxBps)));
+      tax = total - taxable;
+    } else {
+      taxable = net; tax = percentOf(taxable, r.p.taxBps); total = taxable + tax;
+    }
     return {
       productId: r.p.id, productName: r.p.name, unitPricePaise: r.p.pricePaise,
       quantity: r.quantity, lineSubtotalPaise: r.lineSubtotal,
       discountAllocatedPaise: alloc[i], taxBps: r.p.taxBps, taxPaise: tax,
-      lineTotalPaise: taxable + tax,
+      lineTotalPaise: total, pricingMode: mode, taxablePaise: taxable,
     };
   });
   const taxPaise = add(...items.map((i) => i.taxPaise));
-  const taxablePaise = subtotal - discountPaise;
+  const taxablePaise = add(...items.map((i) => i.taxablePaise ?? (i.lineSubtotalPaise - i.discountAllocatedPaise)));
   return { items, subtotalPaise: subtotal, discountPaise, taxablePaise, taxPaise, totalPaise: add(taxablePaise, taxPaise) };
 }
 
@@ -235,7 +266,7 @@ export function checkout(
   }
   // Role cap: cashiers may discount at most 10% of subtotal, exact
   // cross-multiplication (no rounding up of the cap — ORB-006).
-  const totals = computeCheckout(pos.products, input.lines, input.discountPaise);
+  const totals = computeCheckout(pos.products, input.lines, input.discountPaise, pos.profile.defaultPricingMode ?? "tax_exclusive");
   if (input.role === "cashier" && BigInt(input.discountPaise) * 10000n > BigInt(totals.subtotalPaise) * 1000n) {
     throw new Error("Cashier discount limit is 10% — ask the owner/manager");
   }
@@ -450,7 +481,10 @@ export function computePartialRefund(
     const subtotalPaise = cumulativeComponent(item.lineSubtotalPaise, cumQty, item.quantity) - priorSub;
     const discountPaise = cumulativeComponent(item.discountAllocatedPaise, cumQty, item.quantity) - priorDisc;
     const taxPaise = cumulativeComponent(item.taxPaise, cumQty, item.quantity) - priorTax;
-    const totalPaise = subtotalPaise - discountPaise + taxPaise;
+    // Total from cumulative line total (exact for inclusive lines, where
+    // subtotal - discount already contains tax; also avoids 1p drift).
+    const priorTotal = priorItems.reduce((s2, i) => s2 + i.totalPaise, 0);
+    const totalPaise = cumulativeComponent(item.lineTotalPaise, cumQty, item.quantity) - priorTotal;
     if (subtotalPaise < 0 || discountPaise < 0 || taxPaise < 0 || totalPaise < 0) {
       throw new Error("Refund allocation would be negative — data integrity error");
     }
@@ -1312,7 +1346,10 @@ export function reverseCreditNote(pos: PosState, ledger: LedgerState,
     orderId: refund.orderId, mode: input.mode, reason: input.reason.trim(),
     authorizedBy: input.actorId, businessDate: input.businessDate,
     settlementAccountId: accountId,
-    settlementMethod: input.settlementMethod ?? (input.mode === "document_only" ? null : refund.settlementMethod),
+    // document_only has no settlement: account/method are always null,
+    // whatever the caller passed (SQL parity: pos_reverse_credit_note).
+    settlementMethod: input.mode === "document_only" ? null
+      : (input.settlementMethod ?? refund.settlementMethod),
     amountPaise: refund.totalPaise, ledgerAmountPaise: ledgerAmount,
     ledgerTransactionId: txnId, stockRemovedQuantity: stockRemoved,
     idempotencyKey: input.idempotencyKey, payloadHash: fingerprint, createdAt: now,
@@ -1340,4 +1377,226 @@ export function reverseCreditNote(pos: PosState, ledger: LedgerState,
     detail: `${refund.creditNoteNumber} ${input.mode} ${refund.totalPaise} paise: ${input.reason.trim()}`,
     createdAt: now });
   return { pos: nextPos, ledger: nextLedger, reversal, duplicate: false };
+}
+
+// ---------- Directive 007B.1: suppliers ----------
+function assertSupplierRole(role: Role) {
+  if (role === "cashier") throw new Error("Cashiers cannot access supplier information");
+}
+export interface SupplierInput {
+  workspaceId: string; name: string; contactPerson?: string; phone?: string;
+  email?: string; address?: string; category?: string; notes?: string;
+  actorId: string; role: Role;
+}
+function cleanSupplier(input: SupplierInput) {
+  const name = input.name.trim();
+  if (!name || name.length > 160) throw new Error("Supplier name is required (max 160 chars)");
+  const email = (input.email ?? "").trim();
+  if (email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new Error("Supplier email is invalid");
+  return { name, contactPerson: (input.contactPerson ?? "").trim(), phone: (input.phone ?? "").trim(),
+    email, address: (input.address ?? "").trim(), category: (input.category ?? "").trim(),
+    notes: (input.notes ?? "").trim() };
+}
+export function createSupplier(pos: PosState, ledger: LedgerState, input: SupplierInput) {
+  assertSupplierRole(input.role); assertWorkspaceWritable(ledger, input.workspaceId);
+  const c = cleanSupplier(input); const now = new Date().toISOString();
+  if (pos.suppliers.some((s) => s.workspaceId === input.workspaceId && !s.archivedAt
+      && s.name.trim().toLowerCase() === c.name.toLowerCase())) {
+    throw new Error("An active supplier with this name already exists");
+  }
+  const nextPos: PosState = JSON.parse(JSON.stringify(pos));
+  const nextLedger: LedgerState = JSON.parse(JSON.stringify(ledger));
+  const supplier: Supplier = { id: uid("sup"), workspaceId: input.workspaceId, ...c,
+    archivedAt: null, createdBy: input.actorId, createdAt: now, updatedAt: now };
+  nextPos.suppliers.push(supplier);
+  nextLedger.audit.push({ id: uid("aud"), workspaceId: input.workspaceId, actorId: input.actorId,
+    action: "pos.supplier_created", entityType: "pos_supplier", entityId: supplier.id,
+    detail: c.name, createdAt: now });
+  return { pos: nextPos, ledger: nextLedger, supplier };
+}
+export function updateSupplier(pos: PosState, ledger: LedgerState,
+  input: SupplierInput & { supplierId: string }) {
+  assertSupplierRole(input.role); assertWorkspaceWritable(ledger, input.workspaceId);
+  const c = cleanSupplier(input); const now = new Date().toISOString();
+  const nextPos: PosState = JSON.parse(JSON.stringify(pos));
+  const nextLedger: LedgerState = JSON.parse(JSON.stringify(ledger));
+  const s = nextPos.suppliers.find((x) => x.id === input.supplierId && x.workspaceId === input.workspaceId);
+  if (!s) throw new Error("Supplier not found in this workspace");
+  Object.assign(s, c, { updatedAt: now });
+  nextLedger.audit.push({ id: uid("aud"), workspaceId: input.workspaceId, actorId: input.actorId,
+    action: "pos.supplier_updated", entityType: "pos_supplier", entityId: s.id,
+    detail: c.name, createdAt: now });
+  return { pos: nextPos, ledger: nextLedger, supplier: s };
+}
+export function setSupplierArchived(pos: PosState, ledger: LedgerState,
+  input: { workspaceId: string; supplierId: string; archived: boolean; actorId: string; role: Role }) {
+  assertSupplierRole(input.role); assertWorkspaceWritable(ledger, input.workspaceId);
+  const now = new Date().toISOString();
+  const nextPos: PosState = JSON.parse(JSON.stringify(pos));
+  const nextLedger: LedgerState = JSON.parse(JSON.stringify(ledger));
+  const s = nextPos.suppliers.find((x) => x.id === input.supplierId && x.workspaceId === input.workspaceId);
+  if (!s) throw new Error("Supplier not found in this workspace");
+  s.archivedAt = input.archived ? now : null; s.updatedAt = now;
+  nextLedger.audit.push({ id: uid("aud"), workspaceId: input.workspaceId, actorId: input.actorId,
+    action: input.archived ? "pos.supplier_archived" : "pos.supplier_restored",
+    entityType: "pos_supplier", entityId: s.id, detail: s.name, createdAt: now });
+  return { pos: nextPos, ledger: nextLedger, supplier: s };
+}
+export function searchSuppliers(pos: PosState, workspaceId: string, query: string,
+  opts: { includeArchived?: boolean; category?: string } = {}): Supplier[] {
+  const q = query.trim().toLowerCase();
+  return pos.suppliers.filter((s) => s.workspaceId === workspaceId
+    && (opts.includeArchived || !s.archivedAt)
+    && (!opts.category || (s.category ?? "") === opts.category)
+    && (!q || [s.name, s.contactPerson ?? "", s.phone, s.email ?? "", s.category ?? ""]
+      .some((f) => f.toLowerCase().includes(q))));
+}
+/** Expense history linked by supplier_id snapshot in notes marker or vendor name.
+ *  No fabricated balances: only recorded business_expense transactions. */
+export function supplierHistory(pos: PosState, ledger: LedgerState, workspaceId: string, supplierId: string) {
+  const s = pos.suppliers.find((x) => x.id === supplierId && x.workspaceId === workspaceId);
+  if (!s) throw new Error("Supplier not found in this workspace");
+  const txns = ledger.transactions.filter((t) => t.workspaceId === workspaceId
+    && t.type === "business_expense" && t.status === "posted"
+    && ((t.notes ?? "").includes(`supplier:${supplierId}`)
+      || t.description.toLowerCase().includes(s.name.toLowerCase())));
+  const totalPaise = txns.reduce((sum, t) => sum + Math.abs(
+    ledger.entries.filter((e) => e.transactionId === t.id)
+      .reduce((a, e) => a + e.amountPaise, 0)), 0);
+  return { supplier: s, transactions: txns, recordedExpensePaise: totalPaise };
+}
+export function exportSuppliersCsv(pos: PosState, workspaceId: string, role: Role): string {
+  assertSupplierRole(role);
+  const esc = (v: string) => `"${v.replace(/"/g, '""')}"`;
+  const rows = [["name", "contact_person", "phone", "email", "address", "category", "status"].join(",")];
+  for (const s of pos.suppliers.filter((x) => x.workspaceId === workspaceId)) {
+    rows.push([s.name, s.contactPerson ?? "", s.phone, s.email ?? "", s.address ?? "",
+      s.category ?? "", s.archivedAt ? "archived" : "active"].map(esc).join(","));
+  }
+  return rows.join("\n");
+}
+
+// ---------- Directive 007B.1: staff invitations (demo domain; SQL parity) ----------
+/** Who may invite whom. Owner role is never grantable by invitation. */
+export function canInvite(inviterRole: Role, targetRole: Role): boolean {
+  if (targetRole === "owner") return false;
+  if (inviterRole === "owner") return ["admin", "manager", "cashier"].includes(targetRole);
+  if (inviterRole === "admin") return ["manager", "cashier"].includes(targetRole);
+  return false;
+}
+export async function hashInvitationToken(token: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+export function createStaffInvitation(pos: PosState, ledger: LedgerState, input: {
+  workspaceId: string; email: string; role: Exclude<Role, "owner">;
+  tokenHash: string; actorId: string; actorRole: Role; expiresInDays?: number;
+}) {
+  if (!canInvite(input.actorRole, input.role)) {
+    throw new Error(`${input.actorRole} cannot invite a ${input.role}`);
+  }
+  assertWorkspaceWritable(ledger, input.workspaceId);
+  const email = input.email.trim().toLowerCase();
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new Error("Invitation email is invalid");
+  if (!/^[0-9a-f]{64}$/.test(input.tokenHash)) throw new Error("Invitation token hash required (never store raw tokens)");
+  const now = new Date();
+  const nextPos: PosState = JSON.parse(JSON.stringify(pos));
+  const nextLedger: LedgerState = JSON.parse(JSON.stringify(ledger));
+  nextPos.staffInvitations = nextPos.staffInvitations ?? [];
+  if (nextPos.staffInvitations.some((i) => i.workspaceId === input.workspaceId
+      && i.email === email && i.status === "pending" && i.expiresAt > now.toISOString())) {
+    throw new Error("A pending invitation already exists for this email");
+  }
+  if ((nextPos.staffMembers ?? []).some((m) => m.email.toLowerCase() === email)) {
+    throw new Error("This person is already a staff member");
+  }
+  const invitation: StaffInvitation = {
+    id: uid("inv"), workspaceId: input.workspaceId, email, role: input.role,
+    tokenHash: input.tokenHash, invitedBy: input.actorId,
+    expiresAt: new Date(now.getTime() + (input.expiresInDays ?? 7) * 86400000).toISOString(),
+    status: "pending", acceptedBy: null, createdAt: now.toISOString(),
+  };
+  nextPos.staffInvitations.push(invitation);
+  nextLedger.audit.push({ id: uid("aud"), workspaceId: input.workspaceId, actorId: input.actorId,
+    action: "staff.invited", entityType: "staff_invitation", entityId: invitation.id,
+    detail: `${email} as ${input.role}`, createdAt: now.toISOString() });
+  return { pos: nextPos, ledger: nextLedger, invitation };
+}
+export function acceptStaffInvitation(pos: PosState, ledger: LedgerState, input: {
+  tokenHash: string; userId: string; email: string;
+}) {
+  const now = new Date().toISOString();
+  const nextPos: PosState = JSON.parse(JSON.stringify(pos));
+  const nextLedger: LedgerState = JSON.parse(JSON.stringify(ledger));
+  const inv = (nextPos.staffInvitations ?? []).find((i) => i.tokenHash === input.tokenHash);
+  if (!inv || inv.status !== "pending") throw new Error("Invitation is invalid or already used");
+  if (inv.expiresAt <= now) { inv.status = "expired"; throw new Error("Invitation has expired"); }
+  if (inv.email !== input.email.trim().toLowerCase()) {
+    throw new Error("Invitation was issued to a different email");
+  }
+  assertWorkspaceWritable(ledger, inv.workspaceId);
+  inv.status = "accepted"; inv.acceptedBy = input.userId;
+  nextPos.staffMembers = [...(nextPos.staffMembers ?? []),
+    { userId: input.userId, email: inv.email, role: inv.role, joinedAt: now }];
+  nextLedger.audit.push({ id: uid("aud"), workspaceId: inv.workspaceId, actorId: input.userId,
+    action: "staff.invitation_accepted", entityType: "staff_invitation", entityId: inv.id,
+    detail: `${inv.email} as ${inv.role}`, createdAt: now });
+  return { pos: nextPos, ledger: nextLedger, invitation: inv };
+}
+export function cancelStaffInvitation(pos: PosState, ledger: LedgerState, input: {
+  workspaceId: string; invitationId: string; actorId: string; actorRole: Role;
+}) {
+  if (!["owner", "admin"].includes(input.actorRole)) throw new Error("Only owner/admin can cancel invitations");
+  const now = new Date().toISOString();
+  const nextPos: PosState = JSON.parse(JSON.stringify(pos));
+  const nextLedger: LedgerState = JSON.parse(JSON.stringify(ledger));
+  const inv = (nextPos.staffInvitations ?? []).find(
+    (i) => i.id === input.invitationId && i.workspaceId === input.workspaceId);
+  if (!inv || inv.status !== "pending") throw new Error("Pending invitation not found");
+  inv.status = "cancelled";
+  nextLedger.audit.push({ id: uid("aud"), workspaceId: input.workspaceId, actorId: input.actorId,
+    action: "staff.invitation_cancelled", entityType: "staff_invitation", entityId: inv.id,
+    detail: inv.email, createdAt: now });
+  return { pos: nextPos, ledger: nextLedger, invitation: inv };
+}
+export function changeStaffRole(pos: PosState, ledger: LedgerState, input: {
+  workspaceId: string; userId: string; newRole: Role; actorId: string; actorRole: Role;
+}) {
+  if (input.newRole === "owner") throw new Error("Owner cannot be assigned through staff management");
+  if (!canInvite(input.actorRole, input.newRole)) {
+    throw new Error(`${input.actorRole} cannot assign ${input.newRole}`);
+  }
+  const now = new Date().toISOString();
+  const nextPos: PosState = JSON.parse(JSON.stringify(pos));
+  const nextLedger: LedgerState = JSON.parse(JSON.stringify(ledger));
+  const m = (nextPos.staffMembers ?? []).find((x) => x.userId === input.userId);
+  if (!m) throw new Error("Staff member not found");
+  if (m.role === "owner") throw new Error("Owner role cannot be changed here");
+  const from = m.role; m.role = input.newRole;
+  nextLedger.audit.push({ id: uid("aud"), workspaceId: input.workspaceId, actorId: input.actorId,
+    action: "staff.role_changed", entityType: "workspace_membership", entityId: input.userId,
+    detail: `${from} -> ${input.newRole}`, createdAt: now });
+  return { pos: nextPos, ledger: nextLedger, member: m };
+}
+export function revokeStaffMember(pos: PosState, ledger: LedgerState, input: {
+  workspaceId: string; userId: string; actorId: string; actorRole: Role;
+}) {
+  if (!["owner", "admin"].includes(input.actorRole)) throw new Error("Only owner/admin can revoke staff");
+  const now = new Date().toISOString();
+  const nextPos: PosState = JSON.parse(JSON.stringify(pos));
+  const nextLedger: LedgerState = JSON.parse(JSON.stringify(ledger));
+  const members = nextPos.staffMembers ?? [];
+  const m = members.find((x) => x.userId === input.userId);
+  if (!m) throw new Error("Staff member not found");
+  if (m.role === "owner" && members.filter((x) => x.role === "owner").length <= 1) {
+    throw new Error("Cannot remove the last owner");
+  }
+  if (input.actorRole === "admin" && ["owner", "admin"].includes(m.role)) {
+    throw new Error("Admins cannot revoke owners or admins");
+  }
+  nextPos.staffMembers = members.filter((x) => x.userId !== input.userId);
+  nextLedger.audit.push({ id: uid("aud"), workspaceId: input.workspaceId, actorId: input.actorId,
+    action: "staff.revoked", entityType: "workspace_membership", entityId: input.userId,
+    detail: `${m.email} (${m.role})`, createdAt: now });
+  return { pos: nextPos, ledger: nextLedger };
 }

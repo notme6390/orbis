@@ -1,7 +1,7 @@
-# ORBIS — Directive 007A Final Verification Report (DRAFT pending CI Playwright)
+# ORBIS — Directive 007A Final Verification Report 
 
 **Date:** 18 December 2026 · **Branch:** `feature/007a-reliability`
-Remote head at last upload `55a9183`, CI #151 green (84/84).
+Remote head `0f66764`, CI #157 green: unit 84/84 + Playwright 50 pass / 0 fail / 6 skip.
 PR #1/#2/#3 unmerged; demos/production unchanged; no paid infra.
 
 ## 1. 25 new automated tests — PASS (84/84 total, CI #151)
@@ -20,7 +20,7 @@ credit-note reversals, quarterly advance, refund RPCs recreated
 fix-forward; migrations 1–7 untouched. Live acceptance **37/37**
 (run mxt6rk13, genuine JWTs) incl. 007A customers/reversal check.
 
-## 3. Playwright execution — PENDING first CI run
+## 3. Playwright execution — PASS (CI #157, head 0f66764)
 Suite: 56 tests (Money 18, POS 14, One 9, auth 9, mobile @smoke 3,
 setup 3), demo-mode fictional seed, Supabase auth specs env-gated
 (self-skip in CI demo run: 6 of 9 auth tests skip without fictional
@@ -28,8 +28,11 @@ credentials — by design, not weakened). Local execution impossible:
 browser download blocked, Chromium absent (verified 2026-12-18).
 **New:** `e2e` job in `.github/workflows/ci.yml` (Chromium install,
 all projects, report/trace/screenshot artifacts, 30-min timeout).
-First green/failing run + counts to be appended here from CI;
-failures fixed, never skipped/weakened.
+**Result: 50 passed, 0 failed, 6 skipped** (56 total) on CI #157.
+Skips are the 6 env-gated Supabase auth specs (no fictional
+credentials in CI demo run, by design). Initial CI failures were
+fixed (refund-reversal ordering, selectors, row scoping — commit
+5e7617a), never skipped/weakened. Screenshots/traces in CI artifacts.
 
 ## 4. PDF samples (fictional, verified PDF 1.4)
 `docs/audit/samples/`: sample-invoice-a4/58mm/80mm.pdf (₹420),
@@ -71,7 +74,7 @@ pending batched preview round.
 
 ## 11. Dependency audit
 Local npm audit blocked (registry 403) — not a pass, not zero.
-CI authority: audit gate green CI #151 at `55a9183` (full report in
+CI authority: audit gate green CI #157 at `0f66764` (full report in
 CI logs; high/critical gate). @playwright/test 1.66.1 devDep only;
 no runtime deps added.
 
@@ -84,7 +87,7 @@ Proposed: approve+merge in order #1→#2→#3 retargeting bases, or one
 approved stack merge. Nothing merged without Suhail.
 
 ## 13. Remaining limitations
-Playwright first run pending CI; mobile/screenshots pending;
+Mobile device/screenshots beyond CI viewport pending;
 thermal/GST unverified; PDF Helvetica/Rs. only; whole-refund CN
 reversal only; Supabase-mode validation gaps (goal/recurring create,
 CSV duplicate counting, EMI picker); import-key change may duplicate

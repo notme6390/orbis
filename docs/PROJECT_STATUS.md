@@ -1,5 +1,19 @@
 # ORBIS — Project Status
 
+**Directive 007B.1 implemented locally (2026-12-18), branch
+`feature/007b-business-operations`** (stacked on 007A + ORB-008..013
+commits): suppliers (demo+Supabase, cashier-denied, expense linking,
+CSV), staff invitations (hashed single-use tokens, link workflow — no
+automated email), tax-inclusive/exclusive pricing (exact paise, mixed
+cart, snapshots, partial-refund parity), audit matrix + redacted error
+logging, offline POS design + 007B.2 design (design only). Migration 10
+`20261218000400_directive_007b.sql` (954 lines) verified on embedded
+Postgres, **not applied to orbis-dev**; migration 9
+`20261218000300_orb_008_013.sql` also pending apply. Live acceptance,
+auth e2e execution, TEST-banner screenshots pending parent/browser +
+secrets. No merge/production. See
+`docs/audit/DIRECTIVE_007B1_FINAL_VERIFICATION.md`.
+
 **Directive 007A implemented locally (2026-12-18), branch
 `feature/007a-reliability`:** direct PDF (A4/58/80, selectable text,
 zero-dependency), credit-note reversal (3 accounting modes), customers,

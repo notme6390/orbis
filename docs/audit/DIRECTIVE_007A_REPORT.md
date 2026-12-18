@@ -95,10 +95,10 @@ Directive 007A needs its own PR targeting `feature/pos-partial-refunds`
   double-reversal denied, refund-after-reversal ₹210, anonymize +
   snapshot preserved). Note: PGlite runs as superuser — RLS policies are
   defined but not truly exercised locally.
-- Live acceptance: new Directive 007A check added to
-  `acceptance-live.mjs` (37th check) — **not yet run live**; run after
-  migration 8 is applied to orbis-dev. Previous live result remains
-  36/36 (Directive 006).
+- Live acceptance: migration 8 applied to orbis-dev 2026-12-18
+  ("Success"); `acceptance-live.mjs` **37/37 PASSED (run mxt6rk13)**
+  with genuine JWTs, incl. Directive 007A customers + credit-note
+  reversal check and all 36 prior checks.
 
 ## Verification results (actual, 2026-12-18)
 - `npm test`: **84/84** (11 files; was 59/59; +25 new: 7 POS 007A,
@@ -115,8 +115,7 @@ Directive 007A needs its own PR targeting `feature/pos-partial-refunds`
   sample PDFs saved instead. Mobile verification still pending.
 
 ## Remaining defects / limitations / unverified
-1. Migration 8 not applied to orbis-dev; live acceptance 37th check,
-   preview deployment + browser E2E (incl. PDF download, customer attach,
+1. Migration 8 applied + live 37/37 (above); preview deployment + browser E2E (incl. PDF download, customer attach,
    reversal UI, TEST banner) pending parent/Suhail steps. Batch previews.
 2. Playwright specs never executed green (above); mobile E2E unverified.
 3. Thermal printer hardware, GST compliance: still unverified/not claimed.

@@ -51,3 +51,92 @@ jobs:
             test-results/
           retention-days: 14
           if-no-files-found: ignore
+  e2e-auth:
+    # ORB-008: Supabase-mode auth e2e. Fictional accounts are created
+    # in-job via the Supabase signup API with generated, masked
+    # credentials (e2e/scripts/provision-auth-users.mjs) — no stored
+    # test password, nothing committed. The only secrets are the test
+    # project's URL + publishable (anon) key; NEVER add a service-role
+    # key here. PM enablement: add repository secrets
+    # ORBIS_E2E_SUPABASE_URL and ORBIS_E2E_SUPABASE_PUBLISHABLE_KEY
+    # (non-production project, email confirmation off for fictional
+    # users). Until then this job skips with a notice, not a failure.
+    # Kill switch: repository variable ORBIS_AUTH_E2E=off.
+    # Optional: variable ORBIS_AUTH_E2E_ALLOW_RESET=1 enables the
+    # password-reset-email spec (off by default).
+    # Artifacts: trace/screenshot/video are off in Supabase mode
+    # (e2e/auth.spec.ts); only a scrubbed JUnit XML is uploaded.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Gate — skip with notice when auth-e2e secrets are unavailable
+        id: gate
+        env:
+          ORBIS_E2E_SUPABASE_URL: ${{ secrets.ORBIS_E2E_SUPABASE_URL }}
+          ORBIS_E2E_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.ORBIS_E2E_SUPABASE_PUBLISHABLE_KEY }}
+          ORBIS_AUTH_E2E: ${{ vars.ORBIS_AUTH_E2E }}
+        run: |
+          if [ "$ORBIS_AUTH_E2E" = "off" ]; then
+            echo "::notice title=Auth e2e skipped::ORBIS_AUTH_E2E=off (repository variable). Set it to anything else to re-enable."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          elif [ -z "$ORBIS_E2E_SUPABASE_URL" ] || [ -z "$ORBIS_E2E_SUPABASE_PUBLISHABLE_KEY" ]; then
+            echo "::notice title=Auth e2e skipped::Secrets ORBIS_E2E_SUPABASE_URL / ORBIS_E2E_SUPABASE_PUBLISHABLE_KEY are not configured. Add them (non-production Supabase project, publishable key only) to enable ORB-008 auth e2e. See docs/audit/ORB_008_013_AUTH_E2E.md."
+            echo "### Auth e2e skipped" >> "$GITHUB_STEP_SUMMARY"
+            echo "ORBIS_E2E_SUPABASE_URL / ORBIS_E2E_SUPABASE_PUBLISHABLE_KEY secrets not configured — see docs/audit/ORB_008_013_AUTH_E2E.md." >> "$GITHUB_STEP_SUMMARY"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.enabled == 'true'
+      - uses: actions/setup-node@v4
+        if: steps.gate.outputs.enabled == 'true'
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+        if: steps.gate.outputs.enabled == 'true'
+      - name: Provision fictional auth account (generated, masked creds)
+        if: steps.gate.outputs.enabled == 'true'
+        env:
+          ORBIS_E2E_SUPABASE_URL: ${{ secrets.ORBIS_E2E_SUPABASE_URL }}
+          ORBIS_E2E_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.ORBIS_E2E_SUPABASE_PUBLISHABLE_KEY }}
+        run: node e2e/scripts/provision-auth-users.mjs
+      - name: Cache Playwright browsers
+        if: steps.gate.outputs.enabled == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+      - name: Install Chromium (+ system deps)
+        if: steps.gate.outputs.enabled == 'true'
+        run: npx playwright install --with-deps chromium
+      - name: Playwright auth e2e (Supabase mode, auth project only)
+        if: steps.gate.outputs.enabled == 'true'
+        env:
+          E2E_SUPABASE_MODE: "1"
+          E2E_AUTH_FAILURE: "1"
+          E2E_ALLOW_REGISTER: "1"
+          E2E_ALLOW_RESET: ${{ vars.ORBIS_AUTH_E2E_ALLOW_RESET }}
+          # Dev servers started by playwright.config.ts inherit these;
+          # publishable key only. E2E_EMAIL/E2E_PASSWORD/etc. arrive via
+          # $GITHUB_ENV from the provisioning step (masked).
+          NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.ORBIS_E2E_SUPABASE_URL }}
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: ${{ secrets.ORBIS_E2E_SUPABASE_PUBLISHABLE_KEY }}
+        run: npx playwright test --project=auth
+      - name: Scrub artifacts (no traces/screenshots/tokens leave the job)
+        if: always() && steps.gate.outputs.enabled == 'true'
+        env:
+          ORBIS_E2E_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.ORBIS_E2E_SUPABASE_PUBLISHABLE_KEY }}
+        run: |
+          rm -rf playwright-report e2e/.auth
+          node e2e/scripts/scrub-artifacts.mjs test-results
+      - name: Upload scrubbed JUnit report only
+        if: always() && steps.gate.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-auth-junit-${{ github.run_id }}
+          path: test-results/junit.xml
+          retention-days: 7
+          if-no-files-found: ignore

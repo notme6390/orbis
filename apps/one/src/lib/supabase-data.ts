@@ -65,3 +65,11 @@ export async function rpcReverseOwnerTransfer(groupId: string, reason: string, i
   });
   if (error) throw error;
 }
+
+// Directive 007B.2 Stage C: management P&L (owner/admin RPC).
+export async function rpcManagementPnl(workspaceId: string, fromDate: string, toDate: string) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("management_pnl_report",
+    { p_workspace_id: workspaceId, p_from_date: fromDate, p_to_date: toDate });
+  if (error) throw error; return data as Record<string, unknown>;
+}

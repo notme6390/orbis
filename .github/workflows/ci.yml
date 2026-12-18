@@ -18,3 +18,36 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run build
+  e2e:
+    # Directive 007A final verification: first successful Playwright
+    # execution runs here (sandbox browser download is blocked).
+    # Demo mode only: playwright.config.ts blanks Supabase env vars and
+    # starts the three apps locally; fictional seed, no credentials.
+    # Supabase-mode auth specs self-skip without env credentials.
+    # Do not weaken/skip tests to go green — fix selectors instead.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+      - name: Install Chromium (+ system deps)
+        run: npx playwright install --with-deps chromium
+      - name: Playwright e2e (demo mode, all projects)
+        run: npx playwright test
+      - name: Upload Playwright report + traces/screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report-${{ github.run_id }}
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 14
+          if-no-files-found: ignore

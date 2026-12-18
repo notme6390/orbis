@@ -2,8 +2,10 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { formatINR, parseRupees, toCsv } from "@orbis/money";
 import {
-  computeCheckout, checkout, refundOrder, dailySales, adjustInventory,
-  type CartLine, type PosInvoice, type Role,
+  computeCheckout, checkout, refundPartial, computePartialRefund, remainingRefundable,
+  dailySales, posSalesReport, posTaxSummary, adjustInventory,
+  type CartLine, type PosInvoice, type PosOrder, type CreditNote,
+  type RefundCondition, type RefundSelection, type Role,
 } from "@orbis/business";
 import {
   accountBalance, postTransaction, uid, monthlyFlows,
@@ -62,11 +64,12 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
           isAvailable: Boolean(p.is_available), archivedAt: (p.archived_at as string | null) ?? null,
         })),
         orders: (t.orders as Record<string, unknown>[]).map((o) => ({
-          id: o.id as string, workspaceId: wsId, status: o.status === "refunded" ? "refunded" as const : "completed" as const,
+          id: o.id as string, workspaceId: wsId, status: (o.status === "refunded" || o.status === "partially_refunded" ? o.status : "completed") as "completed" | "partially_refunded" | "refunded",
           orderType: o.order_type as "dine_in" | "takeaway",
           items: (t.orderItems as Record<string, unknown>[])
             .filter((i) => i.order_id === o.id)
             .map((i) => ({
+              id: i.id as string,
               productId: i.product_id as string, productName: i.product_name as string,
               unitPricePaise: Number(i.unit_price_paise), quantity: Number(i.quantity),
               lineSubtotalPaise: Number(i.line_subtotal_paise),
@@ -90,7 +93,7 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
           return {
             id: i.id as string, workspaceId: wsId, orderId: i.order_id as string,
             invoiceNumber: i.invoice_number as string, sequenceValue: Number(i.sequence_value),
-            issuedAt: i.issued_at as string, status: i.status === "credited" ? "credited" as const : "issued" as const,
+            issuedAt: i.issued_at as string, status: (i.status === "credited" || i.status === "partially_credited" ? i.status : "issued") as "issued" | "partially_credited" | "credited",
             snapshot: {
               businessName: (biz.display_name as string) ?? "",
               address: (biz.address as string) ?? "",
@@ -119,8 +122,76 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
           tenderedPaise: pay.tendered_paise === null ? null : Number(pay.tendered_paise),
           changePaise: pay.change_paise === null ? null : Number(pay.change_paise),
           referenceNote: (pay.reference_note as string) ?? "",
-          status: pay.status === "refunded" ? "refunded" as const : "recorded" as const,
+          status: (pay.status === "refunded" || pay.status === "partially_refunded" ? pay.status : "recorded") as "recorded" | "partially_refunded" | "refunded",
         })),
+        refunds: (t.refunds as Record<string, unknown>[]).map((r) => ({
+          id: r.id as string, workspaceId: wsId, orderId: r.order_id as string,
+          invoiceNumber: null, creditNoteId: (r.credit_note_id as string) ?? "",
+          creditNoteNumber: r.credit_note_number as string,
+          businessDate: r.business_date as string, reason: r.reason as string,
+          authorizedBy: r.authorized_by as string,
+          settlementMethod: r.settlement_method as "cash" | "upi" | "card" | "bank",
+          settlementAccountId: r.settlement_account_id as string,
+          subtotalPaise: Number(r.subtotal_paise), discountPaise: Number(r.discount_paise),
+          taxPaise: Number(r.tax_paise), totalPaise: Number(r.total_paise),
+          remainingAfterPaise: Number(r.remaining_after_paise),
+          ledgerTransactionId: (r.ledger_transaction_id as string | null) ?? null,
+          idempotencyKey: r.idempotency_key as string, payloadHash: r.payload_hash as string,
+          status: "posted" as const, createdAt: r.created_at as string,
+          items: (t.refundItems as Record<string, unknown>[])
+            .filter((i) => i.refund_id === r.id)
+            .map((i) => ({
+              id: i.id as string, refundId: r.id as string,
+              orderItemId: (i.order_item_id as string | null) ?? null,
+              productId: i.product_id as string, productName: i.product_name as string,
+              quantity: Number(i.quantity), restockedQuantity: Number(i.restocked_quantity),
+              condition: i.condition as RefundCondition,
+              unitPricePaise: Number(i.unit_price_paise),
+              subtotalPaise: Number(i.subtotal_paise), discountPaise: Number(i.discount_paise),
+              taxBps: Number(i.tax_rate_basis_points), taxPaise: Number(i.tax_paise),
+              totalPaise: Number(i.total_paise),
+              inventoryAdjustmentId: (i.inventory_movement_id as string | null) ?? null,
+            })),
+        })),
+        creditNotes: (t.creditNotes as Record<string, unknown>[]).map((c) => {
+          const snap = (c.snapshot ?? {}) as Record<string, unknown>;
+          const biz = (snap.business ?? {}) as Record<string, unknown>;
+          const refund = (t.refunds as Record<string, unknown>[]).find((r) => r.id === c.refund_id);
+          return {
+            id: c.id as string, workspaceId: wsId, refundId: c.refund_id as string,
+            orderId: c.order_id as string, creditNoteNumber: c.credit_note_number as string,
+            series: c.series as string, periodKey: (c.period_key as string) ?? "",
+            sequenceValue: Number(c.sequence_value), issuedAt: c.issued_at as string,
+            status: "issued" as const,
+            snapshot: {
+              businessName: (biz.display_name as string) ?? "",
+              address: (biz.address as string) ?? "", phone: (biz.phone as string) ?? "",
+              email: (biz.email as string) ?? "", taxId: (biz.tax_identifier as string) ?? "",
+              invoiceNumber: (snap.invoice_number as string | null) ?? null,
+              refundDate: (snap.refund_date as string) ?? "",
+              reason: (snap.reason as string) ?? "",
+              settlementMethod: (snap.settlement_method as string) ?? "",
+              authorizedBy: (snap.authorized_by as string) ?? "",
+              items: ((snap.items ?? []) as Record<string, unknown>[]).map((x, idx) => ({
+                id: `${c.id as string}-${idx}`, refundId: c.refund_id as string,
+                orderItemId: (x.order_item_id as string | null) ?? null,
+                productId: (x.product_id as string) ?? "",
+                productName: x.product_name as string, quantity: Number(x.quantity),
+                restockedQuantity: Number(x.restocked_quantity ?? 0),
+                condition: (x.condition as RefundCondition) ?? "not_returned",
+                unitPricePaise: Number(x.unit_price_paise),
+                subtotalPaise: Number(x.subtotal_paise), discountPaise: Number(x.discount_paise),
+                taxBps: Number(x.tax_rate_basis_points), taxPaise: Number(x.tax_paise),
+                totalPaise: Number(x.total_paise), inventoryAdjustmentId: null,
+              })),
+              subtotalPaise: Number(snap.subtotal_paise ?? refund?.subtotal_paise ?? 0),
+              discountPaise: Number(snap.discount_paise ?? refund?.discount_paise ?? 0),
+              taxPaise: Number(snap.tax_paise ?? refund?.tax_paise ?? 0),
+              totalPaise: Number(snap.total_paise ?? refund?.total_paise ?? 0),
+            },
+          };
+        }),
+        nextCreditNoteSeq: (t.creditNotes as unknown[]).length + 1,
         suppliers: [], held: [], nextInvoiceSeq: (t.invoices as unknown[]).length + 1,
         inventoryAdjustments: [],
       };
@@ -200,7 +271,8 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
       {effectiveView === "dashboard" && (
         <div className="space-y-4">
           <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-            <Stat label="Today's sales" value={formatINR(today.netPaise)} sub={`${today.orderCount} order(s)`} tone="pos" />
+            <Stat label="Today's sales (net)" value={formatINR(today.netPaise)} sub={`${today.orderCount} order(s), gross ${formatINR(today.grossPaise)}`} tone="pos" />
+            <Stat label="Refunds today" value={formatINR(today.refundsPaise)} sub={`${today.refundCount} refund(s)`} tone={today.refundsPaise ? "neg" : undefined} />
             <Stat label="Tax collected today" value={formatINR(today.taxPaise)} sub="Inside sale totals" />
             <Stat label="Discounts today" value={formatINR(today.discountPaise)} />
             {!isCashier && <Stat label="Business cash + bank" value={formatINR(accounts.reduce((s, a) => s + accountBalance(state.ledger, a.id), 0))} sub="Ledger-derived" />}
@@ -388,7 +460,7 @@ export function InvoiceView({ invoice }: { invoice: PosInvoice }) {
         <p className="text-center font-bold">{s.businessName}</p>
         {s.address && <p className="text-center text-xs">{s.address}</p>}
         {s.taxId && <p className="text-center text-xs">Tax ID: {s.taxId}</p>}
-        <p className="mt-2 text-center text-xs">Invoice {invoice.invoiceNumber} · {new Date(invoice.issuedAt).toLocaleString("en-IN")}{invoice.status === "credited" ? " · CREDITED/REFUNDED" : ""}</p>
+        <p className="mt-2 text-center text-xs">Invoice {invoice.invoiceNumber} · {new Date(invoice.issuedAt).toLocaleString("en-IN")}{invoice.status === "credited" ? " · CREDITED/REFUNDED" : invoice.status === "partially_credited" ? " · PARTIALLY CREDITED" : ""}</p>
         <table className="mt-2 w-full text-xs"><tbody>
           {s.items.map((i, idx) => (
             <tr key={idx}><td>{i.productName} ×{i.quantity}</td><td className="text-right">{formatINR(i.lineTotalPaise)}</td></tr>))}
@@ -407,12 +479,85 @@ export function InvoiceView({ invoice }: { invoice: PosInvoice }) {
   );
 }
 
+export function creditNoteHtml(cn: CreditNote): string {
+  const s = cn.snapshot;
+  const esc = (v: string) => v.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const rows = s.items.map((i) =>
+    `<tr><td>${esc(i.productName)} ×${i.quantity}</td><td style="text-align:right">${formatINR(i.subtotalPaise)}</td>` +
+    `<td style="text-align:right">−${formatINR(i.discountPaise)}</td>` +
+    `<td style="text-align:right">${formatINR(i.taxPaise)}</td>` +
+    `<td style="text-align:right">${formatINR(i.totalPaise)}</td></tr>`).join("");
+  return `<!doctype html><html><head><meta charset="utf-8"><title>Credit Note ${esc(cn.creditNoteNumber)}</title>` +
+    `<style>body{font-family:system-ui,sans-serif;max-width:640px;margin:2rem auto;color:#0f172a}` +
+    `table{width:100%;border-collapse:collapse}td,th{padding:.35rem;border-bottom:1px solid #e2e8f0;text-align:left}</style></head><body>` +
+    `<h1>${esc(s.businessName)}</h1>${s.address ? `<p>${esc(s.address)}</p>` : ""}` +
+    `${s.taxId ? `<p>Tax ID: ${esc(s.taxId)}</p>` : ""}` +
+    `<h2>Credit Note ${esc(cn.creditNoteNumber)}</h2>` +
+    `<p>Original invoice: ${esc(s.invoiceNumber ?? "—")} · Refund date: ${esc(s.refundDate)}<br>` +
+    `Reason: ${esc(s.reason)} · Settlement: ${esc(s.settlementMethod.toUpperCase())} (recorded, not processed)</p>` +
+    `<table><thead><tr><th>Item</th><th style="text-align:right">Subtotal</th><th style="text-align:right">Discount</th>` +
+    `<th style="text-align:right">Tax adj.</th><th style="text-align:right">Refund</th></tr></thead><tbody>${rows}</tbody></table>` +
+    `<p>Subtotal ${formatINR(s.subtotalPaise)} · Discount −${formatINR(s.discountPaise)} · Tax adjustment ${formatINR(s.taxPaise)}</p>` +
+    `<p><strong>Total refund: ${formatINR(s.totalPaise)}</strong></p>` +
+    `<p style="color:#64748b;font-size:.85em">Original invoice preserved. GST credit-note compliance is not claimed — verify applicable requirements.</p>` +
+    `</body></html>`;
+}
+
+export function CreditNoteView({ creditNote }: { creditNote: CreditNote }) {
+  const s = creditNote.snapshot;
+  return (
+    <div className="mt-3">
+      <div className="no-print mb-2 flex flex-wrap gap-2">
+        <button className="btn-ghost" onClick={() => window.print()}>Print / Save as PDF</button>
+        <button className="btn-ghost" onClick={() =>
+          download(`${creditNote.creditNoteNumber}.html`, creditNoteHtml(creditNote), "text/html")}>
+          Download credit note</button>
+      </div>
+      <div className="mx-auto max-w-md rounded-xl border border-dashed border-slate-300 bg-white p-4 font-mono text-sm text-slate-900">
+        <p className="text-center font-bold">{s.businessName}</p>
+        {s.address && <p className="text-center text-xs">{s.address}</p>}
+        {s.taxId && <p className="text-center text-xs">Tax ID: {s.taxId}</p>}
+        <p className="mt-2 text-center text-xs font-bold">CREDIT NOTE {creditNote.creditNoteNumber}</p>
+        <p className="text-center text-xs">Original invoice {s.invoiceNumber ?? "—"} · {s.refundDate}</p>
+        <table className="mt-2 w-full text-xs"><tbody>
+          {s.items.map((i) => (
+            <tr key={i.id}><td>{i.productName} ×{i.quantity}
+              <span className="block text-slate-500">disc −{formatINR(i.discountPaise)} · tax {formatINR(i.taxPaise)}</span></td>
+              <td className="text-right align-top">{formatINR(i.totalPaise)}</td></tr>))}
+        </tbody></table>
+        <div className="mt-2 border-t border-dashed pt-2 text-xs">
+          <p className="flex justify-between"><span>Subtotal</span><span>{formatINR(s.subtotalPaise)}</span></p>
+          <p className="flex justify-between"><span>Discount</span><span>−{formatINR(s.discountPaise)}</span></p>
+          <p className="flex justify-between"><span>Tax adjustment</span><span>{formatINR(s.taxPaise)}</span></p>
+          <p className="flex justify-between text-base font-bold"><span>Total refund</span><span>{formatINR(s.totalPaise)}</span></p>
+          <p>Reason: {s.reason}</p>
+          <p>Settlement: {s.settlementMethod.toUpperCase()} (recorded, not processed)</p>
+        </div>
+      </div>
+      <p className="no-print mt-1 text-center text-xs text-slate-500">
+        Original invoice preserved. GST credit-note compliance is not claimed.</p>
+    </div>
+  );
+}
+
+type RefundDraftLine = { quantity: number; restock: boolean; condition: RefundCondition };
+
 function Orders({ state, ws, user, apply, run }: Ctx & { user: { id: string } }) {
   const promptKey = usePromptIdempotencyKeys();
   const [search, setSearch] = useState(""); const [date, setDate] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
   const [refundingId, setRefundingId] = useState<string | null>(null);
+  const [draft, setDraft] = useState<Record<string, RefundDraftLine>>({});
   const [refundReason, setRefundReason] = useState("");
+  const [settlementMethod, setSettlementMethod] = useState<string>("");
+  const [accountId, setAccountId] = useState("");
+  const [confirming, setConfirming] = useState(false);
+  const [processing, setProcessing] = useState(false);
+  const [lastCreditNote, setLastCreditNote] = useState<CreditNote | null>(null);
+  const [historyOrderId, setHistoryOrderId] = useState<string | null>(null);
+  const [shownCreditNote, setShownCreditNote] = useState<string | null>(null);
+  const accounts = state.ledger.accounts.filter((a) => a.workspaceId === ws && !a.archivedAt && a.kind === "asset")
+    .sort((x, y) => (x.type === "cash" ? 0 : 1) - (y.type === "cash" ? 0 : 1));
   const orders = state.pos.orders.filter((o) => o.workspaceId === ws)
     .filter((o) => !date || o.businessDate === date)
     .filter((o) => {
@@ -420,57 +565,228 @@ function Orders({ state, ws, user, apply, run }: Ctx & { user: { id: string } })
       return !search || (inv?.invoiceNumber ?? "").toLowerCase().includes(search.toLowerCase());
     })
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  const refund = (orderId: string) => {
-    const reason = refundReason.trim();
-    if (!reason) return;
-    setRefundingId(null); setRefundReason("");
-    void run(async () => {
-      const settle = state.ledger.accounts.filter((a) => a.workspaceId === ws && !a.archivedAt && a.kind === "asset")
-        .sort((x, y) => (x.type === "cash" ? 0 : 1) - (y.type === "cash" ? 0 : 1))[0];
-      if (!settle) throw new Error("No settlement account");
-      if (SUPABASE_MODE) {
-        await db.rpcPosRefund({ orderId, reason, accountId: settle.id, idempotencyKey: promptKey("idem", `pos-refund:${orderId}`, reason) });
-        return;
-      }
-      const r = refundOrder(state.pos, state.ledger, { orderId, reason, actorId: user.id, role: state.role as Role, businessDate: dateInTimezone(state.pos.profile.timezone), ledgerAccountId: settle.id });
-      apply({ ...state, pos: r.pos, ledger: r.ledger });
-    }, "Refund recorded; stock and ledger restored.");
+
+  const openRefund = (orderId: string) => {
+    const order = state.pos.orders.find((o) => o.id === orderId)!;
+    const { perItem } = remainingRefundable(state.pos, order);
+    const next: Record<string, RefundDraftLine> = {};
+    for (const x of perItem) {
+      next[x.item.productId] = { quantity: x.remainingQuantity, restock: false, condition: "not_returned" };
+    }
+    setDraft(next); setRefundReason(""); setSettlementMethod(""); setAccountId("");
+    setConfirming(false); setLastCreditNote(null); setRefundingId(orderId);
   };
+
+  const selectionsFor = (order: PosOrder): RefundSelection[] => order.items
+    .filter((i) => (draft[i.productId]?.quantity ?? 0) > 0)
+    .map((i) => {
+      const d = draft[i.productId];
+      return { orderItemId: i.id, productId: i.productId, quantity: d.quantity,
+        restockQuantity: d.restock ? d.quantity : 0,
+        condition: d.restock ? "resellable" as const : d.condition };
+    });
+
+  const submitRefund = (order: PosOrder) => {
+    const reason = refundReason.trim();
+    const selections = selectionsFor(order);
+    if (!reason || !selections.length || processing) return;
+    const settle = accounts.find((a) => a.id === accountId) ?? accounts[0];
+    const pay = state.pos.payments.find((p) => p.orderId === order.id);
+    const method = (settlementMethod || pay?.method || "cash") as "cash" | "upi" | "card" | "bank";
+    setProcessing(true);
+    void run(async () => {
+      try {
+        if (!settle) throw new Error("No settlement account");
+        const payload = JSON.stringify([selections, reason, settle.id, method]);
+        const key = promptKey("idem", `pos-refund-partial:${order.id}`, payload);
+        if (SUPABASE_MODE) {
+          if (selections.some((s) => !s.orderItemId)) {
+            throw new Error("Order items are missing database IDs — reload and try again");
+          }
+          const result = await db.rpcPosRefundPartial({
+            orderId: order.id,
+            items: selections.map((s) => ({ order_item_id: s.orderItemId!,
+              quantity: s.quantity, restock_quantity: s.restockQuantity ?? 0,
+              condition: s.condition ?? "not_returned" })),
+            reason, accountId: settle.id, settlementMethod: method, idempotencyKey: key,
+          });
+          void result;
+          setLastCreditNote(null);
+          setRefundingId(null);
+        }
+        const r = refundPartial(state.pos, state.ledger, {
+          orderId: order.id, selections, reason, actorId: user.id,
+          role: state.role as Role, businessDate: dateInTimezone(state.pos.profile.timezone),
+          ledgerAccountId: settle.id, settlementMethod: method, idempotencyKey: key,
+        });
+        apply({ ...state, pos: r.pos, ledger: r.ledger });
+        setLastCreditNote(r.creditNote);
+        setRefundingId(null);
+      } finally { setProcessing(false); setConfirming(false); }
+    }, "Refund recorded; credit note issued (open Refunds history). Original invoice preserved.")
+      .catch(() => undefined);
+  };
+
   return (
     <Card>
       <div className="mb-3 grid gap-3 sm:grid-cols-2">
         <div><label htmlFor="os">Search invoice number</label><input id="os" value={search} onChange={(e) => setSearch(e.target.value)} /></div>
         <div><label htmlFor="od">Business date</label><input id="od" type="date" value={date} onChange={(e) => setDate(e.target.value)} /></div>
       </div>
+      {lastCreditNote && <CreditNoteView creditNote={lastCreditNote} />}
       {orders.length === 0 ? <EmptyState title="No orders yet" hint="Complete a sale in Checkout." /> : (
         <ul className="divide-y divide-slate-100 dark:divide-slate-800">
           {orders.map((o) => { const inv = state.pos.invoices.find((i) => i.orderId === o.id);
-            const pay = state.pos.payments.find((p) => p.orderId === o.id); return (
+            const pay = state.pos.payments.find((p) => p.orderId === o.id);
+            const rem = remainingRefundable(state.pos, o);
+            const history = (state.pos.refunds ?? []).filter((r) => r.orderId === o.id);
+            const canRefund = rem.remainingPaise > 0 && o.status !== "refunded"
+              && rem.perItem.some((x) => x.remainingQuantity > 0);
+            return (
             <li key={o.id} className="py-2 text-sm">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span><strong>{inv?.invoiceNumber ?? o.id}</strong> · {o.businessDate} · {o.orderType.replace("_", "-")}
                   <span className="block text-xs text-slate-500">{o.items.map((i) => `${i.productName} ×${i.quantity}`).join(", ") || "Items in invoice snapshot"}
-                    {pay ? ` · ${pay.method.toUpperCase()}` : ""}{o.status === "refunded" ? ` · REFUNDED (${o.refundReason ?? ""})` : ""}</span></span>
-                <span className="flex items-center gap-2"><span className="font-semibold">{formatINR(o.totalPaise)}</span>
+                    {pay ? ` · ${pay.method.toUpperCase()}` : ""}
+                    {o.status === "refunded" ? " · REFUNDED" : o.status === "partially_refunded"
+                      ? ` · PARTIALLY REFUNDED (${formatINR(rem.refundedPaise)} of ${formatINR(o.totalPaise)})` : ""}
+                  </span></span>
+                <span className="flex flex-wrap items-center gap-2"><span className="font-semibold">{formatINR(o.totalPaise)}</span>
                   {inv && <button className="btn-ghost" onClick={() => setSelected(selected === inv.id ? null : inv.id)}>Invoice</button>}
-                  {o.status === "completed" && state.role !== "cashier" && refundingId !== o.id && <button className="btn-ghost" onClick={() => { setRefundingId(o.id); setRefundReason(""); }}>Refund</button>}
+                  {history.length > 0 && <button className="btn-ghost"
+                    onClick={() => setHistoryOrderId(historyOrderId === o.id ? null : o.id)}>
+                    Refunds ({history.length})</button>}
+                  {canRefund && state.role !== "cashier" && refundingId !== o.id &&
+                    <button className="btn-ghost" onClick={() => openRefund(o.id)}>Refund</button>}
                 </span>
               </div>
-              {refundingId === o.id && (
-                <form className="mt-2 flex flex-wrap items-end gap-2" onSubmit={(e) => { e.preventDefault(); refund(o.id); }}>
-                  <div className="min-w-56 flex-1"><label htmlFor={`refund-reason-${o.id}`}>Refund reason (original invoice is preserved, marked credited)</label>
-                    <input id={`refund-reason-${o.id}`} value={refundReason} onChange={(e) => setRefundReason(e.target.value)} required autoFocus placeholder="e.g. Wrong item served" /></div>
-                  <button className="btn-primary" type="submit" disabled={!refundReason.trim()}>Confirm refund</button>
-                  <button className="btn-ghost" type="button" onClick={() => { setRefundingId(null); setRefundReason(""); }}>Cancel</button>
-                </form>
+              {historyOrderId === o.id && (
+                <div className="mt-2 rounded-xl bg-slate-50 p-3 dark:bg-slate-800/50">
+                  <h3 className="mb-1 font-semibold">Refund history</h3>
+                  <ul className="space-y-1 text-xs">
+                    {history.map((r) => {
+                      const cn = (state.pos.creditNotes ?? []).find((c) => c.id === r.creditNoteId);
+                      return (
+                      <li key={r.id} className="flex flex-wrap items-center justify-between gap-2">
+                        <span><strong>{r.creditNoteNumber}</strong> · {r.businessDate} · {r.reason}
+                          · {r.settlementMethod.toUpperCase()} · by {r.authorizedBy}
+                          <span className="block text-slate-500">
+                            {r.items.map((i) => `${i.productName} ×${i.quantity}${i.restockedQuantity ? ` (restocked ${i.restockedQuantity})` : ""}`).join(", ")}
+                          </span></span>
+                        <span className="flex items-center gap-2">
+                          <span className="font-semibold">−{formatINR(r.totalPaise)}</span>
+                          {cn && <button className="btn-ghost" onClick={() =>
+                            setShownCreditNote(shownCreditNote === cn.id ? null : cn.id)}>Credit note</button>}
+                        </span>
+                        {cn && shownCreditNote === cn.id && <div className="w-full"><CreditNoteView creditNote={cn} /></div>}
+                      </li>); })}
+                  </ul>
+                  <p className="mt-1 text-xs text-slate-500">
+                    Refunded {formatINR(rem.refundedPaise)} · Remaining refundable {formatINR(rem.remainingPaise)}</p>
+                </div>
               )}
+              {refundingId === o.id && (() => {
+                const selections = selectionsFor(o);
+                let calc: ReturnType<typeof computePartialRefund> | null = null;
+                let calcError = "";
+                try { calc = selections.length ? computePartialRefund(o, state.pos.refunds ?? [], selections) : null; }
+                catch (e) { calcError = e instanceof Error ? e.message : "Invalid refund"; }
+                return (
+                <form className="mt-2 space-y-3 rounded-xl border border-slate-200 p-3 dark:border-slate-800"
+                  onSubmit={(e) => { e.preventDefault(); if (!confirming) setConfirming(true); else submitRefund(o); }}>
+                  <div className="grid grid-cols-3 gap-2 text-center text-xs">
+                    <div className="rounded-lg bg-slate-50 p-2 dark:bg-slate-800/50">Paid
+                      <span className="block text-sm font-bold">{formatINR(o.totalPaise)}</span></div>
+                    <div className="rounded-lg bg-slate-50 p-2 dark:bg-slate-800/50">Already refunded
+                      <span className="block text-sm font-bold">{formatINR(rem.refundedPaise)}</span></div>
+                    <div className="rounded-lg bg-slate-50 p-2 dark:bg-slate-800/50">Remaining
+                      <span className="block text-sm font-bold">{formatINR(rem.remainingPaise)}</span></div>
+                  </div>
+                  <ul className="space-y-2">
+                    {rem.perItem.map(({ item, remainingQuantity }) => {
+                      const d = draft[item.productId] ?? { quantity: 0, restock: false, condition: "not_returned" as RefundCondition };
+                      const setLine = (patch: Partial<RefundDraftLine>) =>
+                        setDraft((prev) => ({ ...prev, [item.productId]: { ...d, ...patch } }));
+                      return (
+                      <li key={item.productId} className="flex flex-wrap items-center gap-2">
+                        <span className="min-w-40 flex-1">{item.productName}
+                          <span className="block text-xs text-slate-500">
+                            {formatINR(item.unitPricePaise)} + {(item.taxBps / 100)}% tax · {remainingQuantity} refundable</span></span>
+                        <span className="flex items-center gap-1">
+                          <button type="button" className="btn-ghost px-2" aria-label={`Decrease refund ${item.productName}`}
+                            onClick={() => setLine({ quantity: Math.max(0, d.quantity - 1) })}>−</button>
+                          <input aria-label={`Refund quantity ${item.productName}`} type="number" min={0}
+                            max={remainingQuantity} value={d.quantity} className="w-16 text-center"
+                            onChange={(e) => setLine({ quantity: Math.max(0,
+                              Math.min(remainingQuantity, Number(e.target.value) || 0)) })} />
+                          <button type="button" className="btn-ghost px-2" aria-label={`Increase refund ${item.productName}`}
+                            onClick={() => setLine({ quantity: Math.min(remainingQuantity, d.quantity + 1) })}>+</button>
+                        </span>
+                        <label className="flex items-center gap-1 text-xs">
+                          <input type="checkbox" checked={d.restock} disabled={d.quantity === 0}
+                            onChange={(e) => setLine({ restock: e.target.checked,
+                              condition: e.target.checked ? "resellable" : "not_returned" })} />
+                          Restock (resellable only)</label>
+                        {!d.restock && d.quantity > 0 && (
+                          <select aria-label={`Return condition ${item.productName}`} value={d.condition}
+                            className="w-36" onChange={(e) => setLine({ condition: e.target.value as RefundCondition })}>
+                            <option value="not_returned">Not returned</option>
+                            <option value="consumed">Consumed</option>
+                            <option value="damaged">Damaged</option>
+                          </select>)}
+                      </li>); })}
+                  </ul>
+                  <p className="text-xs text-slate-500">Default: no restocking. Tick Restock only when the
+                    returned product is confirmed reusable/resellable.</p>
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    <div><label htmlFor={`refund-reason-${o.id}`}>Refund reason (required)</label>
+                      <input id={`refund-reason-${o.id}`} value={refundReason} required
+                        onChange={(e) => { setRefundReason(e.target.value); setConfirming(false); }}
+                        placeholder="e.g. Wrong item served" /></div>
+                    <div><label htmlFor={`refund-method-${o.id}`}>Settlement method</label>
+                      <select id={`refund-method-${o.id}`} value={settlementMethod}
+                        onChange={(e) => { setSettlementMethod(e.target.value); setConfirming(false); }}>
+                        <option value="">Original: {(pay?.method ?? "cash").toUpperCase()}</option>
+                        <option value="cash">Cash</option><option value="upi">UPI</option>
+                        <option value="card">Card</option><option value="bank">Bank</option>
+                      </select></div>
+                    <div><label htmlFor={`refund-account-${o.id}`}>From account</label>
+                      <select id={`refund-account-${o.id}`} value={accountId}
+                        onChange={(e) => { setAccountId(e.target.value); setConfirming(false); }}>
+                        <option value="">Default: {accounts[0]?.name ?? "none"}</option>
+                        {accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+                      </select></div>
+                  </div>
+                  {calcError && <p className="text-sm text-red-600" role="alert">{calcError}</p>}
+                  {calc && (
+                    <dl className="space-y-1 border-t border-slate-200 pt-2 text-sm dark:border-slate-800">
+                      <div className="flex justify-between"><dt>Refund subtotal</dt><dd>{formatINR(calc.subtotalPaise)}</dd></div>
+                      <div className="flex justify-between"><dt>Discount portion</dt><dd>−{formatINR(calc.discountPaise)}</dd></div>
+                      <div className="flex justify-between"><dt>Tax adjustment</dt><dd>{formatINR(calc.taxPaise)}</dd></div>
+                      <div className="flex justify-between text-base font-bold"><dt>Refund total</dt><dd>{formatINR(calc.totalPaise)}</dd></div>
+                      <div className="flex justify-between text-xs text-slate-500"><dt>Remaining after</dt><dd>{formatINR(calc.remainingAfterPaise)}</dd></div>
+                    </dl>)}
+                  {confirming && calc && (
+                    <p className="rounded-lg bg-amber-50 p-2 text-sm text-amber-800 dark:bg-amber-950 dark:text-amber-200" role="alert">
+                      Confirm refund of {formatINR(calc.totalPaise)} for invoice {inv?.invoiceNumber ?? o.id}?
+                      A credit note will be issued; the original invoice stays unchanged.
+                      Settlement is recorded only — no payment is processed.</p>)}
+                  <div className="flex flex-wrap gap-2">
+                    <button className="btn-primary" type="submit"
+                      disabled={!refundReason.trim() || !calc || processing}>
+                      {processing ? "Processing…" : confirming ? "Confirm refund" : "Review refund"}</button>
+                    <button className="btn-ghost" type="button" disabled={processing}
+                      onClick={() => { setRefundingId(null); setConfirming(false); }}>Cancel</button>
+                  </div>
+                </form>); })()}
               {inv && selected === inv.id && <InvoiceView invoice={inv} />}
             </li>); })}
         </ul>)}
-      <p className="mt-2 text-xs text-slate-500">Finalized invoices are immutable snapshots. Corrections happen via refund/credit, never by editing history.</p>
+      <p className="mt-2 text-xs text-slate-500">Finalized invoices are immutable snapshots. Corrections happen via refund/credit note, never by editing history.</p>
     </Card>
   );
 }
+
 
 function Products({ state, ws, user, apply, run }: Ctx & { user: { id: string } }) {
   const [name, setName] = useState(""); const [price, setPrice] = useState("");
@@ -553,6 +869,18 @@ function Products({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
               </td></tr>))}
           </tbody></table></div>
       </Card>
+      {(state.pos.inventoryAdjustments ?? []).length > 0 && (
+        <Card>
+          <h2 className="mb-2 font-semibold">Inventory history</h2>
+          <ul className="divide-y divide-slate-100 text-sm dark:divide-slate-800">
+            {[...(state.pos.inventoryAdjustments ?? [])].reverse().slice(0, 20).map((a) => (
+              <li key={a.id} className="flex flex-wrap justify-between gap-2 py-1">
+                <span>{state.pos.products.find((x) => x.id === a.productId)?.name ?? a.productId}
+                  <span className="block text-xs text-slate-500">{a.reason} · by {a.actorId}</span></span>
+                <span className="font-semibold">{a.deltaQty >= 0 ? "+" : ""}{a.deltaQty} → {a.resultingQty}</span>
+              </li>))}
+          </ul>
+        </Card>)}
       <div className="grid gap-4 lg:grid-cols-2">
         <Card>
           <h2 className="mb-3 font-semibold">Add product</h2>
@@ -660,6 +988,18 @@ function Reports({ state, ws }: { state: PosAppState; ws: string }) {
     const s = dailySales(state.pos, ws, iso);
     return { label: iso.slice(5), value: s.netPaise, display: formatINR(s.netPaise) };
   }), [state.pos, ws, timezone]);
+  const monthReport = posSalesReport(state.pos, ws, `${month}-01`, `${month}-31`);
+  const taxRows = posTaxSummary(state.pos, ws, `${month}-01`, `${month}-31`);
+  const refundHistory = (state.pos.refunds ?? [])
+    .filter((r) => r.workspaceId === ws && r.businessDate.startsWith(month))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const exportRefundsCsv = () => {
+    const rows: (string | number)[][] = [["credit_note", "invoice", "refund_date", "reason",
+      "settlement_method", "authorized_by", "subtotal_paise", "discount_paise", "tax_paise", "total_paise"]];
+    for (const r of refundHistory) rows.push([r.creditNoteNumber, r.invoiceNumber ?? "", r.businessDate,
+      r.reason, r.settlementMethod, r.authorizedBy, r.subtotalPaise, r.discountPaise, r.taxPaise, r.totalPaise]);
+    download("orbis-pos-refunds.csv", toCsv(rows), "text/csv");
+  };
   const exportCsv = () => {
     const rows: (string | number)[][] = [["invoice", "date", "type", "status", "subtotal_paise", "discount_paise", "tax_paise", "total_paise"]];
     for (const o of state.pos.orders.filter((x) => x.workspaceId === ws)) {
@@ -677,6 +1017,37 @@ function Reports({ state, ws }: { state: PosAppState; ws: string }) {
         <Stat label="Orders total" value={String(state.pos.orders.filter((o) => o.workspaceId === ws && o.status === "completed").length)} />
       </div>
       <Card><BarChart title={`Daily net sales, last 7 days (${timezone})`} data={days} /></Card>
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <Stat label={`Gross sales ${month}`} value={formatINR(monthReport.grossPaise)} sub={`${monthReport.orderCount} order(s)`} />
+        <Stat label={`Refunds ${month}`} value={formatINR(monthReport.refundsPaise)} sub={`${monthReport.refundCount} refund(s)`} tone={monthReport.refundsPaise ? "neg" : undefined} />
+        <Stat label={`Net sales ${month}`} value={formatINR(monthReport.netPaise)} tone="pos" />
+        <Stat label={`Net tax ${month}`} value={formatINR(monthReport.taxPaise)} sub={`Discounts ${formatINR(monthReport.discountPaise)}`} />
+      </div>
+      <Card>
+        <h2 className="mb-2 font-semibold">Tax summary by rate ({month})</h2>
+        {taxRows.length === 0 ? <p className="text-sm text-slate-500">No taxed sales this month.</p> : (
+          <table className="w-full text-sm"><thead><tr className="text-left text-slate-500">
+            <th className="py-1">Rate</th><th>Sale tax</th><th>Refund tax</th><th>Net tax</th></tr></thead>
+            <tbody>{taxRows.map((t) => (
+              <tr key={t.taxBps} className="border-t border-slate-100 dark:border-slate-800">
+                <td className="py-1">{t.taxBps / 100}%</td><td>{formatINR(t.grossTaxPaise)}</td>
+                <td>−{formatINR(t.refundTaxPaise)}</td><td className="font-semibold">{formatINR(t.netTaxPaise)}</td></tr>))}
+            </tbody></table>)}
+        <p className="mt-1 text-xs text-slate-500">Arithmetic summary only — GST compliance is not claimed.</p>
+      </Card>
+      <Card>
+        <h2 className="mb-2 font-semibold">Refund report ({month})</h2>
+        {refundHistory.length === 0 ? <p className="text-sm text-slate-500">No refunds this month.</p> : (
+          <ul className="divide-y divide-slate-100 text-sm dark:divide-slate-800">
+            {refundHistory.map((r) => (
+              <li key={r.id} className="flex flex-wrap justify-between gap-2 py-1">
+                <span><strong>{r.creditNoteNumber}</strong> · {r.businessDate} · {r.reason}
+                  <span className="block text-xs text-slate-500">
+                    {r.items.map((i) => `${i.productName} ×${i.quantity}`).join(", ")} · {r.settlementMethod.toUpperCase()}</span></span>
+                <span className="font-semibold">−{formatINR(r.totalPaise)}</span></li>))}
+          </ul>)}
+        <button className="btn-ghost mt-2" onClick={exportRefundsCsv}>Export refunds CSV</button>
+      </Card>
       <Card>
         <h2 className="mb-2 font-semibold">Export</h2>
         <button className="btn" onClick={exportCsv}>Export orders CSV</button>

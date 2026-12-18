@@ -390,8 +390,8 @@ function Checkout({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
   const discountPaise = (() => { try { return parseRupees(discount || "0"); } catch { return 0; } })();
   const totals = useMemo(() => {
     if (!cart.length) return null;
-    try { return computeCheckout(state.pos.products, cart, discountPaise); } catch { return null; }
-  }, [cart, discountPaise, state.pos.products]);
+    try { return computeCheckout(state.pos.products, cart, discountPaise, state.pos.profile.defaultPricingMode ?? "tax_exclusive"); } catch { return null; }
+  }, [cart, discountPaise, state.pos.products, state.pos.profile.defaultPricingMode]);
   const add = (productId: string) => setCart((c) => {
     const found = c.find((l) => l.productId === productId);
     return found ? c.map((l) => l.productId === productId ? { ...l, quantity: l.quantity + 1 } : l) : [...c, { productId, quantity: 1 }];
@@ -459,7 +459,7 @@ function Checkout({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
               <button key={p.id} onClick={() => add(p.id)}
                 className="rounded-2xl border border-slate-200 bg-white p-3 text-left shadow-sm hover:border-emerald-400 dark:border-slate-800 dark:bg-slate-900">
                 <span className="block font-medium">{p.name}</span>
-                <span className="text-sm text-slate-500">{formatINR(p.pricePaise)} + {(p.taxBps / 100).toFixed(p.taxBps % 100 ? 2 : 0)}% tax</span>
+                <span className="text-sm text-slate-500">{formatINR(p.pricePaise)} {(p.pricingMode ?? state.pos.profile.defaultPricingMode ?? "tax_exclusive") === "tax_inclusive" ? "incl." : "+"} {(p.taxBps / 100).toFixed(p.taxBps % 100 ? 2 : 0)}% tax</span>
                 {p.stockQty !== null && <span className={`block text-xs ${p.stockQty <= 5 ? "font-semibold text-red-600" : "text-slate-500"}`}>Stock: {p.stockQty}</span>}
               </button>))}
           </div>)}
@@ -509,7 +509,7 @@ function Checkout({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
           <dl className="mt-4 space-y-1 border-t border-slate-200 pt-3 text-sm dark:border-slate-800">
             <div className="flex justify-between"><dt>Subtotal</dt><dd>{formatINR(totals.subtotalPaise)}</dd></div>
             <div className="flex justify-between"><dt>Discount</dt><dd>−{formatINR(totals.discountPaise)}</dd></div>
-            <div className="flex justify-between"><dt>Tax (exclusive)</dt><dd>{formatINR(totals.taxPaise)}</dd></div>
+            <div className="flex justify-between"><dt>Tax</dt><dd>{formatINR(totals.taxPaise)}</dd></div>
             <div className="flex justify-between text-lg font-bold"><dt>Total</dt><dd>{formatINR(totals.totalPaise)}</dd></div>
             {method === "cash" && tendered && (() => { try { const ch = parseRupees(tendered) - totals.totalPaise;
               return <div className="flex justify-between"><dt>Change</dt><dd>{ch >= 0 ? formatINR(ch) : "Insufficient"}</dd></div>; } catch { return null; } })()}

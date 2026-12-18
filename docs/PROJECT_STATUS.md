@@ -1,5 +1,19 @@
 # ORBIS — Project Status
 
+**Directive 006 conditionally CLOSED; Directive 007 gap analysis prepared
+(2026-12-18):** 59/59 tests, live 36/36, 7 migrations, CI #115 green on
+`feature/pos-partial-refunds` head `3c20117`, partial-refund preview E2E
+PASS. Carried forward: direct PDF, credit-note reversal, customer info,
+mobile E2E, thermal hardware, GST verification, browser regression
+coverage — classified in `docs/audit/DIRECTIVE_007_GAP_ANALYSIS.md`
+(no implementation until PM review). Separate PR for
+`feature/pos-partial-refunds` → `audit-fixes-full` to be prepared;
+PR #1 (`audit-fixes-full` → `main`) unmerged — merging it would redeploy
+all three Vercel Production demos (demo mode, no Supabase env) and does
+not apply DB migrations; see gap analysis §7. No merge/production without
+Suhail approval. `npm audit` blocked locally; CI gate green = authority.
+
+
 **PM Directive 006 live-verified (2026-12-18):** partial POS refunds
 & credit notes on branch `feature/pos-partial-refunds` (remote head
 `63894ad`, CI #106 green incl. npm audit gate). Tests **57/57**,

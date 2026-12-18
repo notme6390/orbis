@@ -41,6 +41,7 @@ export function demoSeed(): PosAppState {
     orders: [], payments: [], invoices: [],
     suppliers: [{ id: uid("sup"), workspaceId: BIZ_WS, name: "Demo Dairy Supplier", phone: "", archivedAt: null }],
     held: [], nextInvoiceSeq: 1, inventoryAdjustments: [],
+    refunds: [], creditNotes: [], nextCreditNoteSeq: 1,
   };
   return { pos, ledger, role: "owner" };
 }

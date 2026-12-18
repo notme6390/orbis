@@ -97,6 +97,15 @@ export async function fetchPosTables(workspaceId: string) {
   ]);
   for (const r of [products, categories, orders, orderItems, payments, invoices, accounts,
     profile, transactions, entries, ledgerCategories, expenses]) if (r.error) throw r.error;
+  // Directive 006 tables: tolerate a not-yet-migrated database so previews
+  // keep working before 20261218000100 is applied (refund UI then reports
+  // the migration requirement instead of breaking the whole app).
+  const [refunds, refundItems, creditNotes] = await Promise.all([
+    sb.from("pos_refunds").select("*").eq("workspace_id", workspaceId).order("created_at", { ascending: false }),
+    sb.from("pos_refund_items").select("*").eq("workspace_id", workspaceId),
+    sb.from("credit_notes").select("*").eq("workspace_id", workspaceId).order("issued_at", { ascending: false }),
+  ]);
+  const refundsAvailable = !refunds.error && !refundItems.error && !creditNotes.error;
   return {
     products: products.data ?? [], categories: categories.data ?? [],
     orders: orders.data ?? [], orderItems: orderItems.data ?? [],
@@ -104,6 +113,10 @@ export async function fetchPosTables(workspaceId: string) {
     accounts: accounts.data ?? [], profile: profile.data,
     transactions: transactions.data ?? [], entries: entries.data ?? [],
     ledgerCategories: ledgerCategories.data ?? [], expenses: expenses.data ?? [],
+    refunds: refundsAvailable ? (refunds.data ?? []) : [],
+    refundItems: refundsAvailable ? (refundItems.data ?? []) : [],
+    creditNotes: refundsAvailable ? (creditNotes.data ?? []) : [],
+    refundsAvailable,
   };
 }
 
@@ -163,4 +176,20 @@ export async function rpcCreateBusinessAccount(args: {
     p_opened_on: args.openedOn, p_idempotency_key: args.idempotencyKey,
   });
   if (error) throw error;
+}
+
+/** Directive 006 partial refund RPC (amounts derived in DB from snapshots). */
+export async function rpcPosRefundPartial(args: {
+  orderId: string;
+  items: { order_item_id: string; quantity: number; restock_quantity: number; condition: string }[];
+  reason: string; accountId: string; settlementMethod: string | null; idempotencyKey: string;
+}) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("pos_refund_partial", {
+    p_order_id: args.orderId, p_items: args.items, p_reason: args.reason,
+    p_account_id: args.accountId, p_settlement_method: args.settlementMethod,
+    p_idempotency_key: args.idempotencyKey,
+  });
+  if (error) throw error;
+  return data as Record<string, unknown>;
 }

@@ -1670,23 +1670,20 @@ function Inventory({ state, ws, user, apply, run }: Ctx & { user: { id: string }
     }
   }, "Recipe activated; product now consumes ingredients at checkout.");
   const archive = (recipeId: string) => void run(async () => {
-    if (SUPABASE_MODE) {
-      throw new Error("Recipe archive is not available in Supabase mode yet "
-        + "(migration 13 has no archive RPC). Activate a new version to supersede this one.");
+    if (SUPABASE_MODE) await db.rpcRecipeArchive(recipeId);
+    else {
+      const r = archiveRecipe(state.pos, state.ledger,
+        { workspaceId: ws, recipeId, actorId: user.id, role });
+      apply({ ...state, pos: r.pos, ledger: r.ledger });
     }
-    const r = archiveRecipe(state.pos, state.ledger,
-      { workspaceId: ws, recipeId, actorId: user.id, role });
-    apply({ ...state, pos: r.pos, ledger: r.ledger });
   }, "Recipe archived.");
 
   const postWaste = () => void run(async () => {
     const qtyMilli = milli(waste.qty, "Wastage amount");
     if (SUPABASE_MODE) {
-      // SQL kinds differ from domain kinds; map to the closest SQL kind.
-      const sqlKind = waste.kind === "damaged" ? "damage"
-        : waste.kind === "preparation_loss" || waste.kind === "spillage" ? "other" : waste.kind;
+      // Wastage kinds unified domain/SQL in migration 14 — no mapping.
       await db.rpcWastagePost({ workspaceId: ws, itemId: waste.itemId, qtyMilli,
-        kind: sqlKind, date: today, reason: waste.reason, idempotencyKey: uid("waste") });
+        kind: waste.kind, date: today, reason: waste.reason, idempotencyKey: uid("waste") });
     } else {
       const r = postWastage(state.pos, state.ledger, { workspaceId: ws, itemId: waste.itemId,
         qtyMilli, kind: waste.kind, businessDate: today, reason: waste.reason,

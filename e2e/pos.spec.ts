@@ -335,7 +335,7 @@ test.describe("Orbis POS failure paths", () => {
     await expectNotice(page, /Product added/);
     await navTo(page, "Checkout");
     await addToCart(page, name);
-    await expect(page.locator("dl div").filter({ hasText: "Total" }).getByText("₹105", { exact: true })).toBeVisible();
+    await expect(page.locator("dl div").filter({ has: page.getByText("Total", { exact: true }) }).getByText("₹105", { exact: true })).toBeVisible();
     await expect(page.getByText("Tax", { exact: true })).toBeVisible();
     await completeSale(page);
     await expect(page.getByText(/Invoice INV-0001/)).toBeVisible();

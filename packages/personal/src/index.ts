@@ -15,7 +15,7 @@ export type AccountType = "cash" | "bank" | "wallet" | "savings" | "credit_card"
 export type TxnType =
   | "opening" | "income" | "expense" | "transfer" | "refund" | "reversal"
   | "owner_draw_out" | "owner_draw_in" | "owner_contribution_out" | "owner_contribution_in"
-  | "sale" | "business_expense" | "debt_payment" | "sale_refund";
+  | "sale" | "business_expense" | "debt_payment" | "sale_refund" | "supplier_payment";
 
 export interface FinancialAccount {
   id: string; workspaceId: string; name: string; type: AccountType;
@@ -578,6 +578,7 @@ export function monthlyFlows(state: LedgerState, workspaceId: string, month: str
     else if (EXTERNAL_OUT.includes(t.type)) expense += -e.amountPaise;
     else if (t.type === "refund") expense -= e.amountPaise;
     else if (t.type === "sale_refund") income += e.amountPaise; // negative entry on refund date (ORB-007)
+    else if (t.type === "supplier_payment") expense += -e.amountPaise; // 007B.2: external cash outflow once; NOT operating expense (categorySpending excludes it)
     else if (t.type === "debt_payment") {
       // Only the interest portion is an expense (ORB-001); count it once,
       // on the payment-account entry (negative), not the liability entry.
@@ -590,6 +591,7 @@ export function monthlyFlows(state: LedgerState, workspaceId: string, month: str
       else if (EXTERNAL_OUT.includes(orig.type)) expense += -e.amountPaise; // positive entry reduces expense
       else if (orig.type === "refund") expense -= e.amountPaise;
       else if (orig.type === "sale_refund") income += e.amountPaise;
+      else if (orig.type === "supplier_payment") expense += -e.amountPaise;
       else if (orig.type === "debt_payment" && e.amountPaise > 0) expense -= orig.interestPaise ?? 0;
     }
   }

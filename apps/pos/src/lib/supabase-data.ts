@@ -446,3 +446,24 @@ export async function rpcPostSupplierReturn(args: {
   });
   if (error) throw error; return data as Record<string, unknown>;
 }
+
+// Directive 007B.2 Stage C RPCs (migration 20261219000400).
+export async function rpcProfitabilityReport(workspaceId: string, fromDate: string, toDate: string) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("pos_profitability_report",
+    { p_workspace_id: workspaceId, p_from_date: fromDate, p_to_date: toDate });
+  if (error) throw error; return data as Record<string, unknown>;
+}
+export async function rpcSupplierAgeingReport(workspaceId: string, asOf: string) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("supplier_ageing_report",
+    { p_workspace_id: workspaceId, p_as_of: asOf });
+  if (error) throw error; return data as Record<string, unknown>;
+}
+export async function rpcStockCountObserve(countId: string,
+  lines: { item_id: string; counted_qty_milli: number }[], observedAt: string) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("pos_stock_count_observe",
+    { p_count_id: countId, p_lines: lines, p_observed_at: observedAt });
+  if (error) throw error; return data as Record<string, unknown>;
+}

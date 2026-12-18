@@ -1,5 +1,22 @@
 # ORBIS — Known Limitations (updated 18 December 2026)
 
+## Update 2026-12-18 — Directive 006 conditionally CLOSED (supersedes 006 header below)
+- Partial POS refunds & credit notes: implemented, migration
+  `20261218000100_pos_partial_refunds.sql` applied to orbis-dev ("Success",
+  run once), live acceptance **36/36**, unit tests **59/59**, CI #115 green
+  on remote head `3c20117`, preview E2E PASS (INV-000004/000005).
+  See DIRECTIVE_006_FINAL_REPORT.md. PR #1 still unmerged; Directive 006
+  NOT in PR #1 (separate `feature/pos-partial-refunds` branch; separate PR
+  to `audit-fixes-full` to be prepared, not merged without Suhail approval).
+- Carried forward: direct PDF generation (browser print-to-PDF + HTML only),
+  credit-note reversal, customer information, mobile E2E, thermal printer
+  hardware, GST verification before commercial use, remaining browser
+  regression coverage. Full classification: DIRECTIVE_007_GAP_ANALYSIS.md.
+- `npm audit` blocked locally (registry 403, not a pass); CI audit gate is
+  authority and green on latest verified head.
+- Disposable `orbis-schema-test` deletion still needs Suhail explicit
+  confirmation. Production/demos unchanged; Vercel Hobby non-commercial.
+
 ## Update 2026-12-18 (Directive 006)
 - Partial POS refunds + credit notes implemented on
   `feature/pos-partial-refunds` (57/57 unit tests; migration verified on

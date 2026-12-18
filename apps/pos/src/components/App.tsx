@@ -11,8 +11,14 @@ import {
   acceptStaffInvitation, cancelStaffInvitation, changeStaffRole,
   revokeStaffMember, hashInvitationToken,
   createInventoryItem, postGoodsReceipt, postSupplierPayment,
-  inventoryValuation, lowStockReport, supplierOutstandingPaise,
-  type BaseUnit, type InventoryKind,
+  inventoryValuation, lowStockReport, supplierOutstandingPaise, supplierAgeing,
+  createRecipeDraft, activateRecipe, archiveRecipe,
+  theoreticalRecipeCost, estimatedRecipeMargin,
+  postWastage, wastageReport, startStockCount, approveStockCount,
+  migrateProductStockToInventory, createPurchaseOrder, setPurchaseOrderStatus,
+  postSupplierReturn, WASTAGE_KINDS,
+  type BaseUnit, type InventoryKind, type CostingMode, type WastageKind,
+  type Recipe, type StockMovementType, type PurchaseOrderStatus,
   type CartLine, type PosInvoice, type PosOrder, type CreditNote,
   type RefundCondition, type RefundSelection, type Role, type CreditNoteReversalMode, type PricingMode,
 } from "@orbis/business";
@@ -79,6 +85,9 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
           stockQty: p.stock_quantity === null || p.stock_quantity === undefined ? null : Number(p.stock_quantity),
           isAvailable: Boolean(p.is_available), archivedAt: (p.archived_at as string | null) ?? null,
           pricingMode: (p.pricing_mode as PricingMode | null) ?? undefined,
+          costingMode: (p.costing_mode as CostingMode | null) ?? undefined,
+          inventoryItemId: (p.inventory_item_id as string | null) ?? null,
+          stockMigratedAt: (p.stock_migrated_at as string | null) ?? null,
         })),
         orders: (t.orders as Record<string, unknown>[]).map((o) => ({
           id: o.id as string, workspaceId: wsId, status: (o.status === "refunded" || o.status === "partially_refunded" ? o.status : "completed") as "completed" | "partially_refunded" | "refunded",
@@ -246,6 +255,8 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
           contactPerson: (x.contact_person as string) ?? "", email: (x.email as string) ?? "",
           address: (x.address as string) ?? "", category: (x.category as string) ?? "",
           notes: (x.notes as string) ?? "", createdBy: x.created_by as string,
+          paymentTermsDays: x.payment_terms_days === null || x.payment_terms_days === undefined
+            ? undefined : Number(x.payment_terms_days),
           createdAt: x.created_at as string, updatedAt: x.updated_at as string,
         })),
         inventoryItems: ((t.inventoryItems ?? []) as Record<string, unknown>[]).map((x) => ({
@@ -257,9 +268,136 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
           parLevelMilli: x.par_level_milli === null ? null : Number(x.par_level_milli),
           allowFractionalPieces: Boolean(x.allow_fractional_pieces),
           productId: (x.product_id as string) ?? null, conversions: [],
+          uncosted: Boolean(x.uncosted),
           archivedAt: (x.archived_at as string) ?? null, createdBy: x.created_by as string,
           createdAt: x.created_at as string, updatedAt: x.updated_at as string,
         })),
+        // Stage B / procurement collections (manager+ RLS; cashier gets []).
+        stockMovements: ((t.stockMovements ?? []) as Record<string, unknown>[]).map((x) => {
+          const reason = (x.reason as string) ?? "";
+          // SQL wastage rows encode kind as "kind: reason", source_type
+          // 'wastage'; domain wastageReport expects sourceType 'wastage:<kind>'.
+          const kind = reason.split(":")[0].trim();
+          return {
+            id: x.id as string, workspaceId: wsId, itemId: x.item_id as string,
+            type: x.type as StockMovementType, qtyMilli: Number(x.qty_milli),
+            valuePaise: Number(x.value_paise), businessDate: x.business_date as string,
+            reason, actorId: x.actor_id as string,
+            sourceType: x.type === "wastage"
+              ? `wastage:${kind === "damage" ? "damaged" : kind}` : ((x.source_type as string) ?? ""),
+            sourceId: (x.source_id as string | null) ?? null,
+            reversalOfId: (x.reversal_of_id as string | null) ?? null,
+            idempotencyKey: x.idempotency_key as string, createdAt: x.created_at as string,
+          };
+        }),
+        purchaseOrders: ((t.purchaseOrders ?? []) as Record<string, unknown>[]).map((x) => ({
+          id: x.id as string, workspaceId: wsId, supplierId: x.supplier_id as string,
+          poNumber: x.po_number as string, status: x.status as PurchaseOrderStatus,
+          orderedOn: x.ordered_on as string, expectedOn: (x.expected_on as string | null) ?? null,
+          notes: (x.notes as string) ?? "", createdBy: x.created_by as string,
+          idempotencyKey: x.idempotency_key as string, payloadHash: x.payload_hash as string,
+          createdAt: x.created_at as string, closeReason: (x.close_reason as string | null) ?? null,
+          items: ((t.purchaseOrderItems ?? []) as Record<string, unknown>[])
+            .filter((i) => i.purchase_order_id === x.id)
+            .map((i) => ({
+              id: i.id as string, itemId: i.item_id as string,
+              descriptionSnapshot: i.description_snapshot as string,
+              orderedQtyMilli: Number(i.ordered_qty_milli),
+              purchaseQtyMilli: Number(i.purchase_qty_milli),
+              purchaseUnit: i.purchase_unit as string,
+              unitPricePaisePerPurchaseUnit: Number(i.unit_price_paise),
+              taxBps: Number(i.tax_rate_basis_points ?? 0),
+              lineTotalPaise: Number(i.line_total_paise),
+              receivedQtyMilli: Number(i.received_qty_milli ?? 0),
+            })),
+        })),
+        goodsReceipts: ((t.goodsReceipts ?? []) as Record<string, unknown>[]).map((x) => ({
+          id: x.id as string, workspaceId: wsId, supplierId: x.supplier_id as string,
+          purchaseOrderId: (x.purchase_order_id as string | null) ?? null,
+          supplierInvoiceRef: (x.supplier_invoice_ref as string) ?? "",
+          receivedOn: x.received_on as string, dueOn: x.due_on as string,
+          paymentTermsDaysSnapshot: Number(x.payment_terms_days_snapshot ?? 0),
+          taxTreatment: (x.tax_treatment as "included_in_cost" | "excluded_from_cost") ?? "included_in_cost",
+          discountPaise: Number(x.discount_paise ?? 0),
+          deliveryChargePaise: Number(x.delivery_charge_paise ?? 0),
+          goodsPaise: Number(x.goods_paise ?? 0), taxPaise: Number(x.tax_paise ?? 0),
+          totalPayablePaise: Number(x.total_payable_paise ?? 0),
+          status: (x.status as "posted" | "reversed") ?? "posted",
+          variancePaise: Number(x.variance_paise ?? 0),
+          items: ((t.goodsReceiptItems ?? []) as Record<string, unknown>[])
+            .filter((i) => i.goods_receipt_id === x.id)
+            .map((i) => ({
+              id: i.id as string, itemId: i.item_id as string,
+              poItemId: (i.purchase_order_item_id as string | null) ?? null,
+              receivedQtyMilli: Number(i.received_qty_milli),
+              purchaseQtyMilli: Number(i.purchase_qty_milli),
+              purchaseUnit: i.purchase_unit as string,
+              unitPricePaisePerPurchaseUnit: Number(i.unit_price_paise),
+              taxBps: Number(i.tax_rate_basis_points ?? 0),
+              goodsPaise: Number(i.goods_paise),
+              discountAllocatedPaise: Number(i.discount_allocated_paise ?? 0),
+              deliveryAllocatedPaise: Number(i.delivery_allocated_paise ?? 0),
+              taxPaise: Number(i.tax_paise ?? 0),
+              inventoryValuePaise: Number(i.inventory_value_paise),
+              payablePaise: Number(i.payable_paise),
+              movementId: (i.movement_id as string) ?? "",
+            })),
+          receivedBy: x.received_by as string,
+          idempotencyKey: x.idempotency_key as string, payloadHash: x.payload_hash as string,
+          createdAt: x.created_at as string,
+        })),
+        supplierPayments: ((t.supplierPayments ?? []) as Record<string, unknown>[]).map((x) => ({
+          id: x.id as string, workspaceId: wsId, supplierId: x.supplier_id as string,
+          paidOn: x.paid_on as string, amountPaise: Number(x.amount_paise),
+          method: x.method as "cash" | "upi" | "card" | "bank",
+          accountId: x.account_id as string, referenceNote: (x.reference_note as string) ?? "",
+          allocations: ((t.supplierPaymentAllocations ?? []) as Record<string, unknown>[])
+            .filter((a) => a.supplier_payment_id === x.id)
+            .map((a) => ({ receiptId: a.goods_receipt_id as string,
+              amountPaise: Number(a.amount_paise) })),
+          unallocatedPaise: Number(x.unallocated_paise ?? 0),
+          advanceApprovedByOwner: Boolean(x.advance_approved_by_owner),
+          status: (x.status as "posted" | "reversed") ?? "posted",
+          ledgerTransactionId: x.ledger_transaction_id as string,
+          createdBy: x.created_by as string,
+          idempotencyKey: x.idempotency_key as string, payloadHash: x.payload_hash as string,
+          createdAt: x.created_at as string,
+        })),
+        supplierReturns: ((t.supplierReturns ?? []) as Record<string, unknown>[]).map((x) => ({
+          id: x.id as string, workspaceId: wsId, supplierId: x.supplier_id as string,
+          receiptId: (x.goods_receipt_id as string | null) ?? null,
+          itemId: x.item_id as string, qtyMilli: Number(x.qty_milli),
+          valuePaise: Number(x.value_paise), returnedOn: x.returned_on as string,
+          reason: x.reason as string, movementId: x.movement_id as string,
+          actorId: (x.actor_id as string) ?? (x.created_by as string) ?? "",
+          idempotencyKey: x.idempotency_key as string, payloadHash: x.payload_hash as string,
+          createdAt: x.created_at as string,
+        })),
+        recipes: ((t.recipes ?? []) as Record<string, unknown>[]).map((x) => ({
+          id: x.id as string, workspaceId: wsId, productId: x.product_id as string,
+          version: Number(x.version), status: x.status as Recipe["status"],
+          yieldQtyMilli: Number(x.yield_qty_milli ?? 1000),
+          lines: ((t.recipeLines ?? []) as Record<string, unknown>[])
+            .filter((l) => l.recipe_id === x.id)
+            .map((l) => ({
+              itemId: l.item_id as string, itemNameSnapshot: l.name_snapshot as string,
+              qtyMilli: Number(l.qty_milli), baseUnit: l.base_unit_snapshot as BaseUnit,
+            })),
+          createdBy: x.created_by as string, createdAt: x.created_at as string,
+          activatedAt: null,
+        })),
+        // SQL counts are multi-line documents; domain sessions are per item.
+        // The UI creates single-line counts, so one session per line is exact.
+        stockCounts: ((t.stockCounts ?? []) as Record<string, unknown>[]).flatMap((x) =>
+          ((x.lines ?? []) as Record<string, unknown>[]).map((l) => ({
+            id: x.id as string, workspaceId: wsId, itemId: l.item_id as string,
+            expectedMilliAtStart: 0,
+            countedMilli: l.counted_qty_milli === undefined ? null : Number(l.counted_qty_milli),
+            status: x.status as "open" | "approved" | "cancelled",
+            startedBy: x.started_by as string, createdAt: x.created_at as string,
+            approvedBy: (x.approved_by as string | null) ?? null,
+            approvedAt: (x.approved_at as string | null) ?? null,
+          }))),
         staffMembers: (t.members as Record<string, unknown>[]).map((m) => ({
           userId: m.user_id as string, email: m.user_id as string,
           role: m.role as Role, joinedAt: m.created_at as string,
@@ -995,13 +1133,23 @@ function Products({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
       <Card>
         <h2 className="mb-3 font-semibold">Products</h2>
         <div className="overflow-x-auto"><table className="w-full text-sm">
-          <thead><tr className="text-left text-slate-500"><th className="py-1">Name</th><th>Category</th><th>Price</th><th>Tax</th><th>Stock</th><th>Available</th><th></th></tr></thead>
+          <thead><tr className="text-left text-slate-500"><th className="py-1">Name</th><th>Category</th><th>Price</th><th>Tax</th><th>Stock</th>{state.role !== "cashier" && <th>Costing</th>}<th>Available</th><th></th></tr></thead>
           <tbody>{state.pos.products.filter((p) => p.workspaceId === ws).map((p) => (
             <tr key={p.id} className={`border-t border-slate-100 dark:border-slate-800 ${p.archivedAt ? "opacity-50" : ""}`}>
               <td className="py-1 font-medium">{p.name}{p.archivedAt ? " (archived)" : ""}</td>
               <td>{state.pos.categories.find((c) => c.id === p.categoryId)?.name ?? "—"}</td>
               <td>{formatINR(p.pricePaise)}</td><td>{(p.taxBps / 100)}% {(p.pricingMode ?? state.pos.profile.defaultPricingMode ?? "tax_exclusive") === "tax_inclusive" ? "incl." : "excl."}</td>
               <td>{p.stockQty === null ? "untracked" : p.stockQty}</td>
+              {state.role !== "cashier" && (
+                <td><span className="chip bg-slate-200 dark:bg-slate-800">
+                  {p.costingMode ?? (p.stockQty !== null ? "legacy" : "untracked")}</span>
+                  <span className="block text-xs text-slate-500">
+                    {p.costingMode === "direct"
+                      ? (p.inventoryItemId
+                        ? `linked: ${(state.pos.inventoryItems ?? []).find((i) => i.id === p.inventoryItemId)?.name ?? "inventory item"}`
+                        : "no inventory link")
+                      : p.costingMode === "recipe" ? "recipe ingredients"
+                      : p.stockQty !== null ? "run cutover in Inventory" : "no consumption"}</span></td>)}
               <td>{p.isAvailable ? "Yes" : "No"}</td>
               <td className="space-x-2 text-right">
                 {!p.archivedAt && <>
@@ -1074,7 +1222,7 @@ function Products({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
               mutate((n) => { n.pos.categories.push({ id: uid("pcat"), workspaceId: ws, name: newCat.trim(), archivedAt: null }); }, "Category added.", () => db.insertPosCategory(ws, newCat.trim())); setNewCat(""); }}>Add</button>
           </div>
           <p className="mt-2 text-sm text-slate-500">{state.pos.categories.filter((c) => !c.archivedAt).map((c) => c.name).join(" · ")}</p>
-          <p className="mt-2 text-xs text-slate-500">Suppliers live in the Suppliers tab. Inventory is basic stock counting with deduction on sale. Inventory subledger (007B.2 Stage A) is in the Inventory tab; recipes/COGS at checkout are Stage B — no fake profit numbers.</p>
+          <p className="mt-2 text-xs text-slate-500">Suppliers live in the Suppliers tab. Costing mode is set by the Inventory tab: recipe activation switches a product to recipe costing, and the legacy stock cutover switches tracked products to direct inventory stock. Costs/margins are manager-only and never shown to cashiers or on invoices.</p>
         </Card>
       </div>
     </div>
@@ -1386,10 +1534,40 @@ function Customers({ state, ws, user, apply, run }: Ctx & { user: { id: string }
 function Inventory({ state, ws, user, apply, run }: Ctx & { user: { id: string } }) {
   const [form, setForm] = useState({ name: "", kind: "ingredient", baseUnit: "ml", reorder: "" });
   const [receipt, setReceipt] = useState({ itemId: "", supplierId: "", qty: "", unit: "l", price: "", invoiceRef: "" });
+  const [cutoverResult, setCutoverResult] = useState("");
+  const [recipeForm, setRecipeForm] = useState({ productId: "", yieldQty: "1",
+    lines: [{ itemId: "", qty: "" }] as { itemId: string; qty: string }[] });
+  const [waste, setWaste] = useState({ itemId: "", qty: "", kind: "spoilage" as WastageKind, reason: "" });
+  const [count, setCount] = useState({ itemId: "", qty: "", reason: "", addedValue: "" });
+  const [po, setPo] = useState({ supplierId: "", itemId: "", qty: "", unit: "l", price: "", send: true });
+  const [poReceive, setPoReceive] = useState({ poId: "", qty: "", price: "" });
+  const [sret, setSret] = useState({ supplierId: "", receiptId: "", itemId: "", qty: "", reason: "" });
   if (state.role === "cashier") return <EmptyState title="Cashiers cannot access inventory costs" />;
-  const valuation = inventoryValuation(state.pos, ws, state.role as Role);
-  const low = lowStockReport(state.pos, ws, state.role as Role);
+  const role = state.role as Role;
+  const valuation = inventoryValuation(state.pos, ws, role);
+  const low = lowStockReport(state.pos, ws, role);
   const today = dateInTimezone(state.pos.profile.timezone);
+  const items = (state.pos.inventoryItems ?? []).filter((i) => i.workspaceId === ws && !i.archivedAt);
+  const suppliers = state.pos.suppliers.filter((x) => x.workspaceId === ws && !x.archivedAt);
+  const products = state.pos.products.filter((p) => p.workspaceId === ws && !p.archivedAt);
+  const recipes = [...(state.pos.recipes ?? [])].filter((r) => r.workspaceId === ws)
+    .sort((a, b) => a.productId.localeCompare(b.productId) || b.version - a.version);
+  const purchaseOrders = [...(state.pos.purchaseOrders ?? [])]
+    .filter((o) => o.workspaceId === ws).reverse();
+  const goodsReceipts = (state.pos.goodsReceipts ?? [])
+    .filter((r) => r.workspaceId === ws && r.status === "posted");
+  const wastage = (() => {
+    try { return wastageReport(state.pos, ws, "2000-01-01", "2999-12-31"); }
+    catch { return { rows: [], totalQtyMilli: 0, totalCostPaise: 0 }; }
+  })();
+  const milli = (v: string, label: string) => {
+    const n = Math.round(Number(v) * 1000);
+    if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`${label} must be a positive amount`);
+    return n;
+  };
+  const itemOptions = items.map((i) => <option key={i.id} value={i.id}>{i.name} ({i.baseUnit})</option>);
+  const supplierOptions = suppliers.map((x) => <option key={x.id} value={x.id}>{x.name}</option>);
+
   const addItem = () => void run(async () => {
     const reorderLevelMilli = form.reorder ? Math.round(Number(form.reorder) * 1000) : null;
     if (SUPABASE_MODE) {
@@ -1398,13 +1576,13 @@ function Inventory({ state, ws, user, apply, run }: Ctx & { user: { id: string }
     } else {
       const r = createInventoryItem(state.pos, state.ledger, { workspaceId: ws, name: form.name,
         kind: form.kind as InventoryKind, baseUnit: form.baseUnit as BaseUnit,
-        reorderLevelMilli, actorId: user.id, role: state.role as Role });
+        reorderLevelMilli, actorId: user.id, role });
       apply({ ...state, pos: r.pos, ledger: r.ledger });
     }
     setForm({ name: "", kind: "ingredient", baseUnit: "ml", reorder: "" });
   }, "Inventory item added.");
   const receive = () => void run(async () => {
-    const line = { itemId: receipt.itemId, purchaseQtyMilli: Math.round(Number(receipt.qty) * 1000),
+    const line = { itemId: receipt.itemId, purchaseQtyMilli: milli(receipt.qty, "Quantity"),
       purchaseUnit: receipt.unit, unitPricePaisePerPurchaseUnit: parseRupees(receipt.price) };
     if (SUPABASE_MODE) {
       await db.rpcPostGoodsReceipt({ p_workspace_id: ws, p_supplier_id: receipt.supplierId,
@@ -1419,7 +1597,7 @@ function Inventory({ state, ws, user, apply, run }: Ctx & { user: { id: string }
       const r = postGoodsReceipt(state.pos, state.ledger, { workspaceId: ws,
         supplierId: receipt.supplierId, receivedOn: today, supplierInvoiceRef: receipt.invoiceRef,
         directPurchaseReason: "direct purchase", lines: [line],
-        actorId: user.id, role: state.role as Role, idempotencyKey: uid("gr") });
+        actorId: user.id, role, idempotencyKey: uid("gr") });
       apply({ ...state, pos: r.pos, ledger: r.ledger });
     }
   }, "Goods receipt posted; payable recorded (not an expense).");
@@ -1438,17 +1616,197 @@ function Inventory({ state, ws, user, apply, run }: Ctx & { user: { id: string }
       if (outstanding <= 0) throw new Error("Nothing outstanding");
       const r = postSupplierPayment(state.pos, state.ledger, { workspaceId: ws, supplierId,
         paidOn: today, amountPaise: outstanding, method: "bank", accountId: account.id,
-        actorId: user.id, role: state.role as Role, idempotencyKey: uid("spay") });
+        actorId: user.id, role, idempotencyKey: uid("spay") });
       apply({ ...state, pos: r.pos, ledger: r.ledger });
     }
   }, "Supplier paid; payable settled.");
+
+  const cutover = () => {
+    if (!window.confirm("Migrate legacy product stock into the inventory subledger? "
+      + "Tracked products become direct-costed finished goods at unknown (uncosted) value, "
+      + "untracked products become untracked, recipe products are left alone. "
+      + "This runs exactly once per product and cannot be undone here.")) return;
+    void run(async () => {
+      if (SUPABASE_MODE) {
+        const r = await db.rpcMigrateProductStock({ workspaceId: ws, date: today,
+          idempotencyKey: uid("cutover") });
+        setCutoverResult(`Cutover: ${r.migrated_direct} direct, ${r.migrated_untracked} untracked, `
+          + `${r.skipped_already_migrated} already migrated, ${r.total_units_migrated} units moved`
+          + `${r.idempotent_replay ? " (idempotent replay)" : ""}.`);
+      } else {
+        const r = migrateProductStockToInventory(state.pos, state.ledger, { workspaceId: ws,
+          actorId: user.id, role, businessDate: today, idempotencyKey: uid("cutover") });
+        apply({ ...state, pos: r.pos, ledger: r.ledger });
+        setCutoverResult(`Cutover: ${r.report.migratedCount} migrated, ${r.report.skippedCount} skipped, `
+          + `balanced ${r.report.balanced ? "yes" : "NO — check reconciliation"}. `
+          + r.report.products.filter((p) => !p.skipped)
+            .map((p) => `${p.productName} → ${p.costingMode}`).join("; "));
+      }
+    }, "Stock cutover finished.");
+  };
+
+  const createDraft = () => void run(async () => {
+    const lines = recipeForm.lines.filter((l) => l.itemId && l.qty)
+      .map((l) => ({ itemId: l.itemId, qtyMilli: milli(l.qty, "Ingredient amount") }));
+    if (!lines.length) throw new Error("Add at least one ingredient line");
+    const yieldQtyMilli = milli(recipeForm.yieldQty || "1", "Yield");
+    if (SUPABASE_MODE) {
+      await db.rpcRecipeCreateDraft({ workspaceId: ws, productId: recipeForm.productId,
+        yieldQtyMilli, lines: lines.map((l) => ({ item_id: l.itemId, qty_milli: l.qtyMilli })),
+        idempotencyKey: uid("recipe") });
+    } else {
+      const r = createRecipeDraft(state.pos, state.ledger, { workspaceId: ws,
+        productId: recipeForm.productId, lines, yieldQtyMilli, actorId: user.id, role });
+      apply({ ...state, pos: r.pos, ledger: r.ledger });
+    }
+    setRecipeForm({ productId: "", yieldQty: "1", lines: [{ itemId: "", qty: "" }] });
+  }, "Recipe draft created. Activate it to switch the product to recipe costing.");
+  const activate = (recipeId: string) => void run(async () => {
+    if (SUPABASE_MODE) await db.rpcRecipeActivate(recipeId);
+    else {
+      const r = activateRecipe(state.pos, state.ledger,
+        { workspaceId: ws, recipeId, actorId: user.id, role });
+      apply({ ...state, pos: r.pos, ledger: r.ledger });
+    }
+  }, "Recipe activated; product now consumes ingredients at checkout.");
+  const archive = (recipeId: string) => void run(async () => {
+    if (SUPABASE_MODE) {
+      throw new Error("Recipe archive is not available in Supabase mode yet "
+        + "(migration 13 has no archive RPC). Activate a new version to supersede this one.");
+    }
+    const r = archiveRecipe(state.pos, state.ledger,
+      { workspaceId: ws, recipeId, actorId: user.id, role });
+    apply({ ...state, pos: r.pos, ledger: r.ledger });
+  }, "Recipe archived.");
+
+  const postWaste = () => void run(async () => {
+    const qtyMilli = milli(waste.qty, "Wastage amount");
+    if (SUPABASE_MODE) {
+      // SQL kinds differ from domain kinds; map to the closest SQL kind.
+      const sqlKind = waste.kind === "damaged" ? "damage"
+        : waste.kind === "preparation_loss" || waste.kind === "spillage" ? "other" : waste.kind;
+      await db.rpcWastagePost({ workspaceId: ws, itemId: waste.itemId, qtyMilli,
+        kind: sqlKind, date: today, reason: waste.reason, idempotencyKey: uid("waste") });
+    } else {
+      const r = postWastage(state.pos, state.ledger, { workspaceId: ws, itemId: waste.itemId,
+        qtyMilli, kind: waste.kind, businessDate: today, reason: waste.reason,
+        actorId: user.id, role, idempotencyKey: uid("waste") });
+      apply({ ...state, pos: r.pos, ledger: r.ledger });
+    }
+    setWaste({ itemId: "", qty: "", kind: "spoilage", reason: "" });
+  }, "Wastage posted at weighted-average cost (reported separately from COGS).");
+
+  const postCount = () => void run(async () => {
+    const countedMilli = Math.round(Number(count.qty) * 1000);
+    if (!Number.isSafeInteger(countedMilli) || countedMilli < 0) {
+      throw new Error("Counted amount must be a non-negative amount");
+    }
+    if (SUPABASE_MODE) {
+      const started = await db.rpcStockCountStart({ workspaceId: ws, businessDate: today,
+        lines: [{ item_id: count.itemId, counted_qty_milli: countedMilli }],
+        note: count.reason, idempotencyKey: uid("count") });
+      await db.rpcStockCountApprove(started.stock_count_id as string, uid("count-approve"));
+    } else {
+      const started = startStockCount(state.pos, state.ledger, { workspaceId: ws,
+        itemId: count.itemId, actorId: user.id, role, idempotencyKey: uid("count") });
+      const approved = approveStockCount(started.pos, started.ledger, { workspaceId: ws,
+        countId: started.session.id, countedMilli,
+        addedValuePaise: count.addedValue ? parseRupees(count.addedValue) : undefined,
+        businessDate: today, reason: count.reason, actorId: user.id, role,
+        idempotencyKey: uid("count-approve") });
+      apply({ ...state, pos: approved.pos, ledger: approved.ledger });
+    }
+    setCount({ itemId: "", qty: "", reason: "", addedValue: "" });
+  }, "Stock count approved; variance posted against current on-hand.");
+
+  const createPo = () => void run(async () => {
+    const line = { itemId: po.itemId, purchaseQtyMilli: milli(po.qty, "PO amount"),
+      purchaseUnit: po.unit, unitPricePaisePerPurchaseUnit: parseRupees(po.price) };
+    if (SUPABASE_MODE) {
+      await db.rpcCreatePurchaseOrder({ p_workspace_id: ws, p_supplier_id: po.supplierId,
+        p_ordered_on: today, p_expected_on: null, p_notes: "",
+        p_lines: [{ item_id: line.itemId, purchase_qty_milli: line.purchaseQtyMilli,
+          purchase_unit: line.purchaseUnit, unit_price_paise: line.unitPricePaisePerPurchaseUnit,
+          tax_rate_basis_points: 0 }],
+        p_send: po.send, p_idempotency_key: uid("po") });
+    } else {
+      const r = createPurchaseOrder(state.pos, state.ledger, { workspaceId: ws,
+        supplierId: po.supplierId, orderedOn: today, lines: [line], send: po.send,
+        actorId: user.id, role, idempotencyKey: uid("po") });
+      apply({ ...state, pos: r.pos, ledger: r.ledger });
+    }
+    setPo({ supplierId: "", itemId: "", qty: "", unit: "l", price: "", send: true });
+  }, po.send ? "Purchase order created and sent (commitment only — no stock or payable yet)."
+    : "Purchase order draft created (commitment only — no stock or payable yet).");
+  const sendPo = (orderId: string) => void run(async () => {
+    if (SUPABASE_MODE) {
+      await db.rpcSetPurchaseOrderStatus({ workspaceId: ws, orderId, status: "sent", reason: null });
+    } else {
+      const r = setPurchaseOrderStatus(state.pos, state.ledger,
+        { workspaceId: ws, orderId, status: "sent", actorId: user.id, role });
+      apply({ ...state, pos: r.pos, ledger: r.ledger });
+    }
+  }, "Purchase order sent.");
+  const receiveAgainstPo = () => void run(async () => {
+    const order = purchaseOrders.find((o) => o.id === poReceive.poId);
+    if (!order) throw new Error("Select a purchase order");
+    const openLine = order.items.find((i) => i.receivedQtyMilli < i.orderedQtyMilli) ?? order.items[0];
+    if (!openLine) throw new Error("Purchase order has no lines");
+    const line = { itemId: openLine.itemId, poItemId: openLine.id,
+      purchaseQtyMilli: milli(poReceive.qty, "Receipt amount"),
+      purchaseUnit: openLine.purchaseUnit,
+      unitPricePaisePerPurchaseUnit: poReceive.price
+        ? parseRupees(poReceive.price) : openLine.unitPricePaisePerPurchaseUnit };
+    if (SUPABASE_MODE) {
+      await db.rpcPostGoodsReceipt({ p_workspace_id: ws, p_supplier_id: order.supplierId,
+        p_purchase_order_id: order.id, p_supplier_invoice_ref: "", p_received_on: today,
+        p_lines: [{ item_id: line.itemId, purchase_order_item_id: line.poItemId,
+          purchase_qty_milli: line.purchaseQtyMilli, purchase_unit: line.purchaseUnit,
+          unit_price_paise: line.unitPricePaisePerPurchaseUnit }],
+        p_discount_paise: 0, p_delivery_charge_paise: 0, p_tax_treatment: "included_in_cost",
+        p_direct_purchase_reason: null, p_over_receipt_override_reason: null,
+        p_idempotency_key: uid("gr") });
+    } else {
+      const r = postGoodsReceipt(state.pos, state.ledger, { workspaceId: ws,
+        supplierId: order.supplierId, purchaseOrderId: order.id, receivedOn: today,
+        lines: [line], actorId: user.id, role, idempotencyKey: uid("gr") });
+      apply({ ...state, pos: r.pos, ledger: r.ledger });
+    }
+    setPoReceive({ poId: "", qty: "", price: "" });
+  }, "Receipt posted against purchase order (partial receipt leaves the PO open).");
+  const postReturn = () => void run(async () => {
+    const qtyMilli = milli(sret.qty, "Return amount");
+    if (SUPABASE_MODE) {
+      await db.rpcPostSupplierReturn({ workspaceId: ws, supplierId: sret.supplierId,
+        receiptId: sret.receiptId || null, itemId: sret.itemId, qtyMilli,
+        returnedOn: today, reason: sret.reason, idempotencyKey: uid("sret") });
+    } else {
+      const r = postSupplierReturn(state.pos, state.ledger, { workspaceId: ws,
+        supplierId: sret.supplierId, receiptId: sret.receiptId || null, itemId: sret.itemId,
+        qtyMilli, returnedOn: today, reason: sret.reason, actorId: user.id, role,
+        idempotencyKey: uid("sret") });
+      apply({ ...state, pos: r.pos, ledger: r.ledger });
+    }
+    setSret({ supplierId: "", receiptId: "", itemId: "", qty: "", reason: "" });
+  }, "Supplier return posted; payable and stock reduced.");
+
   return (
     <div className="space-y-4">
       <Card>
-        <h2 className="mb-2 font-semibold">Inventory (007B.2 Stage A)</h2>
+        <h2 className="mb-2 font-semibold">Inventory (007B.2 Stage B)</h2>
         <p className="mb-3 text-xs text-slate-500">Weighted-average costing. Receipts capitalise
-          stock + payable; supplier payments are not operating expenses. Checkout consumption
-          and recipes are Stage B. Total value {formatINR(valuation.totalValuePaise)}.</p>
+          stock + payable; supplier payments are not operating expenses. Checkout now consumes
+          direct finished goods or recipe ingredients and snapshots COGS (manager-only; never on
+          invoices, never visible to cashiers). Negative inventory is rejected.
+          Total value {formatINR(valuation.totalValuePaise)}.</p>
+        <div className="mb-4 rounded-xl bg-slate-50 p-3 dark:bg-slate-800/50">
+          <button className="btn" onClick={cutover}>Migrate product stock to inventory</button>
+          <p className="mt-2 text-xs text-slate-500">ORB-018 cutover, exactly once per product:
+            legacy tracked stock becomes a direct finished-good item at unknown (uncosted) value;
+            untracked products become untracked; recipe products are skipped. Run this before
+            activating recipes for products that still carry legacy stock.</p>
+          {cutoverResult && <p className="mt-2 text-sm" role="status">{cutoverResult}</p>}
+        </div>
         <div className="grid gap-3 sm:grid-cols-4">
           <div><label htmlFor="inv-name">Item name</label>
             <input id="inv-name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} /></div>
@@ -1465,6 +1823,260 @@ function Inventory({ state, ws, user, apply, run }: Ctx & { user: { id: string }
         </div>
         <button className="btn mt-3" disabled={!form.name.trim()} onClick={addItem}>Add item</button>
       </Card>
+
+      <Card>
+        <h2 className="mb-2 font-semibold">Recipes</h2>
+        <p className="mb-3 text-xs text-slate-500">Versioned bill of materials. Drafts are editable
+          by creating a new version; activation supersedes the previous active version and switches
+          the product to recipe costing. Theoretical cost uses current weighted-average cost;
+          margin is at list price, before tax/discount. Manager-only.</p>
+        {recipes.length === 0 ? <EmptyState title="No recipes yet" /> : (
+          <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+            {recipes.map((r) => {
+              const product = products.find((p) => p.id === r.productId)
+                ?? state.pos.products.find((p) => p.id === r.productId);
+              const cost = (() => { try { return theoreticalRecipeCost(state.pos, r); } catch { return null; } })();
+              const margin = product && cost
+                ? (() => { try { return estimatedRecipeMargin(state.pos, r, product.pricePaise); } catch { return null; } })()
+                : null;
+              return (
+                <li key={r.id} className="py-2 text-sm">
+                  <span className="flex flex-wrap items-center justify-between gap-2">
+                    <span><strong>{product?.name ?? r.productId}</strong> v{r.version}
+                      <span className="chip ml-2 bg-slate-200 dark:bg-slate-800">{r.status}</span>
+                      <span className="block text-xs text-slate-500">
+                        yield {(r.yieldQtyMilli / 1000).toLocaleString("en-IN")} product unit(s)
+                        {cost && <> · theoretical cost {formatINR(cost.costPerUnitPaise)}/unit
+                          {cost.uncosted && " (uncosted ingredient — margin not exact)"}
+                          {!cost.sufficientStock && " · insufficient ingredient stock"}</>}
+                        {margin && <> · est. margin {formatINR(margin.grossProfitPaise)}
+                          {margin.marginBps !== null && ` (${(margin.marginBps / 100).toFixed(1)}%)`}</>}
+                      </span></span>
+                    <span className="flex gap-2">
+                      {r.status === "draft" && <button className="btn-ghost" onClick={() => activate(r.id)}>Activate</button>}
+                      {r.status !== "archived" && <button className="btn-ghost" onClick={() => archive(r.id)}>Archive recipe</button>}
+                    </span>
+                  </span>
+                  <span className="block text-xs text-slate-500">
+                    {r.lines.map((l) => {
+                      const it = items.find((i) => i.id === l.itemId);
+                      const have = it ? `${(it.onHandMilli / 1000).toLocaleString("en-IN")} ${l.baseUnit} on hand` : "not loaded";
+                      return `${l.itemNameSnapshot} ${(l.qtyMilli / 1000).toLocaleString("en-IN")} ${l.baseUnit} (${have})`;
+                    }).join(" · ")}
+                  </span>
+                </li>);
+            })}
+          </ul>)}
+        <div className="mt-4 grid gap-3 sm:grid-cols-2">
+          <div><label htmlFor="rcp-product">Recipe product</label>
+            <select id="rcp-product" value={recipeForm.productId}
+              onChange={(e) => setRecipeForm({ ...recipeForm, productId: e.target.value })}>
+              <option value="">Select product</option>
+              {products.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}</select></div>
+          <div><label htmlFor="rcp-yield">Yield (product units per batch)</label>
+            <input id="rcp-yield" inputMode="decimal" value={recipeForm.yieldQty}
+              onChange={(e) => setRecipeForm({ ...recipeForm, yieldQty: e.target.value })} /></div>
+        </div>
+        {recipeForm.lines.map((l, idx) => (
+          <div key={idx} className="mt-2 grid gap-3 sm:grid-cols-2">
+            <div><label htmlFor={`rcp-ing-${idx}`}>Ingredient {idx + 1}</label>
+              <select id={`rcp-ing-${idx}`} value={l.itemId} onChange={(e) => {
+                const lines = [...recipeForm.lines]; lines[idx] = { ...l, itemId: e.target.value };
+                setRecipeForm({ ...recipeForm, lines }); }}>
+                <option value="">Select ingredient</option>{itemOptions}</select></div>
+            <div><label htmlFor={`rcp-amt-${idx}`}>Ingredient {idx + 1} amount (base units)</label>
+              <input id={`rcp-amt-${idx}`} inputMode="decimal" value={l.qty} onChange={(e) => {
+                const lines = [...recipeForm.lines]; lines[idx] = { ...l, qty: e.target.value };
+                setRecipeForm({ ...recipeForm, lines }); }} /></div>
+          </div>))}
+        <div className="mt-3 flex flex-wrap gap-2">
+          <button className="btn-ghost" onClick={() => setRecipeForm({
+            ...recipeForm, lines: [...recipeForm.lines, { itemId: "", qty: "" }] })}>
+            Add ingredient line</button>
+          <button className="btn" disabled={!recipeForm.productId} onClick={createDraft}>
+            Create recipe draft</button>
+        </div>
+      </Card>
+
+      <div className="grid gap-4 lg:grid-cols-2">
+        <Card>
+          <h2 className="mb-2 font-semibold">Wastage</h2>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div><label htmlFor="waste-ing">Wastage ingredient</label>
+              <select id="waste-ing" value={waste.itemId}
+                onChange={(e) => setWaste({ ...waste, itemId: e.target.value })}>
+                <option value="">Select ingredient</option>{itemOptions}</select></div>
+            <div><label htmlFor="waste-amt">Wastage amount (base units)</label>
+              <input id="waste-amt" inputMode="decimal" value={waste.qty}
+                onChange={(e) => setWaste({ ...waste, qty: e.target.value })} /></div>
+            <div><label htmlFor="waste-type">Wastage type</label>
+              <select id="waste-type" value={waste.kind}
+                onChange={(e) => setWaste({ ...waste, kind: e.target.value as WastageKind })}>
+                {WASTAGE_KINDS.map((k) => <option key={k} value={k}>{k.replace("_", " ")}</option>)}</select></div>
+            <div><label htmlFor="waste-reason">Wastage reason</label>
+              <input id="waste-reason" value={waste.reason}
+                onChange={(e) => setWaste({ ...waste, reason: e.target.value })} /></div>
+          </div>
+          <button className="btn mt-3" disabled={!waste.itemId || !waste.qty || !waste.reason.trim()}
+            onClick={postWaste}>Post wastage</button>
+          <h3 className="mb-1 mt-4 font-semibold">Wastage report (all time, separate from COGS)</h3>
+          {wastage.rows.length === 0 ? <p className="text-sm text-slate-500">No wastage recorded.</p> : (
+            <ul className="text-sm">
+              {wastage.rows.map((r) => (
+                <li key={`${r.itemId}|${r.kind}`} className="flex justify-between py-1">
+                  <span>{r.itemName} · {r.kind.replace("_", " ")} · {(r.qtyMilli / 1000).toLocaleString("en-IN")}</span>
+                  <span>{formatINR(r.costPaise)}</span></li>))}
+              <li className="flex justify-between border-t border-slate-100 py-1 font-semibold dark:border-slate-800">
+                <span>Total wastage cost</span><span>{formatINR(wastage.totalCostPaise)}</span></li>
+            </ul>)}
+        </Card>
+        <Card>
+          <h2 className="mb-2 font-semibold">Stock count</h2>
+          <p className="mb-3 text-xs text-slate-500">Starts a count and approves it in one step;
+            variance is counted minus current on-hand at approval, so sales/receipts in between
+            are not double-counted as shrinkage.</p>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div><label htmlFor="count-ing">Count ingredient</label>
+              <select id="count-ing" value={count.itemId}
+                onChange={(e) => setCount({ ...count, itemId: e.target.value })}>
+                <option value="">Select ingredient</option>{itemOptions}</select></div>
+            <div><label htmlFor="count-amt">Counted amount (base units)</label>
+              <input id="count-amt" inputMode="decimal" value={count.qty}
+                onChange={(e) => setCount({ ...count, qty: e.target.value })} /></div>
+            <div><label htmlFor="count-reason">Count reason</label>
+              <input id="count-reason" value={count.reason}
+                onChange={(e) => setCount({ ...count, reason: e.target.value })} /></div>
+            <div><label htmlFor="count-added">Added value if counting into empty stock (₹, optional)</label>
+              <input id="count-added" inputMode="decimal" value={count.addedValue}
+                onChange={(e) => setCount({ ...count, addedValue: e.target.value })} /></div>
+          </div>
+          <button className="btn mt-3" disabled={!count.itemId || count.qty === "" || !count.reason.trim()}
+            onClick={postCount}>Start and approve count</button>
+          {(state.pos.stockCounts ?? []).filter((c) => c.workspaceId === ws).length > 0 && (
+            <ul className="mt-3 text-sm">
+              {[...(state.pos.stockCounts ?? [])].filter((c) => c.workspaceId === ws).reverse()
+                .slice(0, 5).map((c, idx) => (
+                  <li key={`${c.id}-${idx}`} className="py-1">
+                    {items.find((i) => i.id === c.itemId)?.name ?? c.itemId}: {c.status}
+                    {c.countedMilli !== null && c.countedMilli !== undefined
+                      && ` · counted ${(c.countedMilli / 1000).toLocaleString("en-IN")}`}
+                  </li>))}
+            </ul>)}
+        </Card>
+      </div>
+
+      <Card>
+        <h2 className="mb-2 font-semibold">Procurement (purchase orders, returns, ageing)</h2>
+        <p className="mb-3 text-xs text-slate-500">Purchase orders are commitments only — stock and
+          payable arrive on goods receipt. Receiving less than ordered is a partial receipt and
+          leaves the PO open. Overpayment creates a supplier advance and needs explicit owner
+          approval (pay-in-full here never overpays).</p>
+        <div className="grid gap-3 sm:grid-cols-3">
+          <div><label htmlFor="po-vendor">PO vendor</label>
+            <select id="po-vendor" value={po.supplierId} onChange={(e) => setPo({ ...po, supplierId: e.target.value })}>
+              <option value="">Select vendor</option>{supplierOptions}</select></div>
+          <div><label htmlFor="po-ing">PO ingredient</label>
+            <select id="po-ing" value={po.itemId} onChange={(e) => setPo({ ...po, itemId: e.target.value })}>
+              <option value="">Select ingredient</option>{itemOptions}</select></div>
+          <div><label htmlFor="po-amt">PO amount</label>
+            <input id="po-amt" inputMode="decimal" value={po.qty}
+              onChange={(e) => setPo({ ...po, qty: e.target.value })} /></div>
+          <div><label htmlFor="po-unit">PO unit</label>
+            <input id="po-unit" value={po.unit} onChange={(e) => setPo({ ...po, unit: e.target.value })} /></div>
+          <div><label htmlFor="po-price">PO price (₹ per PO unit)</label>
+            <input id="po-price" inputMode="decimal" value={po.price}
+              onChange={(e) => setPo({ ...po, price: e.target.value })} /></div>
+          <label className="flex items-end gap-2 pb-2 text-sm">
+            <input type="checkbox" checked={po.send}
+              onChange={(e) => setPo({ ...po, send: e.target.checked })} /> Send immediately</label>
+        </div>
+        <button className="btn mt-3" disabled={!po.supplierId || !po.itemId || !po.qty || !po.price}
+          onClick={createPo}>Create purchase order</button>
+        {purchaseOrders.length > 0 && (
+          <ul className="mt-4 divide-y divide-slate-100 text-sm dark:divide-slate-800">
+            {purchaseOrders.slice(0, 10).map((o) => (
+              <li key={o.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                <span><strong>{o.poNumber}</strong> · {o.status} ·{" "}
+                  {suppliers.find((x) => x.id === o.supplierId)?.name ?? o.supplierId}
+                  <span className="block text-xs text-slate-500">
+                    {o.items.map((i) => `${i.descriptionSnapshot}: received `
+                      + `${(i.receivedQtyMilli / 1000).toLocaleString("en-IN")} of `
+                      + `${(i.orderedQtyMilli / 1000).toLocaleString("en-IN")} base units`).join(" · ")}
+                  </span></span>
+                {o.status === "draft" && <button className="btn-ghost" onClick={() => sendPo(o.id)}>Send PO</button>}
+              </li>))}
+          </ul>)}
+        <div className="mt-4 grid gap-3 sm:grid-cols-3">
+          <div><label htmlFor="por-po">Receive against PO</label>
+            <select id="por-po" value={poReceive.poId}
+              onChange={(e) => setPoReceive({ ...poReceive, poId: e.target.value })}>
+              <option value="">Select purchase order</option>
+              {purchaseOrders.filter((o) => ["sent", "partially_received"].includes(o.status))
+                .map((o) => <option key={o.id} value={o.id}>{o.poNumber} ({o.status})</option>)}</select></div>
+          <div><label htmlFor="por-amt">Receipt amount (PO units)</label>
+            <input id="por-amt" inputMode="decimal" value={poReceive.qty}
+              onChange={(e) => setPoReceive({ ...poReceive, qty: e.target.value })} /></div>
+          <div><label htmlFor="por-price">Receipt price (₹, blank = PO price)</label>
+            <input id="por-price" inputMode="decimal" value={poReceive.price}
+              onChange={(e) => setPoReceive({ ...poReceive, price: e.target.value })} /></div>
+        </div>
+        <button className="btn mt-3" disabled={!poReceive.poId || !poReceive.qty}
+          onClick={receiveAgainstPo}>Receive against PO</button>
+        <p className="mt-1 text-xs text-slate-500">Compact form: receives the first open PO line;
+          enter less than ordered for a partial receipt.</p>
+        <div className="mt-4 grid gap-3 sm:grid-cols-3">
+          <div><label htmlFor="ret-vendor">Return vendor</label>
+            <select id="ret-vendor" value={sret.supplierId}
+              onChange={(e) => setSret({ ...sret, supplierId: e.target.value })}>
+              <option value="">Select vendor</option>{supplierOptions}</select></div>
+          <div><label htmlFor="ret-receipt">Return receipt (optional)</label>
+            <select id="ret-receipt" value={sret.receiptId}
+              onChange={(e) => setSret({ ...sret, receiptId: e.target.value })}>
+              <option value="">No linked receipt</option>
+              {goodsReceipts.filter((r) => !sret.supplierId || r.supplierId === sret.supplierId)
+                .map((r) => <option key={r.id} value={r.id}>
+                  {r.supplierInvoiceRef || r.id.slice(0, 8)} · {r.receivedOn} · {formatINR(r.totalPayablePaise)}</option>)}</select></div>
+          <div><label htmlFor="ret-ing">Return ingredient</label>
+            <select id="ret-ing" value={sret.itemId}
+              onChange={(e) => setSret({ ...sret, itemId: e.target.value })}>
+              <option value="">Select ingredient</option>{itemOptions}</select></div>
+          <div><label htmlFor="ret-amt">Return amount (base units)</label>
+            <input id="ret-amt" inputMode="decimal" value={sret.qty}
+              onChange={(e) => setSret({ ...sret, qty: e.target.value })} /></div>
+          <div><label htmlFor="ret-reason">Return reason</label>
+            <input id="ret-reason" value={sret.reason}
+              onChange={(e) => setSret({ ...sret, reason: e.target.value })} /></div>
+        </div>
+        <button className="btn mt-3"
+          disabled={!sret.supplierId || !sret.itemId || !sret.qty || !sret.reason.trim()}
+          onClick={postReturn}>Post supplier return</button>
+        <h3 className="mb-1 mt-4 font-semibold">Supplier ageing &amp; advances</h3>
+        {suppliers.length === 0 ? <p className="text-sm text-slate-500">No suppliers.</p> : (
+          <ul className="text-sm">
+            {suppliers.map((x) => {
+              const ageing = (() => {
+                try { return supplierAgeing(state.pos, ws, x.id, today); } catch { return null; }
+              })();
+              if (!ageing) return null;
+              return (
+                <li key={x.id} className="flex flex-wrap items-center justify-between gap-2 py-1">
+                  <span>{x.name}: outstanding {formatINR(ageing.outstandingPaise)}
+                    <span className="block text-xs text-slate-500">
+                      current {formatINR(ageing.currentPaise)} · 1–30d {formatINR(ageing.days1To30Paise)}
+                      {" "}· 31–60d {formatINR(ageing.days31To60Paise)} · 60d+ {formatINR(ageing.over60Paise)}
+                      {ageing.advancePaise > 0 && ` · advance/credit ${formatINR(ageing.advancePaise)}`}
+                    </span></span>
+                  {ageing.outstandingPaise > 0
+                    && <button className="btn-ghost" onClick={() => paySupplier(x.id)}>Pay in full</button>}
+                </li>);
+            })}
+          </ul>)}
+        <p className="mt-1 text-xs text-slate-500">Ageing buckets are by receipt due date
+          (payment terms snapshotted on receipt). In Supabase mode they are derived from the
+          loaded receipts/payments/returns; the supplier-outstanding RPC remains authoritative
+          for payment.</p>
+      </Card>
+
       <Card>
         <h2 className="mb-2 font-semibold">Receive goods (direct purchase)</h2>
         <div className="grid gap-3 sm:grid-cols-3">
@@ -1475,8 +2087,7 @@ function Inventory({ state, ws, user, apply, run }: Ctx & { user: { id: string }
           <div><label htmlFor="gr-supplier">Supplier</label>
             <select id="gr-supplier" value={receipt.supplierId} onChange={(e) => setReceipt({ ...receipt, supplierId: e.target.value })}>
               <option value="">Select supplier</option>
-              {state.pos.suppliers.filter((x) => x.workspaceId === ws && !x.archivedAt)
-                .map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}</select></div>
+              {suppliers.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}</select></div>
           <div><label htmlFor="gr-qty">Quantity</label>
             <input id="gr-qty" inputMode="decimal" value={receipt.qty}
               onChange={(e) => setReceipt({ ...receipt, qty: e.target.value })} /></div>
@@ -1502,23 +2113,15 @@ function Inventory({ state, ws, user, apply, run }: Ctx & { user: { id: string }
                   <span className="block text-xs text-slate-500">
                     {(r.onHandMilli / 1000).toLocaleString("en-IN")} {r.baseUnit}
                     {r.avgCostPaisePerBaseUnit !== null && ` · avg ${formatINR(r.avgCostPaisePerBaseUnit)}/${r.baseUnit}`}
+                    {items.find((i) => i.id === r.itemId)?.uncosted && " · uncosted opening (cost unknown)"}
                     {low.some((l) => l.itemId === r.itemId) && " · LOW STOCK"}</span></span>
                 <span>{formatINR(r.valuePaise)}</span>
               </li>))}
           </ul>)}
-        {!SUPABASE_MODE && state.pos.suppliers.filter((x) => x.workspaceId === ws && !x.archivedAt).map((x) => {
-          const outstanding = supplierOutstandingPaise(state.pos, ws, x.id);
-          return outstanding !== 0 ? (
-            <p key={x.id} className="mt-2 flex flex-wrap items-center justify-between text-sm">
-              <span>{x.name}: outstanding {formatINR(outstanding)}</span>
-              {outstanding > 0 && <button className="btn-ghost" onClick={() => paySupplier(x.id)}>Pay in full</button>}
-            </p>) : null;
-        })}
       </Card>
     </div>
   );
 }
-
 
 function Suppliers({ state, ws, user, apply, run }: Ctx & { user: { id: string } }) {
   const [query, setQuery] = useState(""); const [showArchived, setShowArchived] = useState(false);

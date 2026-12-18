@@ -73,7 +73,7 @@ if (!(signup.data.access_token ?? signup.data.session?.access_token)) {
   );
   process.exit(1);
 }
-console.log(`::add-mask::${signup.data.session.access_token}`);
+console.log(`::add-mask::${signup.data.access_token ?? signup.data.session?.access_token}`);
 
 const login = await authPost("token?grant_type=password", {
   email: creds.E2E_EMAIL,

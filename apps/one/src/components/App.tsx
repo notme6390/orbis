@@ -1,7 +1,7 @@
 "use client";
 import React, { useEffect, useState } from "react";
 import { formatINR, parseRupees, toCsv } from "@orbis/money";
-import { postOwnerTransfer, reverseOwnerTransfer, consolidatedExternalFlows, reconciliationSummary, type OwnerTransferGroup, type Role } from "@orbis/business";
+import { postOwnerTransfer, reverseOwnerTransfer, consolidatedExternalFlows, reconciliationSummary, managementPnl, type OwnerTransferGroup, type Role, type PosState } from "@orbis/business";
 import {
   accountBalance, totalBalance, netWorth, monthlyFlows, currentMonthIST, todayIST,
   prevMonth, nextMonth, emptyLedger, type LedgerState,
@@ -155,6 +155,7 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
             { label: "Personal out", value: -perFlows.expensePaise, display: formatINR(perFlows.expensePaise) },
           ]} />
           <p className="mt-2 text-xs text-slate-500">Consolidated view is an analytical convenience, not a statutory statement. An owner draw moves cash between workspaces; it is neither business expense nor personal income (sole-proprietor drawings).</p></Card>
+          <ManagementPnlCard state={state} bizWs={bizWs} month={month} />
         </div>
       )}
       {effectiveView === "personal" && isOwner && (
@@ -191,6 +192,63 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
       )}
     </Shell>
   );
+}
+
+function ManagementPnlCard({ state, bizWs, month }: { state: OneAppState; bizWs: string; month: string }) {
+  const [remote, setRemote] = useState<Record<string, unknown> | null>(null);
+  const fromDate = `${month}-01`;
+  const toDate = `${month}-31`;
+  useEffect(() => {
+    if (!SUPABASE_MODE) return;
+    let live = true;
+    db.rpcManagementPnl(bizWs, fromDate, toDate)
+      .then((r) => { if (live) setRemote(r); }).catch(() => { if (live) setRemote(null); });
+    return () => { live = false; };
+  }, [bizWs, fromDate, toDate]);
+  if (state.role !== "owner" && state.role !== "admin") return null;
+  const emptyPos: PosState = { profile: { workspaceId: bizWs, name: state.businessName, address: "",
+      phone: "", email: "", taxId: "", currency: "INR", timezone: "Asia/Kolkata",
+      receiptFooter: "", invoicePrefix: "INV-", defaultTaxBps: 0 },
+    categories: [], products: [], orders: [], payments: [], invoices: [],
+    suppliers: [], held: [], nextInvoiceSeq: 1 };
+  const demo = SUPABASE_MODE ? null : managementPnl(emptyPos, state.ledger,
+    { businessWorkspaceId: bizWs, fromDate, toDate, role: state.role });
+  const prof = (remote?.profitability ?? {}) as Record<string, unknown>;
+  const cash = (remote?.cash_flow ?? {}) as Record<string, unknown>;
+  const bal = (remote?.balance_sheet_items ?? {}) as Record<string, unknown>;
+  const rows: [string, number][] = SUPABASE_MODE ? [
+    ["Net revenue (ex-tax)", Number(prof.total_net_revenue_paise ?? 0)],
+    ["Known COGS", Number(prof.known_cogs_paise ?? 0)],
+    ["Fully-costed gross profit", Number(prof.fully_costed_gross_profit_paise ?? 0)],
+    ["Wastage (known)", Number(remote?.wastage_known_cost_paise ?? 0)],
+    ["Operating expenses", Number(remote?.operating_expenses_paise ?? 0)],
+    ["Net operating profit (fully-costed basis)", Number(remote?.net_operating_profit_fully_costed_basis_paise ?? 0)],
+    ["Supplier payments (cash, not expense)", Number(cash.supplier_payments_paise ?? 0)],
+    ["Inventory known value", Number(bal.inventory_known_value_paise ?? 0)],
+    ["Supplier liabilities", Number(bal.supplier_liabilities_paise ?? 0)],
+  ] : demo ? [
+    ["Net revenue (ex-tax)", demo.netRevenuePaise],
+    ["Known COGS", demo.knownCogsPaise],
+    ["Fully-costed gross profit", demo.grossProfitFullyCostedPaise],
+    ["Wastage (known)", demo.wastageKnownCostPaise],
+    ["Operating expenses", demo.operatingExpensesPaise],
+    ["Net operating profit (fully-costed basis)", demo.netOperatingProfitFullyCostedBasisPaise],
+    ["Supplier payments (cash, not expense)", demo.cashFlow.supplierPaymentsPaise],
+    ["Inventory known value", demo.balanceSheetItems.inventoryKnownValuePaise],
+    ["Supplier liabilities", demo.balanceSheetItems.supplierLiabilitiesPaise],
+  ] : [];
+  return (
+    <Card>
+      <h2 className="mb-2 font-semibold">Management P&amp;L ({month})</h2>
+      <p className="mb-3 text-xs text-slate-500">Owner/admin only. Supplier payments settle
+        liabilities (cash flow, not expense); owner flows are not revenue/opex. Incomplete
+        cost coverage propagates — fully-costed profit only. Not statutory/GST.</p>
+      {SUPABASE_MODE && !remote
+        ? <p className="text-sm text-slate-500">Loading P&amp;L… (requires Stage C migration)</p>
+        : <ul className="text-sm">{rows.map(([label, v]) => (
+            <li key={label} className="flex justify-between border-t border-slate-100 py-1 dark:border-slate-800">
+              <span>{label}</span><span className="font-semibold">{formatINR(v)}</span></li>))}</ul>}
+    </Card>);
 }
 
 function WorkspaceSummary({ state, ws, month, title, note, hideFlows }: {

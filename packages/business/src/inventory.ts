@@ -38,12 +38,19 @@ export interface InventoryItem {
   allowFractionalPieces: boolean;
   /** Direct-stock link (Stage B checkout switch-over); null otherwise. */
   productId: string | null;
+  /**
+   * True when on-hand quantity entered stock with unknown (zero) cost, e.g.
+   * cutover opening stock. COGS/consumption snapshots flag this so margins
+   * are not presented as exact. Cleared when valued stock is received.
+   */
+  uncosted?: boolean;
   conversions: UnitConversion[];
   archivedAt: string | null; createdBy: string; createdAt: string; updatedAt: string;
 }
 export type StockMovementType =
   | "opening" | "receipt" | "receipt_reversal" | "supplier_return"
-  | "adjustment" | "count_variance" | "value_adjustment" | "consumption";
+  | "adjustment" | "count_variance" | "value_adjustment" | "consumption"
+  | "wastage" | "refund_restock";
 export interface StockMovement {
   id: string; workspaceId: string; itemId: string; type: StockMovementType;
   qtyMilli: number; valuePaise: Paise; // signed
@@ -84,6 +91,14 @@ export interface GoodsReceipt {
   discountPaise: Paise; deliveryChargePaise: Paise;
   goodsPaise: Paise; taxPaise: Paise; totalPayablePaise: Paise;
   status: "posted" | "reversed"; reversalReason?: string | null;
+  /**
+   * ORB-015 controlled-correction variance: original inventory value that
+   * could not be removed from stock because part of the receipt was already
+   * consumed (positive), or extra current value written off when zeroing
+   * the item (negative). 0 for a clean full reversal. Auditable, never
+   * posted as invented inventory value.
+   */
+  variancePaise?: Paise;
   overReceiptOverrideReason?: string | null;
   items: GoodsReceiptItem[]; receivedBy: string;
   idempotencyKey: string; payloadHash: string; createdAt: string;
@@ -101,7 +116,11 @@ export interface SupplierPayment {
 }
 export interface SupplierReturn {
   id: string; workspaceId: string; supplierId: string;
-  receiptId: string | null; itemId: string; qtyMilli: number; valuePaise: Paise;
+  receiptId: string | null; itemId: string; qtyMilli: number;
+  /** Payable leg (reduces supplier outstanding). */
+  valuePaise: Paise;
+  /** Inventory leg actually removed from stock value (ORB-014 cumulative). */
+  inventoryValuePaise?: Paise;
   returnedOn: string; reason: string; movementId: string; actorId: string;
   idempotencyKey: string; payloadHash: string; createdAt: string;
 }
@@ -219,15 +238,41 @@ function postMovement(pos: PosState, item: InventoryItem, m: Omit<StockMovement,
   assertPieceRule(item, Math.abs(m.qtyMilli));
   const movement: StockMovement = { ...m, id: uid("mov"), workspaceId: item.workspaceId, itemId: item.id, createdAt: now() };
   item.onHandMilli = nextQty; item.valuePaise = nextValue; item.updatedAt = now();
+  // Valued stock arriving clears the cutover "unknown cost" flag.
+  if (m.valuePaise > 0) item.uncosted = false;
   movements(pos).push(movement);
   return movement;
+}
+/**
+ * Stage B internal posting primitive shared with checkout/refund wiring in
+ * index.ts. Callers must operate on a cloned PosState (atomicity) and have
+ * already validated role/availability; invariants are enforced here.
+ */
+export const postStockMovement = postMovement;
+export const findInventoryItem = findItem;
+/**
+ * Cumulative exact share: round-half-up(component × cumQty / totalQty) in
+ * BigInt; cumQty = totalQty returns the full component (final leg takes
+ * the residual). Used for ORB-014 supplier returns and refund COGS restore.
+ */
+export function cumulativeSharePaise(componentPaise: Paise, cumQty: number, totalQty: number): Paise {
+  assertPaise(componentPaise, "component");
+  if (componentPaise < 0) throw new Error("Component cannot be negative");
+  if (!Number.isSafeInteger(cumQty) || !Number.isSafeInteger(totalQty)
+      || cumQty < 0 || totalQty <= 0 || cumQty > totalQty) {
+    throw new Error("Cumulative share quantities are invalid");
+  }
+  if (cumQty === totalQty) return componentPaise;
+  const num = BigInt(componentPaise) * BigInt(cumQty);
+  const den = BigInt(totalQty);
+  return Number((2n * num + den) / (2n * den)); // round half-up, exact
 }
 
 // ---------------------------------------------------------------- items
 export interface InventoryItemInput {
   workspaceId: string; name: string; sku?: string | null; kind: InventoryKind;
   baseUnit: BaseUnit; reorderLevelMilli?: number | null; parLevelMilli?: number | null;
-  allowFractionalPieces?: boolean; productId?: string | null;
+  allowFractionalPieces?: boolean; productId?: string | null; uncosted?: boolean;
   conversions?: UnitConversion[]; actorId: string; role: Role;
 }
 export function createInventoryItem(pos: PosState, ledger: LedgerState, input: InventoryItemInput) {
@@ -245,6 +290,7 @@ export function createInventoryItem(pos: PosState, ledger: LedgerState, input: I
     kind: input.kind, baseUnit: input.baseUnit, onHandMilli: 0, valuePaise: 0,
     reorderLevelMilli: input.reorderLevelMilli ?? null, parLevelMilli: input.parLevelMilli ?? null,
     allowFractionalPieces: !!input.allowFractionalPieces, productId: input.productId ?? null,
+    uncosted: !!input.uncosted,
     conversions: input.conversions ?? [], archivedAt: null,
     createdBy: input.actorId, createdAt: now(), updatedAt: now(),
   };
@@ -612,9 +658,29 @@ export function postGoodsReceipt(pos: PosState, ledger: LedgerState, input: {
   return { pos: nextPos, ledger: nextLedger, receipt, duplicate: false };
 }
 
+/**
+ * Reverse a goods receipt.
+ *
+ * ORB-015: if any part of the receipt has already been consumed (on-hand
+ * quantity or current value below the original receipt leg), the default
+ * reversal is BLOCKED with a clear error — it must never drive stock or
+ * value negative. A manager+ may instead pass `controlledCorrection: true`
+ * with a reason: per item we remove min(onHand, receiptQty) and value
+ * capped at both the current item value and the proportional share of the
+ * original receipt value (if that removal zeroes the quantity, the full
+ * remaining value is written off so zero quantity never retains value).
+ * The residual — original value not removed, or extra value written off —
+ * is recorded as `variancePaise` on the receipt plus an audit entry; it is
+ * NOT posted as invented inventory/COGS. Zero on-hand records variance
+ * only and posts no movement. The payable is removed in full (receipt
+ * status reversed) in both paths; variance is an inventory-value
+ * correction for manager review, not a supplier claim.
+ */
 export function reverseGoodsReceipt(pos: PosState, ledger: LedgerState, input: {
   workspaceId: string; receiptId: string; businessDate: string; reason: string;
   actorId: string; role: Role; idempotencyKey: string;
+  /** Explicit ORB-015 controlled correction after partial consumption. */
+  controlledCorrection?: boolean;
 }) {
   assertInventoryRole(input.role); assertWorkspaceWritable(ledger, input.workspaceId);
   assertValidDate(input.businessDate, "business date");
@@ -626,20 +692,56 @@ export function reverseGoodsReceipt(pos: PosState, ledger: LedgerState, input: {
   const receipt = (nextPos.goodsReceipts ?? []).find((r) => r.id === input.receiptId && r.workspaceId === input.workspaceId);
   if (!receipt) throw new Error("Goods receipt not found in this workspace");
   if (receipt.status === "reversed") throw new Error("Goods receipt is already reversed");
-  // Aggregate per item; block if consumed below reversal qty (no negative stock).
-  // Value removed at ORIGINAL receipt cost; if that exceeds current value
-  // (consumed at lower average), postMovement rejects — explicit variance path.
+  // Aggregate receipt legs per item (a receipt may repeat an item).
+  const legs = new Map<string, { qtyMilli: number; valuePaise: Paise; movementId: string }>();
   for (const line of receipt.items) {
-    const item = findItem(nextPos, input.workspaceId, line.itemId);
+    const leg = legs.get(line.itemId) ?? { qtyMilli: 0, valuePaise: 0, movementId: line.movementId };
+    leg.qtyMilli += line.receivedQtyMilli; leg.valuePaise += line.inventoryValuePaise;
+    legs.set(line.itemId, leg);
+  }
+  const resolved = [...legs.entries()].map(([itemId, leg]) => ({
+    item: findItem(nextPos, input.workspaceId, itemId), leg,
+  }));
+  const partiallyConsumed = resolved.some(({ item, leg }) =>
+    item.onHandMilli < leg.qtyMilli || item.valuePaise < leg.valuePaise
+    || (item.onHandMilli === leg.qtyMilli && item.valuePaise !== leg.valuePaise));
+  if (partiallyConsumed && !input.controlledCorrection) {
+    const names = resolved.filter(({ item, leg }) => item.onHandMilli < leg.qtyMilli || item.valuePaise < leg.valuePaise)
+      .map(({ item }) => item.name).join(", ");
+    throw new Error(
+      `Negative inventory is not permitted: receipt has been partially consumed (${names || "value changed"}) — `
+      + "reversal blocked. Use a controlled correction (manager+, explicit flag and reason) to record the variance.");
+  }
+  let variancePaise = 0;
+  for (const { item, leg } of resolved) {
+    if (!input.controlledCorrection || !partiallyConsumed) {
+      postMovement(nextPos, item, {
+        type: "receipt_reversal", qtyMilli: -leg.qtyMilli, valuePaise: -leg.valuePaise,
+        businessDate: input.businessDate, reason: input.reason.trim(), actorId: input.actorId,
+        sourceType: "goods_receipt", sourceId: receipt.id, reversalOfId: leg.movementId,
+        idempotencyKey: `${input.idempotencyKey}:${item.id}`,
+      });
+      continue;
+    }
+    const removeQty = Math.min(item.onHandMilli, leg.qtyMilli);
+    if (removeQty === 0) { variancePaise += leg.valuePaise; continue; } // variance only, no invented value
+    const proportionalShare = cumulativeSharePaise(leg.valuePaise, removeQty, leg.qtyMilli);
+    // Zeroing the quantity must zero the value (invariant); otherwise cap
+    // at current value and at the proportional original share.
+    const removeValue = removeQty === item.onHandMilli
+      ? item.valuePaise
+      : Math.min(item.valuePaise, proportionalShare);
+    variancePaise += leg.valuePaise - removeValue;
     postMovement(nextPos, item, {
-      type: "receipt_reversal", qtyMilli: -line.receivedQtyMilli,
-      valuePaise: -line.inventoryValuePaise, businessDate: input.businessDate,
-      reason: input.reason.trim(), actorId: input.actorId, sourceType: "goods_receipt",
-      sourceId: receipt.id, reversalOfId: line.movementId,
-      idempotencyKey: `${input.idempotencyKey}:${line.id}`,
+      type: "receipt_reversal", qtyMilli: -removeQty, valuePaise: -removeValue,
+      businessDate: input.businessDate,
+      reason: `Controlled correction: ${input.reason.trim()}`, actorId: input.actorId,
+      sourceType: "goods_receipt", sourceId: receipt.id, reversalOfId: leg.movementId,
+      idempotencyKey: `${input.idempotencyKey}:${item.id}`,
     });
   }
   receipt.status = "reversed"; receipt.reversalReason = input.reason.trim();
+  receipt.variancePaise = variancePaise;
   if (receipt.purchaseOrderId) {
     const order = (nextPos.purchaseOrders ?? []).find((o) => o.id === receipt.purchaseOrderId);
     if (order && ["received", "partially_received"].includes(order.status)) {
@@ -651,7 +753,8 @@ export function reverseGoodsReceipt(pos: PosState, ledger: LedgerState, input: {
     }
   }
   recordIdempotent(nextLedger, input.workspaceId, input.idempotencyKey, "goods_receipt_reversal", payload, receipt.id);
-  audit(nextLedger, input.workspaceId, input.actorId, "pos.goods_receipt_reversed", "goods_receipt", receipt.id, input.reason.trim());
+  audit(nextLedger, input.workspaceId, input.actorId, "pos.goods_receipt_reversed", "goods_receipt", receipt.id,
+    `${input.reason.trim()}${input.controlledCorrection ? ` (controlled correction, variance ${variancePaise} paise)` : ""}`);
   return { pos: nextPos, ledger: nextLedger, receipt, duplicate: false };
 }
 
@@ -675,15 +778,33 @@ export function postSupplierReturn(pos: PosState, ledger: LedgerState, input: {
     if (!receipt || receipt.supplierId !== input.supplierId || receipt.status !== "posted") {
       throw new Error("Receipt not found for this supplier");
     }
-    const line = receipt.items.find((i) => i.itemId === input.itemId);
-    if (!line) throw new Error("Item was not on that receipt");
-    if (input.qtyMilli > line.receivedQtyMilli) throw new Error("Return quantity exceeds received quantity");
-    // Original receipt cost, cumulative-exact for full-line return.
-    value = input.qtyMilli === line.receivedQtyMilli ? line.payablePaise
-      : Number((BigInt(line.payablePaise) * BigInt(input.qtyMilli)) / BigInt(line.receivedQtyMilli));
-    // Inventory value leg uses inventory cost share (payable may include excluded tax).
-    const invValue = input.qtyMilli === line.receivedQtyMilli ? line.inventoryValuePaise
-      : Number((BigInt(line.inventoryValuePaise) * BigInt(input.qtyMilli)) / BigInt(line.receivedQtyMilli));
+    // ORB-014: aggregate every receipt line for this item, cap the
+    // CUMULATIVE returned quantity at the received quantity, and price
+    // both legs (payable + inventory) by the cumulative method:
+    // round-half-up(component x cumQty / receivedQty) minus prior legs.
+    // Any sequence of partial returns therefore sums exactly to the
+    // original legs; the final return takes the residual paise.
+    const lines = receipt.items.filter((i) => i.itemId === input.itemId);
+    if (!lines.length) throw new Error("Item was not on that receipt");
+    const receivedQty = lines.reduce((sum, i) => sum + i.receivedQtyMilli, 0);
+    const payableTotal = lines.reduce((sum, i) => sum + i.payablePaise, 0);
+    const inventoryTotal = lines.reduce((sum, i) => sum + i.inventoryValuePaise, 0);
+    const priors = (nextPos.supplierReturns ?? []).filter(
+      (r) => r.receiptId === receipt.id && r.itemId === input.itemId);
+    const priorQty = priors.reduce((sum, r) => sum + r.qtyMilli, 0);
+    const cumQty = priorQty + input.qtyMilli;
+    if (cumQty > receivedQty) {
+      throw new Error(`Return quantity exceeds received quantity (${priorQty} already returned of ${receivedQty})`);
+    }
+    const priorPayable = priors.reduce((sum, r) => sum + r.valuePaise, 0);
+    // Legacy returns (Stage A) may lack the inventory leg; derive their
+    // cumulative share so the sequence still reconciles exactly.
+    const priorInventory = priors.some((r) => r.inventoryValuePaise === undefined)
+      ? cumulativeSharePaise(inventoryTotal, priorQty, receivedQty)
+      : priors.reduce((sum, r) => sum + (r.inventoryValuePaise ?? 0), 0);
+    value = cumulativeSharePaise(payableTotal, cumQty, receivedQty) - priorPayable;
+    const invValue = cumulativeSharePaise(inventoryTotal, cumQty, receivedQty) - priorInventory;
+    if (value < 0 || invValue < 0) throw new Error("Supplier return allocation would be negative — data integrity error");
     const movement = postMovement(nextPos, item, {
       type: "supplier_return", qtyMilli: -input.qtyMilli, valuePaise: -invValue,
       businessDate: input.returnedOn, reason: input.reason.trim(), actorId: input.actorId,
@@ -693,6 +814,7 @@ export function postSupplierReturn(pos: PosState, ledger: LedgerState, input: {
     const ret: SupplierReturn = {
       id: uid("sret"), workspaceId: input.workspaceId, supplierId: input.supplierId,
       receiptId: receipt.id, itemId: input.itemId, qtyMilli: input.qtyMilli, valuePaise: value,
+      inventoryValuePaise: invValue,
       returnedOn: input.returnedOn, reason: input.reason.trim(), movementId: movement.id,
       actorId: input.actorId, idempotencyKey: input.idempotencyKey,
       payloadHash: payloadFingerprint("inventory", payload as Record<string, unknown>), createdAt: now(),
@@ -711,6 +833,7 @@ export function postSupplierReturn(pos: PosState, ledger: LedgerState, input: {
   const ret: SupplierReturn = {
     id: uid("sret"), workspaceId: input.workspaceId, supplierId: input.supplierId,
     receiptId: null, itemId: input.itemId, qtyMilli: input.qtyMilli, valuePaise: value,
+    inventoryValuePaise: value,
     returnedOn: input.returnedOn, reason: input.reason.trim(), movementId: movement.id,
     actorId: input.actorId, idempotencyKey: input.idempotencyKey,
     payloadHash: payloadFingerprint("inventory", payload as Record<string, unknown>), createdAt: now(),
@@ -870,6 +993,344 @@ export function reverseSupplierPayment(pos: PosState, ledger: LedgerState, input
   recordIdempotent(nextLedger, input.workspaceId, input.idempotencyKey, "supplier_payment_reversal", payload, payment.id);
   audit(nextLedger, input.workspaceId, input.actorId, "pos.supplier_payment_reversed", "supplier_payment", payment.id, input.reason.trim());
   return { pos: nextPos, ledger: nextLedger, payment, duplicate: false };
+}
+
+// ---------------------------------------------------------------- Stage B: wastage
+export type WastageKind = "spoilage" | "expired" | "damaged" | "preparation_loss" | "spillage";
+export const WASTAGE_KINDS: WastageKind[] = ["spoilage", "expired", "damaged", "preparation_loss", "spillage"];
+
+/**
+ * Wastage at WAC (manager+; cashiers denied — it reveals cost). No ledger
+ * transaction: the cash already left via the supplier payment; wastage is
+ * a stock-value loss reported separately from COGS (wastageReport).
+ */
+export function postWastage(pos: PosState, ledger: LedgerState, input: {
+  workspaceId: string; itemId: string; qtyMilli: number; kind: WastageKind;
+  businessDate: string; reason: string; actorId: string; role: Role; idempotencyKey: string;
+}) {
+  assertInventoryRole(input.role); assertWorkspaceWritable(ledger, input.workspaceId);
+  assertValidDate(input.businessDate, "business date"); assertQtyMilli(input.qtyMilli, "wastage quantity");
+  if (!WASTAGE_KINDS.includes(input.kind)) throw new Error("Invalid wastage kind");
+  if (!input.reason.trim()) throw new Error("Wastage reason is required");
+  const payload = { ...input, role: undefined };
+  const replay = idempotentReplay(ledger, input.workspaceId, input.idempotencyKey, "wastage", payload);
+  const nextPos = clone(pos), nextLedger = clone(ledger);
+  if (replay) {
+    const m = movements(nextPos).find((x) => x.id === replay)!;
+    return { pos: nextPos, ledger: nextLedger, movement: m, costPaise: -m.valuePaise, duplicate: true };
+  }
+  const item = findItem(nextPos, input.workspaceId, input.itemId);
+  const cost = wacCostPaise(item, input.qtyMilli);
+  const movement = postMovement(nextPos, item, {
+    type: "wastage", qtyMilli: -input.qtyMilli, valuePaise: -cost,
+    businessDate: input.businessDate, reason: input.reason.trim(), actorId: input.actorId,
+    sourceType: `wastage:${input.kind}`, sourceId: null, reversalOfId: null,
+    idempotencyKey: input.idempotencyKey,
+  });
+  recordIdempotent(nextLedger, input.workspaceId, input.idempotencyKey, "wastage", payload, movement.id);
+  audit(nextLedger, input.workspaceId, input.actorId, "pos.inventory_wastage", "inventory_item", item.id,
+    `${input.kind} ${input.qtyMilli} milli, ${cost} paise: ${input.reason.trim()}`);
+  return { pos: nextPos, ledger: nextLedger, movement, costPaise: cost, duplicate: false };
+}
+
+/** Wastage cost by kind/item for a period — separate from sales COGS. Net of reversals. */
+export function wastageReport(pos: PosState, workspaceId: string, fromDate: string, toDate: string) {
+  assertValidDate(fromDate, "report from date"); assertValidDate(toDate, "report to date");
+  if (fromDate > toDate) throw new Error("Report from date is after to date");
+  const rows = new Map<string, { itemId: string; itemName: string; kind: string; qtyMilli: number; costPaise: Paise }>();
+  for (const m of movements(pos)) {
+    if (m.workspaceId !== workspaceId || m.type !== "wastage"
+        || m.businessDate < fromDate || m.businessDate > toDate) continue;
+    const kind = m.sourceType.startsWith("wastage:") ? m.sourceType.slice("wastage:".length) : "other";
+    const key = `${m.itemId}|${kind}`;
+    const row = rows.get(key) ?? {
+      itemId: m.itemId,
+      itemName: items(pos).find((i) => i.id === m.itemId)?.name ?? m.itemId,
+      kind, qtyMilli: 0, costPaise: 0,
+    };
+    row.qtyMilli += -m.qtyMilli; row.costPaise += -m.valuePaise; // reversals net off
+    rows.set(key, row);
+  }
+  const list = [...rows.values()].sort((a, b) => a.itemName.localeCompare(b.itemName) || a.kind.localeCompare(b.kind));
+  return {
+    fromDate, toDate, rows: list,
+    totalQtyMilli: list.reduce((s, r) => s + r.qtyMilli, 0),
+    totalCostPaise: list.reduce((s, r) => s + r.costPaise, 0),
+  };
+}
+
+// ---------------------------------------------------------------- Stage B: stock-count sessions
+export interface StockCountSession {
+  id: string; workspaceId: string; itemId: string;
+  expectedMilliAtStart: number; countedMilli: number | null;
+  status: "open" | "approved" | "cancelled";
+  startedBy: string; createdAt: string;
+  approvedBy?: string | null; approvedAt?: string | null;
+  /** counted − on-hand at APPROVAL time (movements in between count). */
+  varianceMilli?: number | null; movementId?: string | null;
+}
+function stockCounts(pos: PosState): StockCountSession[] { return (pos.stockCounts ??= []); }
+
+export function startStockCount(pos: PosState, ledger: LedgerState, input: {
+  workspaceId: string; itemId: string; actorId: string; role: Role; idempotencyKey?: string;
+}) {
+  assertInventoryRole(input.role); assertWorkspaceWritable(ledger, input.workspaceId);
+  const payload = { ...input, role: undefined };
+  const replay = input.idempotencyKey
+    ? idempotentReplay(ledger, input.workspaceId, input.idempotencyKey, "stock_count_start", payload) : null;
+  const nextPos = clone(pos), nextLedger = clone(ledger);
+  if (replay) return { pos: nextPos, ledger: nextLedger, session: stockCounts(nextPos).find((c) => c.id === replay)!, duplicate: true };
+  const item = findItem(nextPos, input.workspaceId, input.itemId);
+  if (stockCounts(nextPos).some((c) => c.workspaceId === input.workspaceId
+      && c.itemId === input.itemId && c.status === "open")) {
+    throw new Error(`A stock count is already open for ${item.name}`);
+  }
+  const session: StockCountSession = {
+    id: uid("cnt"), workspaceId: input.workspaceId, itemId: input.itemId,
+    expectedMilliAtStart: item.onHandMilli, countedMilli: null, status: "open",
+    startedBy: input.actorId, createdAt: now(), approvedBy: null, approvedAt: null,
+    varianceMilli: null, movementId: null,
+  };
+  stockCounts(nextPos).push(session);
+  if (input.idempotencyKey) {
+    recordIdempotent(nextLedger, input.workspaceId, input.idempotencyKey, "stock_count_start", payload, session.id);
+  }
+  audit(nextLedger, input.workspaceId, input.actorId, "pos.stock_count_started", "inventory_item", item.id,
+    `expected ${item.onHandMilli} milli`);
+  return { pos: nextPos, ledger: nextLedger, session, duplicate: false };
+}
+
+/**
+ * Approve a count. Variance = counted − CURRENT on-hand at approval, so
+ * sales/receipts between start and approval are not double-counted as
+ * shrinkage. Posts one count_variance movement when delta ≠ 0 (out at
+ * WAC; in at current average, or addedValuePaise into zero stock).
+ */
+export function approveStockCount(pos: PosState, ledger: LedgerState, input: {
+  workspaceId: string; countId: string; countedMilli: number;
+  addedValuePaise?: Paise; businessDate: string; reason: string;
+  actorId: string; role: Role; idempotencyKey: string;
+}) {
+  assertInventoryRole(input.role); assertWorkspaceWritable(ledger, input.workspaceId);
+  assertValidDate(input.businessDate, "business date");
+  assertQtyMilli(input.countedMilli, "counted quantity", true);
+  if (!input.reason.trim()) throw new Error("Stock count approval reason is required");
+  const payload = { ...input, role: undefined };
+  const replay = idempotentReplay(ledger, input.workspaceId, input.idempotencyKey, "stock_count_approve", payload);
+  const nextPos = clone(pos), nextLedger = clone(ledger);
+  if (replay) {
+    const session = stockCounts(nextPos).find((c) => c.id === replay)!;
+    return { pos: nextPos, ledger: nextLedger, session,
+      movement: session.movementId ? movements(nextPos).find((m) => m.id === session.movementId) ?? null : null,
+      varianceMilli: session.varianceMilli ?? 0, duplicate: true };
+  }
+  const session = stockCounts(nextPos).find((c) => c.id === input.countId && c.workspaceId === input.workspaceId);
+  if (!session) throw new Error("Stock count not found in this workspace");
+  if (session.status !== "open") throw new Error(`Stock count is already ${session.status}`);
+  const item = findItem(nextPos, input.workspaceId, session.itemId);
+  assertPieceRule(item, input.countedMilli);
+  const delta = input.countedMilli - item.onHandMilli;
+  let movement: StockMovement | null = null;
+  if (delta !== 0) {
+    let value: Paise;
+    if (delta < 0) value = -wacCostPaise(item, -delta);
+    else if (item.onHandMilli > 0) {
+      const num = BigInt(item.valuePaise) * BigInt(delta);
+      const den = BigInt(item.onHandMilli);
+      value = Number(num / den + ((num % den) * 2n >= den ? 1n : 0n));
+    } else {
+      if (input.addedValuePaise === undefined) {
+        throw new Error("addedValuePaise is required when counting into zero stock");
+      }
+      assertPaise(input.addedValuePaise, "added value");
+      if (input.addedValuePaise < 0) throw new Error("Added value cannot be negative");
+      value = input.addedValuePaise;
+    }
+    movement = postMovement(nextPos, item, {
+      type: "count_variance", qtyMilli: delta, valuePaise: value,
+      businessDate: input.businessDate, reason: input.reason.trim(), actorId: input.actorId,
+      sourceType: "stock_count", sourceId: session.id, reversalOfId: null,
+      idempotencyKey: input.idempotencyKey,
+    });
+  }
+  session.countedMilli = input.countedMilli; session.status = "approved";
+  session.approvedBy = input.actorId; session.approvedAt = now();
+  session.varianceMilli = delta; session.movementId = movement?.id ?? null;
+  recordIdempotent(nextLedger, input.workspaceId, input.idempotencyKey, "stock_count_approve", payload, session.id);
+  audit(nextLedger, input.workspaceId, input.actorId, "pos.stock_count_approved", "inventory_item", item.id,
+    `counted ${input.countedMilli} milli, variance ${delta} milli: ${input.reason.trim()}`);
+  return { pos: nextPos, ledger: nextLedger, session, movement, varianceMilli: delta, duplicate: false };
+}
+
+export function cancelStockCount(pos: PosState, ledger: LedgerState, input: {
+  workspaceId: string; countId: string; reason: string; actorId: string; role: Role;
+}) {
+  assertInventoryRole(input.role); assertWorkspaceWritable(ledger, input.workspaceId);
+  if (!input.reason.trim()) throw new Error("Stock count cancellation reason is required");
+  const nextPos = clone(pos), nextLedger = clone(ledger);
+  const session = stockCounts(nextPos).find((c) => c.id === input.countId && c.workspaceId === input.workspaceId);
+  if (!session) throw new Error("Stock count not found in this workspace");
+  if (session.status !== "open") throw new Error(`Stock count is already ${session.status}`);
+  session.status = "cancelled";
+  audit(nextLedger, input.workspaceId, input.actorId, "pos.stock_count_cancelled", "inventory_item",
+    session.itemId, input.reason.trim());
+  return { pos: nextPos, ledger: nextLedger, session };
+}
+
+// ---------------------------------------------------------------- Stage B: movement reversal
+/**
+ * Reverse a wastage/adjustment movement with an equal-and-opposite
+ * movement (same type, reversalOfId set, so reports net off). Manager+,
+ * reason required, idempotent, duplicate reversal rejected. Consumption
+ * and receipts cannot be reversed here — use refund / receipt-reversal
+ * flows so COGS and payables stay consistent.
+ */
+export function reverseStockMovement(pos: PosState, ledger: LedgerState, input: {
+  workspaceId: string; movementId: string; businessDate: string; reason: string;
+  actorId: string; role: Role; idempotencyKey: string;
+}) {
+  assertInventoryRole(input.role); assertWorkspaceWritable(ledger, input.workspaceId);
+  assertValidDate(input.businessDate, "business date");
+  if (!input.reason.trim()) throw new Error("Movement reversal reason is required");
+  const payload = { ...input, role: undefined };
+  const replay = idempotentReplay(ledger, input.workspaceId, input.idempotencyKey, "stock_movement_reversal", payload);
+  const nextPos = clone(pos), nextLedger = clone(ledger);
+  if (replay) return { pos: nextPos, ledger: nextLedger, movement: movements(nextPos).find((m) => m.id === replay)!, duplicate: true };
+  const original = movements(nextPos).find((m) => m.id === input.movementId && m.workspaceId === input.workspaceId);
+  if (!original) throw new Error("Stock movement not found in this workspace");
+  if (original.type !== "wastage" && original.type !== "adjustment") {
+    throw new Error(`Cannot reverse a ${original.type} movement here — use the refund/receipt flow`);
+  }
+  if (original.reversalOfId) throw new Error("Cannot reverse a reversal movement");
+  if (movements(nextPos).some((m) => m.reversalOfId === original.id)) {
+    throw new Error("Stock movement is already reversed");
+  }
+  const item = findItem(nextPos, input.workspaceId, original.itemId);
+  const movement = postMovement(nextPos, item, {
+    type: original.type, qtyMilli: -original.qtyMilli, valuePaise: -original.valuePaise,
+    businessDate: input.businessDate, reason: input.reason.trim(), actorId: input.actorId,
+    sourceType: `reversal:${original.sourceType}`, sourceId: original.id,
+    reversalOfId: original.id, idempotencyKey: input.idempotencyKey,
+  });
+  recordIdempotent(nextLedger, input.workspaceId, input.idempotencyKey, "stock_movement_reversal", payload, movement.id);
+  audit(nextLedger, input.workspaceId, input.actorId, "pos.stock_movement_reversed", "inventory_item", item.id,
+    `${original.type} ${original.id}: ${input.reason.trim()}`);
+  return { pos: nextPos, ledger: nextLedger, movement, duplicate: false };
+}
+
+// ---------------------------------------------------------------- Stage B: ORB-018 cutover
+export interface CutoverProductReport {
+  productId: string; productName: string; archived: boolean;
+  beforeQty: number | null; afterMilli: number | null;
+  inventoryItemId: string | null; costingMode: string; skipped: boolean;
+}
+export interface CutoverReport {
+  products: CutoverProductReport[]; balanced: boolean;
+  migratedCount: number; skippedCount: number;
+}
+
+/**
+ * ORB-018 cutover: move legacy PosProduct.stockQty tracking into the
+ * inventory subledger exactly once. Tracked products (stockQty ≠ null,
+ * archived included and marked) get/link a finished_good pcs item and an
+ * opening movement qty = stockQty × 1000 at value 0 flagged `uncosted`
+ * (legacy stock has no known cost — margins stay honest until valued
+ * receipts arrive); then stockQty = null, costingMode = "direct".
+ * Untracked products become costingMode "untracked" (recipe/direct
+ * products are left alone). Re-running posts no duplicate movements and
+ * reports already-migrated products as skipped. Product ids and order
+ * history are preserved. Zero-quantity tracked products link an item with
+ * no opening movement (a zero movement would carry no information).
+ */
+export function migrateProductStockToInventory(pos: PosState, ledger: LedgerState, input: {
+  workspaceId: string; actorId: string; role: Role; businessDate: string; idempotencyKey: string;
+}): { pos: PosState; ledger: LedgerState; report: CutoverReport; duplicate: boolean } {
+  assertInventoryRole(input.role); assertWorkspaceWritable(ledger, input.workspaceId);
+  assertValidDate(input.businessDate, "business date");
+  const payload = { ...input, role: undefined };
+  const replay = idempotentReplay(ledger, input.workspaceId, input.idempotencyKey, "product_stock_cutover", payload);
+  const nextPos = clone(pos), nextLedger = clone(ledger);
+  const products = nextPos.products.filter((p) => p.workspaceId === input.workspaceId);
+  for (const p of products) {
+    if (p.stockQty !== null && (!Number.isSafeInteger(p.stockQty) || p.stockQty < 0)) {
+      throw new Error(`${p.name} has invalid stock quantity`);
+    }
+  }
+  const report: CutoverReport = { products: [], balanced: true, migratedCount: 0, skippedCount: 0 };
+  for (const p of products) {
+    const archived = !!p.archivedAt;
+    const existingOpening = movements(nextPos).find((m) =>
+      m.workspaceId === input.workspaceId && m.type === "opening"
+      && m.sourceType === "cutover" && m.sourceId === p.id);
+    const alreadyMigrated = !!p.stockMigratedAt || !!existingOpening;
+    if (p.costingMode === "recipe") {
+      report.products.push({ productId: p.id, productName: p.name, archived,
+        beforeQty: p.stockQty, afterMilli: null, inventoryItemId: p.inventoryItemId ?? null,
+        costingMode: "recipe", skipped: true });
+      report.skippedCount += 1;
+      continue;
+    }
+    if (p.stockQty === null && !alreadyMigrated && p.costingMode !== "direct") {
+      // Untracked legacy product: mark once, nothing to move.
+      const skipped = p.costingMode === "untracked";
+      p.costingMode = "untracked";
+      report.products.push({ productId: p.id, productName: p.name, archived,
+        beforeQty: null, afterMilli: null, inventoryItemId: p.inventoryItemId ?? null,
+        costingMode: "untracked", skipped });
+      if (skipped) report.skippedCount += 1; else report.migratedCount += 1;
+      continue;
+    }
+    if (alreadyMigrated && p.stockQty === null) {
+      const item = items(nextPos).find((i) => i.id === p.inventoryItemId)
+        ?? items(nextPos).find((i) => i.productId === p.id && i.workspaceId === input.workspaceId);
+      const beforeQty = existingOpening ? existingOpening.qtyMilli / 1000 : null;
+      report.products.push({ productId: p.id, productName: p.name, archived,
+        beforeQty, afterMilli: existingOpening?.qtyMilli ?? item?.onHandMilli ?? 0,
+        inventoryItemId: item?.id ?? p.inventoryItemId ?? null,
+        costingMode: p.costingMode ?? "direct", skipped: true });
+      report.skippedCount += 1;
+      continue;
+    }
+    // Tracked (or direct-linked with residual legacy qty): create/link item.
+    const beforeQty = p.stockQty ?? 0;
+    let item = (p.inventoryItemId
+      ? items(nextPos).find((i) => i.id === p.inventoryItemId && i.workspaceId === input.workspaceId)
+      : undefined)
+      ?? items(nextPos).find((i) => i.productId === p.id && i.workspaceId === input.workspaceId);
+    if (!item) {
+      item = {
+        id: uid("inv"), workspaceId: input.workspaceId, name: p.name, sku: p.sku || null,
+        kind: "finished_good", baseUnit: "pcs", onHandMilli: 0, valuePaise: 0,
+        reorderLevelMilli: null, parLevelMilli: null, allowFractionalPieces: false,
+        productId: p.id, uncosted: true, conversions: [],
+        archivedAt: p.archivedAt, createdBy: input.actorId, createdAt: now(), updatedAt: now(),
+      };
+      items(nextPos).push(item);
+    }
+    item.productId = p.id;
+    if (beforeQty > 0 && !existingOpening) {
+      item.uncosted = true;
+      postMovement(nextPos, item, {
+        type: "opening", qtyMilli: beforeQty * 1000, valuePaise: 0,
+        businessDate: input.businessDate, reason: "cutover opening (uncosted)",
+        actorId: input.actorId, sourceType: "cutover", sourceId: p.id,
+        reversalOfId: null, idempotencyKey: `${input.idempotencyKey}:${p.id}`,
+      });
+    }
+    p.stockQty = null; p.costingMode = "direct"; p.inventoryItemId = item.id;
+    p.stockMigratedAt = p.stockMigratedAt ?? now();
+    const afterMilli = existingOpening?.qtyMilli ?? beforeQty * 1000;
+    if (afterMilli !== beforeQty * 1000) report.balanced = false;
+    report.products.push({ productId: p.id, productName: p.name, archived,
+      beforeQty, afterMilli, inventoryItemId: item.id, costingMode: "direct", skipped: false });
+    report.migratedCount += 1;
+  }
+  if (!replay) {
+    recordIdempotent(nextLedger, input.workspaceId, input.idempotencyKey, "product_stock_cutover", payload, input.workspaceId);
+    audit(nextLedger, input.workspaceId, input.actorId, "pos.stock_cutover", "workspace", input.workspaceId,
+      `migrated ${report.migratedCount}, skipped ${report.skippedCount}, balanced ${report.balanced}`);
+  }
+  return { pos: nextPos, ledger: nextLedger, report, duplicate: !!replay };
 }
 
 // ---------------------------------------------------------------- reports / reconciliation

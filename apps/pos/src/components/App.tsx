@@ -4,8 +4,10 @@ import { formatINR, parseRupees, toCsv } from "@orbis/money";
 import {
   computeCheckout, checkout, refundPartial, computePartialRefund, remainingRefundable,
   dailySales, posSalesReport, posTaxSummary, refundReportEntries, adjustInventory,
+  priorRefundsFor, reverseCreditNote, createCustomer, searchCustomers, customerHistory,
+  deleteCustomer, exportCustomersCsv, invoicePdf, creditNotePdf,
   type CartLine, type PosInvoice, type PosOrder, type CreditNote,
-  type RefundCondition, type RefundSelection, type Role,
+  type RefundCondition, type RefundSelection, type Role, type CreditNoteReversalMode,
 } from "@orbis/business";
 import {
   accountBalance, postTransaction, uid, monthlyFlows,
@@ -20,10 +22,16 @@ import * as db from "@/lib/supabase-data";
 const VIEWS = [
   { id: "dashboard", label: "Dashboard" }, { id: "checkout", label: "Checkout" },
   { id: "orders", label: "Orders & Invoices" }, { id: "products", label: "Products" },
-  { id: "expenses", label: "Expenses" }, { id: "reports", label: "Reports" },
+  { id: "customers", label: "Customers" }, { id: "expenses", label: "Expenses" }, { id: "reports", label: "Reports" },
   { id: "settings", label: "Settings & Staff" },
 ];
 
+function downloadPdf(filename: string, bytes: Uint8Array) {
+  const blob = new Blob([bytes.buffer as ArrayBuffer], { type: "application/pdf" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a"); a.href = url; a.download = filename; a.click();
+  URL.revokeObjectURL(url);
+}
 export default function App() {
   return <AuthGate appName="Orbis POS">{(user) => <PosApp user={user} />}</AuthGate>;
 }
@@ -85,6 +93,8 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
           refundBusinessDate: (o.refund_business_date as string | null) ?? null,
           refundedPaise: Number(o.refunded_paise ?? 0),
           payloadHash: (o.payload_hash as string | null) ?? undefined,
+          customerId: (o.customer_id as string | null) ?? null,
+          customerSnapshot: (o.customer_snapshot as { name: string; phone: string; email: string } | null) ?? null,
         })),
         invoices: (t.invoices as Record<string, unknown>[]).map((i) => {
           // SQL snapshot keys are snake_case; map to the domain snapshot shape.
@@ -192,6 +202,29 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
           };
         }),
         nextCreditNoteSeq: (t.creditNotes as unknown[]).length + 1,
+        customers: (t.customers as Record<string, unknown>[]).map((c) => ({
+          id: c.id as string, workspaceId: wsId, name: c.name as string,
+          phone: (c.phone as string) ?? "", email: (c.email as string) ?? "",
+          notes: (c.notes as string) ?? "", archivedAt: (c.archived_at as string | null) ?? null,
+          anonymizedAt: (c.anonymized_at as string | null) ?? null,
+          createdAt: c.created_at as string, updatedAt: c.updated_at as string,
+        })),
+        refundReversals: (t.refundReversals as Record<string, unknown>[]).map((r) => ({
+          id: r.id as string, workspaceId: wsId, refundId: r.refund_id as string,
+          creditNoteId: r.credit_note_id as string,
+          creditNoteNumber: ((t.refunds as Record<string, unknown>[])
+            .find((x) => x.id === r.refund_id)?.credit_note_number as string) ?? "",
+          orderId: r.order_id as string, mode: r.mode as CreditNoteReversalMode,
+          reason: r.reason as string, authorizedBy: r.authorized_by as string,
+          businessDate: r.business_date as string,
+          settlementAccountId: (r.settlement_account_id as string | null) ?? null,
+          settlementMethod: (r.settlement_method as string | null) ?? null,
+          amountPaise: Number(r.amount_paise), ledgerAmountPaise: Number(r.ledger_amount_paise),
+          ledgerTransactionId: (r.ledger_transaction_id as string | null) ?? null,
+          stockRemovedQuantity: Number(r.stock_removed_quantity),
+          idempotencyKey: r.idempotency_key as string, payloadHash: r.payload_hash as string,
+          createdAt: r.created_at as string,
+        })),
         suppliers: [], held: [], nextInvoiceSeq: (t.invoices as unknown[]).length + 1,
         inventoryAdjustments: [],
       };
@@ -253,7 +286,7 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
   const ws = workspaceId;
   const isCashier = state.role === "cashier";
   const visibleViews = isCashier
-    ? VIEWS.filter((v) => ["dashboard", "checkout", "orders", "products"].includes(v.id))
+    ? VIEWS.filter((v) => ["dashboard", "checkout", "orders", "products", "customers"].includes(v.id))
     : VIEWS;
   const effectiveView = visibleViews.some((v) => v.id === view) ? view : "checkout";
   const today = dailySales(state.pos, ws, dateInTimezone(state.pos.profile.timezone));
@@ -298,6 +331,7 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
       {effectiveView === "checkout" && <Checkout state={state} ws={ws} user={user} apply={apply} run={run} />}
       {effectiveView === "orders" && <Orders state={state} ws={ws} user={user} apply={apply} run={run} />}
       {effectiveView === "products" && <Products state={state} ws={ws} user={user} apply={apply} run={run} />}
+      {effectiveView === "customers" && <Customers state={state} ws={ws} user={user} apply={apply} run={run} />}
       {effectiveView === "expenses" && <Expenses state={state} ws={ws} user={user} apply={apply} run={run} />}
       {effectiveView === "reports" && <Reports state={state} ws={ws} />}
       {effectiveView === "settings" && <Settings state={state} apply={apply} run={run} setLocal={setLocal} />}
@@ -315,6 +349,7 @@ function Checkout({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
   const [method, setMethod] = useState<"cash" | "upi" | "card">("cash");
   const [tendered, setTendered] = useState(""); const [accountId, setAccountId] = useState("");
   const [lastInvoice, setLastInvoice] = useState<PosInvoice | null>(null);
+  const [customerId, setCustomerId] = useState("");
   const accounts = state.ledger.accounts.filter((a) => a.workspaceId === ws && !a.archivedAt && a.kind === "asset")
     .sort((x, y) => (x.type === "cash" ? 0 : 1) - (y.type === "cash" ? 0 : 1));
   const products = state.pos.products.filter((p) => !p.archivedAt && p.isAvailable)
@@ -348,24 +383,27 @@ function Checkout({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
   };
 
   const checkoutKey = useFormIdempotencyKey("checkout",
-    JSON.stringify([cart, discount, orderType, method, tendered, accountId]));
+    JSON.stringify([cart, discount, orderType, method, tendered, accountId, customerId]));
   const complete = () => void run(async () => {
     if (!totals) throw new Error("Cart is empty or invalid");
     const settle = accountId || accounts[0]?.id;
     if (!settle) throw new Error("Add a business cash/bank account in Settings first");
     const key = checkoutKey;
     if (SUPABASE_MODE) {
-      await db.rpcCheckout({ workspaceId: ws, items: cart.map((l) => ({ product_id: l.productId, quantity: l.quantity })),
+      const saleResult = await db.rpcCheckout({ workspaceId: ws, items: cart.map((l) => ({ product_id: l.productId, quantity: l.quantity })),
         discountPaise, orderType, paymentMethod: method,
         tenderedPaise: method === "cash" ? (tendered.trim() ? parseRupees(tendered) : totals.totalPaise) : null,
-        settlementAccountId: settle, idempotencyKey: key });
+        settlementAccountId: settle, idempotencyKey: key }) as { order_id?: string };
+      if (customerId && saleResult?.order_id) {
+        await db.rpcAttachCustomer(saleResult.order_id, customerId);
+      }
       setLastInvoice(null);
     } else {
       const r = checkout(state.pos, state.ledger, {
         workspaceId: ws, lines: cart, discountPaise, orderType, paymentMethod: method,
         tenderedPaise: method === "cash" ? (tendered.trim() ? parseRupees(tendered) : totals.totalPaise) : null,
         businessDate: dateInTimezone(state.pos.profile.timezone), actorId: user.id, role: state.role as Role,
-        idempotencyKey: key, ledgerAccountId: settle,
+        idempotencyKey: key, ledgerAccountId: settle, customerId: customerId || null,
       });
       apply({ ...state, pos: r.pos, ledger: r.ledger });
       setLastInvoice(r.invoice);
@@ -423,6 +461,12 @@ function Checkout({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
               <option value="cash">Cash</option><option value="upi">UPI (recorded)</option><option value="card">Card (recorded)</option></select></div>
           {method === "cash" && <div><label htmlFor="tend">Cash tendered (₹)</label>
             <input id="tend" inputMode="decimal" value={tendered} onChange={(e) => setTendered(e.target.value)} placeholder="Exact if blank" /></div>}
+          <div><label htmlFor="cust">Customer (optional)</label>
+            <select id="cust" value={customerId} onChange={(e) => setCustomerId(e.target.value)}>
+              <option value="">Walk-in / no customer</option>
+              {searchCustomers(state.pos, ws, "").map((c) => (
+                <option key={c.id} value={c.id}>{c.name}{c.phone ? ` · ${c.phone}` : ""}</option>))}
+            </select></div>
           <div><label htmlFor="settle">Settlement account (ledger)</label>
             <select id="settle" value={accountId} onChange={(e) => setAccountId(e.target.value)}>
               <option value="">Default: {accounts[0]?.name ?? "none"}</option>
@@ -450,7 +494,7 @@ function Checkout({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
   );
 }
 
-export function InvoiceView({ invoice }: { invoice: PosInvoice }) {
+export function InvoiceView({ invoice, customerName }: { invoice: PosInvoice; customerName?: string | null }) {
   const [width, setWidth] = useState<"80" | "58" | "a4">("80");
   const s = invoice.snapshot;
   return (
@@ -460,6 +504,10 @@ export function InvoiceView({ invoice }: { invoice: PosInvoice }) {
           <button key={w} className={`chip ${width === w ? "bg-emerald-500 text-slate-900" : "bg-slate-200 dark:bg-slate-800"}`} onClick={() => setWidth(w)}>
             {w === "a4" ? "A4 / PDF" : `${w}mm`}</button>))}
         <button className="btn-ghost" onClick={() => window.print()}>Print</button>
+        <button className="btn-ghost" onClick={() => downloadPdf(
+          `${invoice.invoiceNumber}-${width}.pdf`,
+          invoicePdf(invoice, width === "a4" ? "a4" : width === "58" ? "receipt58" : "receipt80",
+            { customerName }))}>Download PDF</button>
       </div>
       <div className="mx-auto rounded-xl border border-dashed border-slate-300 bg-white p-4 font-mono text-sm text-slate-900"
         style={{ maxWidth: width === "58" ? 220 : width === "80" ? 300 : 560 }}>
@@ -480,7 +528,7 @@ export function InvoiceView({ invoice }: { invoice: PosInvoice }) {
         </div>
         <p className="mt-2 text-center text-xs">{s.receiptFooter}</p>
       </div>
-      <p className="no-print mt-1 text-center text-xs text-slate-500">Browser print layout — direct thermal-printer support is unverified until hardware testing. PDF via Print → Save as PDF.</p>
+      <p className="no-print mt-1 text-center text-xs text-slate-500">Direct PDF download (selectable text). Thermal-printer hardware support is unverified until hardware testing.</p>
     </div>
   );
 }
@@ -509,21 +557,27 @@ export function creditNoteHtml(cn: CreditNote): string {
     `</body></html>`;
 }
 
-export function CreditNoteView({ creditNote }: { creditNote: CreditNote }) {
+export function CreditNoteView({ creditNote, reversed }: { creditNote: CreditNote; reversed?: boolean }) {
   const s = creditNote.snapshot;
   return (
     <div className="mt-3">
       <div className="no-print mb-2 flex flex-wrap gap-2">
-        <button className="btn-ghost" onClick={() => window.print()}>Print / Save as PDF</button>
+        <button className="btn-ghost" onClick={() => window.print()}>Print</button>
+        <button className="btn-ghost" onClick={() => downloadPdf(
+          `${creditNote.creditNoteNumber}.pdf`, creditNotePdf(creditNote, "a4", { reversed }))}>
+          Download PDF (A4)</button>
+        <button className="btn-ghost" onClick={() => downloadPdf(
+          `${creditNote.creditNoteNumber}-80mm.pdf`, creditNotePdf(creditNote, "receipt80", { reversed }))}>
+          PDF 80mm</button>
         <button className="btn-ghost" onClick={() =>
           download(`${creditNote.creditNoteNumber}.html`, creditNoteHtml(creditNote), "text/html")}>
-          Download credit note</button>
+          Download HTML</button>
       </div>
       <div className="mx-auto max-w-md rounded-xl border border-dashed border-slate-300 bg-white p-4 font-mono text-sm text-slate-900">
         <p className="text-center font-bold">{s.businessName}</p>
         {s.address && <p className="text-center text-xs">{s.address}</p>}
         {s.taxId && <p className="text-center text-xs">Tax ID: {s.taxId}</p>}
-        <p className="mt-2 text-center text-xs font-bold">CREDIT NOTE {creditNote.creditNoteNumber}</p>
+        <p className="mt-2 text-center text-xs font-bold">CREDIT NOTE {creditNote.creditNoteNumber}{reversed ? " · REVERSED" : ""}</p>
         <p className="text-center text-xs">Original invoice {s.invoiceNumber ?? "—"} · {s.refundDate}</p>
         <table className="mt-2 w-full text-xs"><tbody>
           {s.items.map((i) => (
@@ -562,6 +616,32 @@ function Orders({ state, ws, user, apply, run }: Ctx & { user: { id: string } })
   const [lastCreditNote, setLastCreditNote] = useState<CreditNote | null>(null);
   const [historyOrderId, setHistoryOrderId] = useState<string | null>(null);
   const [shownCreditNote, setShownCreditNote] = useState<string | null>(null);
+  const [reversingId, setReversingId] = useState<string | null>(null);
+  const [reversalMode, setReversalMode] = useState<CreditNoteReversalMode>("document_only");
+  const [reversalReason, setReversalReason] = useState("");
+  const [reversalRemoveStock, setReversalRemoveStock] = useState(false);
+  const submitReversal = (refundId: string) => {
+    const reason = reversalReason.trim(); if (!reason) return;
+    const settle = accounts[0];
+    const payload = JSON.stringify([reversalMode, reason, reversalRemoveStock, settle?.id]);
+    const key = promptKey("idem", `pos-reversal:${refundId}`, payload);
+    void run(async () => {
+      if (SUPABASE_MODE) {
+        await db.rpcReverseCreditNote({ refundId, mode: reversalMode, reason,
+          accountId: reversalMode === "repayment_received" ? (settle?.id ?? null) : null,
+          settlementMethod: null, removeRestockedStock: reversalRemoveStock,
+          idempotencyKey: key });
+      } else {
+        const r = reverseCreditNote(state.pos, state.ledger, { refundId,
+          mode: reversalMode, reason, actorId: user.id, role: state.role as Role,
+          businessDate: dateInTimezone(state.pos.profile.timezone),
+          idempotencyKey: key, settlementAccountId: settle?.id,
+          removeRestockedStock: reversalRemoveStock });
+        apply({ ...state, pos: r.pos, ledger: r.ledger });
+      }
+      setReversingId(null); setReversalReason("");
+    }, "Credit note reversal recorded. Original refund/credit note preserved.");
+  };
   const accounts = state.ledger.accounts.filter((a) => a.workspaceId === ws && !a.archivedAt && a.kind === "asset")
     .sort((x, y) => (x.type === "cash" ? 0 : 1) - (y.type === "cash" ? 0 : 1));
   const orders = state.pos.orders.filter((o) => o.workspaceId === ws)
@@ -673,6 +753,7 @@ function Orders({ state, ws, user, apply, run }: Ctx & { user: { id: string } })
                   <ul className="space-y-1 text-xs">
                     {history.map((r) => {
                       const cn = (state.pos.creditNotes ?? []).find((c) => c.id === r.creditNoteId);
+                      const reversal = (state.pos.refundReversals ?? []).find((x) => x.refundId === r.id);
                       return (
                       <li key={r.id} className="flex flex-wrap items-center justify-between gap-2">
                         <span><strong>{r.creditNoteNumber ?? r.invoiceNumber ?? "Legacy refund"}</strong> · {r.businessDate} · {r.reason}
@@ -684,8 +765,36 @@ function Orders({ state, ws, user, apply, run }: Ctx & { user: { id: string } })
                           <span className="font-semibold">−{formatINR(r.totalPaise)}</span>
                           {cn && <button className="btn-ghost" onClick={() =>
                             setShownCreditNote(shownCreditNote === cn.id ? null : cn.id)}>Credit note</button>}
+                          {!reversal && state.role !== "cashier" && (
+                            <button className="btn-ghost" onClick={() =>
+                              setReversingId(reversingId === r.id ? null : r.id)}>Reverse</button>)}
                         </span>
-                        {cn && shownCreditNote === cn.id && <div className="w-full"><CreditNoteView creditNote={cn} /></div>}
+                        {reversal && <span className="w-full text-slate-500">
+                          Reversed ({reversal.mode.replace(/_/g, " ")}) · {reversal.businessDate} · {reversal.reason}</span>}
+                        {reversingId === r.id && !reversal && (
+                          <form className="w-full space-y-2 rounded-lg border border-slate-200 p-2 dark:border-slate-700"
+                            onSubmit={(e) => { e.preventDefault(); submitReversal(r.id); }}>
+                            <label>Reversal type
+                              <select value={reversalMode} className="w-full"
+                                onChange={(e) => setReversalMode(e.target.value as CreditNoteReversalMode)}>
+                                <option value="document_only">Document only — void for reissue, no cash movement</option>
+                                <option value="payout_never_made">Erroneous record — payout never made</option>
+                                <option value="repayment_received">Customer repaid the refund</option>
+                              </select></label>
+                            <label>Reason (required)
+                              <input value={reversalReason} required className="w-full"
+                                onChange={(e) => setReversalReason(e.target.value)} /></label>
+                            {reversalMode !== "document_only" && (
+                              <label className="flex items-center gap-1">
+                                <input type="checkbox" checked={reversalRemoveStock}
+                                  onChange={(e) => setReversalRemoveStock(e.target.checked)} />
+                                Goods not retained — remove restocked units from stock</label>)}
+                            <p className="text-slate-500">Reversing the document alone never increases cash.
+                              Ledger moves only for attested payout-never-made / repayment.</p>
+                            <button className="btn" disabled={!reversalReason.trim()}>Confirm reversal</button>
+                          </form>)}
+                        {cn && shownCreditNote === cn.id && <div className="w-full">
+                          <CreditNoteView creditNote={cn} reversed={!!reversal} /></div>}
                       </li>); })}
                   </ul>
                   <p className="mt-1 text-xs text-slate-500">
@@ -696,7 +805,7 @@ function Orders({ state, ws, user, apply, run }: Ctx & { user: { id: string } })
                 const selections = selectionsFor(o);
                 let calc: ReturnType<typeof computePartialRefund> | null = null;
                 let calcError = "";
-                try { calc = selections.length ? computePartialRefund(o, state.pos.refunds ?? [], selections) : null; }
+                try { calc = selections.length ? computePartialRefund(o, priorRefundsFor(state.pos, o.id), selections) : null; }
                 catch (e) { calcError = e instanceof Error ? e.message : "Invalid refund"; }
                 return (
                 <form className="mt-2 space-y-3 rounded-xl border border-slate-200 p-3 dark:border-slate-800"
@@ -1132,6 +1241,87 @@ function Settings({ state, apply, run, setLocal }: { state: PosAppState; apply: 
         {!SUPABASE_MODE && <button className="btn-ghost mt-3 border-red-300 text-red-600" onClick={() => {
           if (window.confirm("Delete all POS demo data in this browser and reseed?")) { localStorage.removeItem("orbis-pos-demo-v1"); setLocal(demoSeed()); }
         }}>Delete demo data & reseed</button>}
+      </Card>
+    </div>
+  );
+}
+
+function Customers({ state, ws, user, apply, run }: Ctx & { user: { id: string } }) {
+  const [query, setQuery] = useState("");
+  const [name, setName] = useState(""); const [phone, setPhone] = useState("");
+  const [email, setEmail] = useState(""); const [selectedId, setSelectedId] = useState<string | null>(null);
+  const customers = searchCustomers(state.pos, ws, query);
+  const add = () => void run(async () => {
+    if (SUPABASE_MODE) {
+      await db.insertCustomer({ workspace_id: ws, name: name.trim(),
+        phone: phone.trim(), email: email.trim() });
+    } else {
+      const r = createCustomer(state.pos, state.ledger, { workspaceId: ws,
+        name, phone, email, actorId: user.id });
+      apply({ ...state, pos: r.pos, ledger: r.ledger });
+    }
+    setName(""); setPhone(""); setEmail("");
+  }, "Customer saved. Attach at checkout (optional).");
+  const selected = selectedId ? (() => {
+    try { return customerHistory(state.pos, ws, selectedId); } catch { return null; }
+  })() : null;
+  return (
+    <div className="space-y-4">
+      <Card>
+        <h2 className="mb-2 font-semibold">Customers</h2>
+        <p className="mb-3 text-xs text-slate-500">Optional records, minimized: name plus optional
+          phone/email. Workspace-isolated; invoices keep a snapshot as issued.</p>
+        <div className="grid gap-3 sm:grid-cols-4">
+          <div><label htmlFor="cq">Search</label>
+            <input id="cq" value={query} onChange={(e) => setQuery(e.target.value)}
+              placeholder="Name, phone or email" /></div>
+          <div><label htmlFor="cn-name">Name</label>
+            <input id="cn-name" value={name} onChange={(e) => setName(e.target.value)} /></div>
+          <div><label htmlFor="cn-phone">Phone (optional)</label>
+            <input id="cn-phone" value={phone} onChange={(e) => setPhone(e.target.value)} /></div>
+          <div><label htmlFor="cn-email">Email (optional)</label>
+            <input id="cn-email" value={email} onChange={(e) => setEmail(e.target.value)} /></div>
+        </div>
+        <div className="mt-3 flex gap-2">
+          <button className="btn" disabled={!name.trim()} onClick={add}>Add customer</button>
+          <button className="btn-ghost" onClick={() =>
+            download("orbis-pos-customers.csv", exportCustomersCsv(state.pos, ws), "text/csv")}>
+            Export CSV</button>
+        </div>
+      </Card>
+      <Card>
+        {customers.length === 0 ? <EmptyState title="No customers" hint="Add one above, or sell to walk-ins." /> : (
+          <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+            {customers.map((c) => (
+              <li key={c.id} className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm">
+                <span><strong>{c.name}</strong>
+                  <span className="block text-xs text-slate-500">
+                    {[c.phone, c.email].filter(Boolean).join(" · ") || "No contact details"}</span></span>
+                <span className="flex gap-2">
+                  <button className="btn-ghost" onClick={() =>
+                    setSelectedId(selectedId === c.id ? null : c.id)}>History</button>
+                  {(state.role === "owner" || state.role === "admin") && (
+                    <button className="btn-ghost" onClick={() => void run(async () => {
+                      if (SUPABASE_MODE) await db.rpcDeleteCustomer(c.id);
+                      else {
+                        const r = deleteCustomer(state.pos, state.ledger,
+                          { workspaceId: ws, customerId: c.id, actorId: user.id, role: state.role as Role });
+                        apply({ ...state, pos: r.pos, ledger: r.ledger });
+                      }
+                    }, "Customer deleted/anonymized. Invoice snapshots preserved.")}>Delete</button>)}
+                </span>
+              </li>))}
+          </ul>)}
+        {selected && (
+          <div className="mt-3 rounded-xl bg-slate-50 p-3 text-sm dark:bg-slate-800/50">
+            <h3 className="font-semibold">{selected.customer.name} — history</h3>
+            <p className="text-xs text-slate-500">Spent {formatINR(selected.totalSpentPaise)} ·
+              Refunded {formatINR(selected.totalRefundedPaise)} · {selected.orders.length} order(s)</p>
+            <ul className="mt-1 space-y-1 text-xs">
+              {selected.orders.map((o) => (
+                <li key={o.id}>{o.businessDate} · {formatINR(o.totalPaise)} · {o.status.replace(/_/g, " ")}</li>))}
+            </ul>
+          </div>)}
       </Card>
     </div>
   );

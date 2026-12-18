@@ -25,12 +25,14 @@ export interface PosProduct {
 }
 export interface CartLine { productId: string; quantity: number; }
 export interface OrderItemSnapshot {
+  /** Stable order-item id (DB pos_order_items.id); absent in pre-006 demo data. */
+  id?: string;
   productId: string; productName: string; unitPricePaise: Paise; quantity: number;
   lineSubtotalPaise: Paise; discountAllocatedPaise: Paise; taxBps: number;
   taxPaise: Paise; lineTotalPaise: Paise;
 }
 export interface PosOrder {
-  id: string; workspaceId: string; status: "completed" | "refunded";
+  id: string; workspaceId: string; status: "completed" | "partially_refunded" | "refunded";
   orderType: "dine_in" | "takeaway"; items: OrderItemSnapshot[];
   subtotalPaise: Paise; discountPaise: Paise; taxablePaise: Paise;
   taxPaise: Paise; totalPaise: Paise; idempotencyKey: string;
@@ -38,16 +40,50 @@ export interface PosOrder {
   refundReason: string | null;
   /** Actual refund business date (ORB-007); original businessDate is preserved. */
   refundBusinessDate?: string | null; refundedPaise?: Paise;
+  refundedDiscountPaise?: Paise; refundedTaxPaise?: Paise;
   payloadHash?: string;
+}
+export type RefundCondition = "resellable" | "damaged" | "consumed" | "not_returned";
+export interface RefundSelection {
+  orderItemId?: string; productId?: string; quantity: number;
+  /** Units confirmed reusable/resellable. Default 0 — Directive 006: no restock by default. */
+  restockQuantity?: number; restock?: boolean; condition?: RefundCondition;
+}
+export interface PosRefundItem {
+  id: string; refundId: string; orderItemId: string | null; productId: string;
+  productName: string; quantity: number; restockedQuantity: number;
+  condition: RefundCondition; unitPricePaise: Paise; subtotalPaise: Paise;
+  discountPaise: Paise; taxBps: number; taxPaise: Paise; totalPaise: Paise;
+  inventoryAdjustmentId: string | null;
+}
+export interface PosRefund {
+  id: string; workspaceId: string; orderId: string; invoiceNumber: string | null;
+  creditNoteId: string; creditNoteNumber: string; businessDate: string;
+  reason: string; authorizedBy: string; settlementMethod: "cash" | "upi" | "card" | "bank";
+  settlementAccountId: string; subtotalPaise: Paise; discountPaise: Paise;
+  taxPaise: Paise; totalPaise: Paise; remainingAfterPaise: Paise;
+  ledgerTransactionId: string | null; idempotencyKey: string; payloadHash: string;
+  status: "posted"; createdAt: string; items: PosRefundItem[];
+}
+export interface CreditNote {
+  id: string; workspaceId: string; refundId: string; orderId: string;
+  creditNoteNumber: string; series: string; periodKey: string; sequenceValue: number;
+  issuedAt: string; status: "issued";
+  snapshot: {
+    businessName: string; address: string; phone: string; email: string; taxId: string;
+    invoiceNumber: string | null; refundDate: string; reason: string;
+    settlementMethod: string; authorizedBy: string; items: PosRefundItem[];
+    subtotalPaise: Paise; discountPaise: Paise; taxPaise: Paise; totalPaise: Paise;
+  };
 }
 export interface PosPayment {
   id: string; orderId: string; method: "cash" | "upi" | "card";
   amountPaise: Paise; tenderedPaise: Paise | null; changePaise: Paise | null;
-  referenceNote: string; status: "recorded" | "refunded";
+  referenceNote: string; status: "recorded" | "partially_refunded" | "refunded";
 }
 export interface PosInvoice {
   id: string; workspaceId: string; orderId: string; invoiceNumber: string;
-  sequenceValue: number; issuedAt: string; status: "issued" | "credited";
+  sequenceValue: number; issuedAt: string; status: "issued" | "partially_credited" | "credited";
   snapshot: { businessName: string; address: string; taxId: string; receiptFooter: string; items: OrderItemSnapshot[]; subtotalPaise: Paise; discountPaise: Paise; taxPaise: Paise; totalPaise: Paise; paymentMethod: string };
 }
 export interface Supplier { id: string; workspaceId: string; name: string; phone: string; archivedAt: string | null; }
@@ -63,6 +99,7 @@ export interface PosState {
   orders: PosOrder[]; payments: PosPayment[]; invoices: PosInvoice[];
   suppliers: Supplier[]; held: HeldOrder[]; nextInvoiceSeq: number;
   inventoryAdjustments?: InventoryAdjustment[];
+  refunds?: PosRefund[]; creditNotes?: CreditNote[]; nextCreditNoteSeq?: number;
 }
 
 export interface CheckoutTotals {
@@ -193,6 +230,7 @@ export function checkout(
   }
   const settleAccount = ledger.accounts.find((a) => a.id === input.ledgerAccountId && a.workspaceId === input.workspaceId);
   if (!settleAccount || settleAccount.archivedAt) throw new Error("Settlement account not found in this workspace");
+  for (const item of totals.items) item.id = uid("oitem");
   const nextPos: PosState = JSON.parse(JSON.stringify(pos));
   const nextLedger: LedgerState = JSON.parse(JSON.stringify(ledger));
   const order: PosOrder = {
@@ -202,7 +240,7 @@ export function checkout(
     taxablePaise: totals.taxablePaise, taxPaise: totals.taxPaise, totalPaise: totals.totalPaise,
     idempotencyKey: input.idempotencyKey, createdBy: input.actorId,
     businessDate: input.businessDate, createdAt: new Date().toISOString(), refundReason: null,
-    refundBusinessDate: null, refundedPaise: 0, payloadHash: fingerprint,
+    refundBusinessDate: null, refundedPaise: 0, refundedDiscountPaise: 0, refundedTaxPaise: 0, payloadHash: fingerprint,
   };
   const seq = nextPos.nextInvoiceSeq;
   const invoice: PosInvoice = {
@@ -249,88 +287,435 @@ export function checkout(
   return { pos: nextPos, ledger: nextLedger, order, invoice, duplicate: false };
 }
 
-/** Owner-authorized refund: original invoice stays; order marked refunded, stock restored, ledger reversal posted. */
-export function refundOrder(
-  pos: PosState, ledger: LedgerState,
-  input: { orderId: string; reason: string; actorId: string; role: Role; businessDate: string; ledgerAccountId: string },
-): { pos: PosState; ledger: LedgerState } {
+// ---------- Directive 006: partial POS refunds & credit notes ----------
+/**
+ * Exact refund allocation from the ORIGINAL line snapshots (never current
+ * product prices). Cumulative method: for a line of quantity Q with snapshot
+ * components (subtotal S, allocated discount D, tax T), the cumulative
+ * refunded component after q units is round-half-up(component × q / Q) in
+ * BigInt; each refund posts cumulative-minus-previously-refunded. The final
+ * eligible refund (q = Q) therefore takes the exact remaining paise, so any
+ * sequence of partial refunds sums exactly to the line total, and cumulative
+ * discount/tax never exceed the original line's. SQL parity:
+ * pos_refund_partial in 20261218000100_pos_partial_refunds.sql.
+ */
+function cumulativeComponent(componentPaise: Paise, cumQty: number, totalQty: number): Paise {
+  assertPaise(componentPaise, "line component");
+  if (componentPaise < 0) throw new Error("Line component cannot be negative");
+  if (cumQty === totalQty) return componentPaise;
+  const num = BigInt(componentPaise) * BigInt(cumQty);
+  const den = BigInt(totalQty);
+  return Number((2n * num + den) / (2n * den)); // round half-up, exact
+}
+
+const refundItemKey = (orderItemId: string | null | undefined, productId: string) =>
+  orderItemId ? `item:${orderItemId}` : `product:${productId}`;
+
+export interface RefundLineCalc {
+  item: OrderItemSnapshot; quantity: number; restockedQuantity: number;
+  condition: RefundCondition; subtotalPaise: Paise; discountPaise: Paise;
+  taxPaise: Paise; totalPaise: Paise; remainingQuantityAfter: number;
+}
+export interface RefundCalc {
+  lines: RefundLineCalc[]; subtotalPaise: Paise; discountPaise: Paise;
+  taxPaise: Paise; totalPaise: Paise; previouslyRefundedPaise: Paise;
+  remainingAfterPaise: Paise; fullyRefundedAfter: boolean;
+}
+
+/** Prior posted refunds for an order, plus legacy full-refund compatibility. */
+export function priorRefundsFor(pos: PosState, orderId: string): PosRefund[] {
+  return (pos.refunds ?? []).filter((r) => r.orderId === orderId && r.status === "posted");
+}
+
+export function remainingRefundable(pos: PosState, order: PosOrder) {
+  const priors = priorRefundsFor(pos, order.id);
+  const legacyFull = order.status === "refunded" && priors.length === 0;
+  const perItem = order.items.map((item) => {
+    const key = refundItemKey(item.id, item.productId);
+    const refundedQty = legacyFull ? item.quantity : priors.reduce((s, r) =>
+      s + r.items.filter((i) => refundItemKey(i.orderItemId, i.productId) === key)
+        .reduce((a, i) => a + i.quantity, 0), 0);
+    const refundedPaise = legacyFull ? item.lineTotalPaise : priors.reduce((s, r) =>
+      s + r.items.filter((i) => refundItemKey(i.orderItemId, i.productId) === key)
+        .reduce((a, i) => a + i.totalPaise, 0), 0);
+    return { item, refundedQuantity: refundedQty,
+      remainingQuantity: item.quantity - refundedQty,
+      refundedPaise, remainingPaise: item.lineTotalPaise - refundedPaise };
+  });
+  const refundedPaise = legacyFull ? order.totalPaise
+    : priors.reduce((s, r) => s + r.totalPaise, 0);
+  return { perItem, refundedPaise, remainingPaise: order.totalPaise - refundedPaise,
+    refundCount: priors.length, legacyFull };
+}
+
+export function computePartialRefund(
+  order: PosOrder, priorRefunds: PosRefund[], selections: RefundSelection[],
+): RefundCalc {
+  if (!selections.length) throw new Error("Select at least one item to refund");
+  const priors = priorRefunds.filter((r) => r.orderId === order.id && r.status === "posted");
+  const legacyFull = order.status === "refunded" && priors.length === 0;
+  if (legacyFull) throw new Error("Order already refunded");
+  // Aggregate duplicate selections for the same line (ORB-002 parity).
+  const agg = new Map<string, { sel: RefundSelection; quantity: number; restockQuantity: number }>();
+  for (const sel of selections) {
+    if (!Number.isSafeInteger(sel.quantity) || sel.quantity <= 0) {
+      throw new Error("Refund quantity must be a positive integer");
+    }
+    const item = order.items.find((i) =>
+      (sel.orderItemId && i.id === sel.orderItemId) ||
+      (!sel.orderItemId && sel.productId && i.productId === sel.productId));
+    if (!item) throw new Error("Refund item does not belong to this order");
+    const restockQty = sel.restockQuantity ?? (sel.restock ? sel.quantity : 0);
+    if (!Number.isSafeInteger(restockQty) || restockQty < 0 || restockQty > sel.quantity) {
+      throw new Error("Restocked quantity must be between 0 and the refunded quantity");
+    }
+    const condition: RefundCondition = sel.condition ?? (restockQty > 0 ? "resellable" : "not_returned");
+    if (!["resellable", "damaged", "consumed", "not_returned"].includes(condition)) {
+      throw new Error("Invalid return condition");
+    }
+    if (restockQty > 0 && condition !== "resellable") {
+      throw new Error("Only resellable returns can be restocked");
+    }
+    const key = refundItemKey(item.id, item.productId);
+    const existing = agg.get(key);
+    if (existing) {
+      existing.quantity += sel.quantity;
+      existing.restockQuantity += restockQty;
+      if (existing.restockQuantity > existing.quantity) {
+        throw new Error("Restocked quantity exceeds refunded quantity");
+      }
+      // Mixed conditions: resellable wins only for the restocked portion;
+      // record the non-restocked condition if any unit is not restocked.
+      if (existing.restockQuantity < existing.quantity && condition !== "resellable") {
+        existing.sel = { ...existing.sel, condition };
+      }
+    } else {
+      agg.set(key, { sel: { ...sel, condition }, quantity: sel.quantity, restockQuantity: restockQty });
+    }
+  }
+  const lines: RefundLineCalc[] = [];
+  for (const { sel, quantity, restockQuantity } of agg.values()) {
+    const item = order.items.find((i) =>
+      (sel.orderItemId && i.id === sel.orderItemId) ||
+      (!sel.orderItemId && sel.productId && i.productId === sel.productId))!;
+    const key = refundItemKey(item.id, item.productId);
+    const priorItems = priors.flatMap((r) => r.items)
+      .filter((i) => refundItemKey(i.orderItemId, i.productId) === key);
+    const priorQty = priorItems.reduce((s, i) => s + i.quantity, 0);
+    const remainingQty = item.quantity - priorQty;
+    if (quantity > remainingQty) {
+      throw new Error(`Cannot refund ${quantity} × ${item.productName}: only ${remainingQty} refundable`);
+    }
+    const cumQty = priorQty + quantity;
+    const priorSub = priorItems.reduce((s, i) => s + i.subtotalPaise, 0);
+    const priorDisc = priorItems.reduce((s, i) => s + i.discountPaise, 0);
+    const priorTax = priorItems.reduce((s, i) => s + i.taxPaise, 0);
+    const subtotalPaise = cumulativeComponent(item.lineSubtotalPaise, cumQty, item.quantity) - priorSub;
+    const discountPaise = cumulativeComponent(item.discountAllocatedPaise, cumQty, item.quantity) - priorDisc;
+    const taxPaise = cumulativeComponent(item.taxPaise, cumQty, item.quantity) - priorTax;
+    const totalPaise = subtotalPaise - discountPaise + taxPaise;
+    if (subtotalPaise < 0 || discountPaise < 0 || taxPaise < 0 || totalPaise < 0) {
+      throw new Error("Refund allocation would be negative — data integrity error");
+    }
+    lines.push({ item, quantity, restockedQuantity: restockQuantity,
+      condition: sel.condition ?? "not_returned",
+      subtotalPaise, discountPaise, taxPaise, totalPaise,
+      remainingQuantityAfter: remainingQty - quantity });
+  }
+  const subtotalPaise = add(...lines.map((l) => l.subtotalPaise));
+  const discountPaise = add(...lines.map((l) => l.discountPaise));
+  const taxPaise = add(...lines.map((l) => l.taxPaise));
+  const totalPaise = add(...lines.map((l) => l.totalPaise));
+  const previouslyRefundedPaise = priors.reduce((s, r) => s + r.totalPaise, 0);
+  const remainingAfterPaise = order.totalPaise - previouslyRefundedPaise - totalPaise;
+  if (remainingAfterPaise < 0) throw new Error("Refund exceeds the remaining refundable amount");
+  const fullyRefundedAfter = order.items.every((item) => {
+    const key = refundItemKey(item.id, item.productId);
+    const line = lines.find((l) => refundItemKey(l.item.id, l.item.productId) === key);
+    if (line) return line.remainingQuantityAfter === 0;
+    const priorQty = priors.flatMap((r) => r.items)
+      .filter((i) => refundItemKey(i.orderItemId, i.productId) === key)
+      .reduce((s, i) => s + i.quantity, 0);
+    return priorQty === item.quantity;
+  });
+  if (fullyRefundedAfter && remainingAfterPaise !== 0) {
+    throw new Error("Final refund does not reconcile to the invoice total — data integrity error");
+  }
+  return { lines, subtotalPaise, discountPaise, taxPaise, totalPaise,
+    previouslyRefundedPaise, remainingAfterPaise, fullyRefundedAfter };
+}
+
+export interface PartialRefundInput {
+  orderId: string; selections: RefundSelection[]; reason: string;
+  actorId: string; role: Role; businessDate: string; ledgerAccountId: string;
+  settlementMethod?: "cash" | "upi" | "card" | "bank"; idempotencyKey: string;
+}
+
+/**
+ * Atomic partial/full refund: refund header + items + credit note + ledger
+ * sale_refund entry (refund date) + optional restock + audit, or nothing.
+ * Default NO restock (Directive 006 §7); restock only resellable-confirmed
+ * units. Original invoice snapshot is never modified. Idempotent by key:
+ * exact replay returns the existing refund (Test D), same key with a
+ * different payload is rejected (Test E). SQL parity: pos_refund_partial.
+ */
+export function refundPartial(
+  pos: PosState, ledger: LedgerState, input: PartialRefundInput,
+): { pos: PosState; ledger: LedgerState; refund: PosRefund; creditNote: CreditNote; duplicate: boolean } {
   if (input.role === "cashier") throw new Error("Cashiers cannot refund — owner/admin/manager only");
   if (!input.reason.trim()) throw new Error("Refund reason is required");
+  if (!input.idempotencyKey?.trim()) throw new Error("Idempotency key is required");
   assertValidDate(input.businessDate, "refund date");
   const order = pos.orders.find((o) => o.id === input.orderId);
   if (!order) throw new Error("Order not found");
+  const fingerprint = payloadFingerprint("pos_refund_partial", {
+    orderId: input.orderId, reason: input.reason.trim(), actorId: input.actorId,
+    businessDate: input.businessDate, ledgerAccountId: input.ledgerAccountId,
+    settlementMethod: input.settlementMethod ?? null,
+    selections: [...input.selections]
+      .map((s) => ({ orderItemId: s.orderItemId ?? null, productId: s.productId ?? null,
+        quantity: s.quantity, restockQuantity: s.restockQuantity ?? (s.restock ? s.quantity : 0),
+        condition: s.condition ?? null }))
+      .sort((a, b) => `${a.orderItemId}|${a.productId}`.localeCompare(`${b.orderItemId}|${b.productId}`)),
+  });
+  const existing = (pos.refunds ?? []).find(
+    (r) => r.workspaceId === order.workspaceId && r.idempotencyKey === input.idempotencyKey);
+  if (existing) {
+    if (existing.payloadHash !== fingerprint) {
+      throw new Error("Idempotency key reused with a different payload");
+    }
+    const cn = (pos.creditNotes ?? []).find((c) => c.id === existing.creditNoteId);
+    if (!cn) throw new Error("Duplicate refund without credit note — data integrity error");
+    return { pos, ledger, refund: existing, creditNote: cn, duplicate: true };
+  }
   assertWorkspaceWritable(ledger, order.workspaceId);
   if (order.status === "refunded") throw new Error("Order already refunded");
   if (input.businessDate < order.businessDate) throw new Error("Refund date cannot be before the sale date");
   const settle = ledger.accounts.find((a) => a.id === input.ledgerAccountId && a.workspaceId === order.workspaceId);
-  if (!settle || settle.archivedAt) throw new Error("Refund account not found in the order workspace");
+  if (!settle || settle.archivedAt || settle.kind !== "asset") {
+    throw new Error("Refund account must be an active asset account in the order workspace");
+  }
+  const calc = computePartialRefund(order, priorRefundsFor(pos, order.id), input.selections);
   const nextPos: PosState = JSON.parse(JSON.stringify(pos));
   const nextLedger: LedgerState = JSON.parse(JSON.stringify(ledger));
   const o = nextPos.orders.find((x) => x.id === input.orderId)!;
-  o.status = "refunded"; o.refundReason = input.reason;
-  o.refundBusinessDate = input.businessDate; o.refundedPaise = o.totalPaise; // ORB-007: original businessDate preserved
   const inv = nextPos.invoices.find((i) => i.orderId === o.id);
-  if (inv) inv.status = "credited";
   const pay = nextPos.payments.find((p) => p.orderId === o.id);
-  if (pay) pay.status = "refunded";
-  for (const item of o.items) {
-    const p = nextPos.products.find((x) => x.id === item.productId);
-    if (p && p.stockQty !== null) p.stockQty += item.quantity;
+  const settlementMethod = input.settlementMethod ?? pay?.method ?? "cash";
+  const seq = nextPos.nextCreditNoteSeq ?? ((nextPos.creditNotes ?? []).length + 1);
+  const creditNoteNumber = `CN-${String(seq).padStart(6, "0")}`;
+  nextPos.nextCreditNoteSeq = seq + 1;
+  const refundId = uid("ref");
+  const creditNoteId = uid("cn");
+  const items: PosRefundItem[] = calc.lines.map((l) => ({
+    id: uid("refitem"), refundId, orderItemId: l.item.id ?? null,
+    productId: l.item.productId, productName: l.item.productName,
+    quantity: l.quantity, restockedQuantity: l.restockedQuantity,
+    condition: l.condition, unitPricePaise: l.item.unitPricePaise,
+    subtotalPaise: l.subtotalPaise, discountPaise: l.discountPaise,
+    taxBps: l.item.taxBps, taxPaise: l.taxPaise, totalPaise: l.totalPaise,
+    inventoryAdjustmentId: null,
+  }));
+  // Restock only confirmed resellable units; record inventory movement.
+  nextPos.inventoryAdjustments = nextPos.inventoryAdjustments ?? [];
+  for (const ri of items) {
+    if (ri.restockedQuantity <= 0) continue;
+    const p = nextPos.products.find((x) => x.id === ri.productId);
+    if (p && p.stockQty !== null) {
+      p.stockQty += ri.restockedQuantity;
+      const adj: InventoryAdjustment = {
+        id: uid("adj"), workspaceId: o.workspaceId, productId: ri.productId,
+        deltaQty: ri.restockedQuantity, resultingQty: p.stockQty,
+        reason: `Refund ${creditNoteNumber} restock (resellable): ${input.reason.trim()}`,
+        actorId: input.actorId,
+        idempotencyKey: `${input.idempotencyKey}:restock:${ri.productId}`,
+        createdAt: new Date().toISOString(),
+      };
+      nextPos.inventoryAdjustments.push(adj);
+      ri.inventoryAdjustmentId = adj.id;
+    }
   }
   const saleTxn = nextLedger.transactions.find((t) => t.idempotencyKey === `sale:${o.idempotencyKey}`);
-  // ORB-007: refund is its own dated ledger event; the original sale stays
-  // posted on its sale date so historical reports are never restated.
   const txn: Transaction = {
     id: uid("txn"), workspaceId: o.workspaceId, type: "sale_refund", categoryId: null,
-    occurredOn: input.businessDate, description: `Refund ${inv?.invoiceNumber ?? o.id}`,
-    notes: input.reason, status: "posted", reversalOfId: null,
-    refundOfId: saleTxn?.id ?? null, transferGroupId: null, idempotencyKey: `refund:${o.id}`,
-    createdBy: input.actorId, createdAt: new Date().toISOString(),
+    occurredOn: input.businessDate,
+    description: `Refund ${creditNoteNumber} for ${inv?.invoiceNumber ?? o.id}`,
+    notes: input.reason.trim(), status: "posted", reversalOfId: null,
+    refundOfId: saleTxn?.id ?? null, transferGroupId: null,
+    idempotencyKey: `refund:${refundId}`, createdBy: input.actorId,
+    createdAt: new Date().toISOString(),
   };
   nextLedger.transactions.push(txn);
-  if (o.totalPaise !== 0) {
-    nextLedger.entries.push({ id: uid("ent"), transactionId: txn.id, accountId: input.ledgerAccountId, amountPaise: -o.totalPaise });
+  if (calc.totalPaise !== 0) {
+    nextLedger.entries.push({ id: uid("ent"), transactionId: txn.id,
+      accountId: input.ledgerAccountId, amountPaise: -calc.totalPaise });
   }
+  const refund: PosRefund = {
+    id: refundId, workspaceId: o.workspaceId, orderId: o.id,
+    invoiceNumber: inv?.invoiceNumber ?? null, creditNoteId, creditNoteNumber,
+    businessDate: input.businessDate, reason: input.reason.trim(),
+    authorizedBy: input.actorId, settlementMethod,
+    settlementAccountId: input.ledgerAccountId,
+    subtotalPaise: calc.subtotalPaise, discountPaise: calc.discountPaise,
+    taxPaise: calc.taxPaise, totalPaise: calc.totalPaise,
+    remainingAfterPaise: calc.remainingAfterPaise,
+    ledgerTransactionId: txn.id, idempotencyKey: input.idempotencyKey,
+    payloadHash: fingerprint, status: "posted",
+    createdAt: new Date().toISOString(), items,
+  };
+  const creditNote: CreditNote = {
+    id: creditNoteId, workspaceId: o.workspaceId, refundId, orderId: o.id,
+    creditNoteNumber, series: "CN", periodKey: "", sequenceValue: seq,
+    issuedAt: new Date().toISOString(), status: "issued",
+    snapshot: {
+      businessName: nextPos.profile.name, address: nextPos.profile.address,
+      phone: nextPos.profile.phone, email: nextPos.profile.email,
+      taxId: nextPos.profile.taxId, invoiceNumber: inv?.invoiceNumber ?? null,
+      refundDate: input.businessDate, reason: input.reason.trim(),
+      settlementMethod, authorizedBy: input.actorId, items,
+      subtotalPaise: calc.subtotalPaise, discountPaise: calc.discountPaise,
+      taxPaise: calc.taxPaise, totalPaise: calc.totalPaise,
+    },
+  };
+  nextPos.refunds = [...(nextPos.refunds ?? []), refund];
+  nextPos.creditNotes = [...(nextPos.creditNotes ?? []), creditNote];
+  o.refundedPaise = calc.previouslyRefundedPaise + calc.totalPaise;
+  o.refundedDiscountPaise = (o.refundedDiscountPaise ?? 0) + calc.discountPaise;
+  o.refundedTaxPaise = (o.refundedTaxPaise ?? 0) + calc.taxPaise;
+  o.refundReason = input.reason.trim();
+  o.refundBusinessDate = input.businessDate;
+  o.status = calc.fullyRefundedAfter ? "refunded" : "partially_refunded";
+  if (inv) inv.status = calc.fullyRefundedAfter ? "credited" : "partially_credited";
+  if (pay) pay.status = calc.fullyRefundedAfter ? "refunded" : "partially_refunded";
   nextLedger.audit.push({
     id: uid("aud"), workspaceId: o.workspaceId, actorId: input.actorId,
-    action: "pos.refund", entityType: "order", entityId: o.id,
-    detail: `${inv?.invoiceNumber ?? o.id}: ${input.reason}`, createdAt: new Date().toISOString(),
+    action: "pos.refund_partial", entityType: "pos_refund", entityId: refundId,
+    detail: `${creditNoteNumber} ${inv?.invoiceNumber ?? o.id} ${calc.totalPaise} paise: ${input.reason.trim()}`,
+    createdAt: new Date().toISOString(),
   });
-  return { pos: nextPos, ledger: nextLedger };
+  return { pos: nextPos, ledger: nextLedger, refund, creditNote, duplicate: false };
 }
 
 /**
- * Daily sales with period integrity (ORB-007): gross sales stay on the sale
- * date even if later refunded; refunds are negative on the refund date.
- * netPaise reconciles with the ledger sale/sale_refund entries for the day.
+ * Full-order refund (compatibility wrapper): refunds every remaining unit.
+ * Directive 006 §7: NO restock by default even for full refunds — pass
+ * restock:true only when every returned unit is confirmed resellable.
+ */
+export function refundOrder(
+  pos: PosState, ledger: LedgerState,
+  input: { orderId: string; reason: string; actorId: string; role: Role; businessDate: string;
+    ledgerAccountId: string; restock?: boolean;
+    settlementMethod?: "cash" | "upi" | "card" | "bank"; idempotencyKey?: string },
+): { pos: PosState; ledger: LedgerState; refund: PosRefund; creditNote: CreditNote; duplicate: boolean } {
+  const order = pos.orders.find((o) => o.id === input.orderId);
+  if (!order) throw new Error("Order not found");
+  const { perItem } = remainingRefundable(pos, order);
+  const selections: RefundSelection[] = perItem
+    .filter((x) => x.remainingQuantity > 0)
+    .map((x) => ({ orderItemId: x.item.id, productId: x.item.productId,
+      quantity: x.remainingQuantity,
+      restockQuantity: input.restock ? x.remainingQuantity : 0,
+      condition: input.restock ? "resellable" as const : "not_returned" as const }));
+  if (!selections.length) throw new Error("Order already refunded");
+  return refundPartial(pos, ledger, { ...input, selections,
+    idempotencyKey: input.idempotencyKey ?? `refund-full:${input.orderId}:${order.refundedPaise ?? 0}` });
+}
+
+/**
+ * Daily sales with period integrity (ORB-007 + Directive 006): gross sales
+ * stay on the sale date; each refund (full or partial) is negative on its
+ * refund date, by its settlement method, with its own tax/discount portion.
+ * Legacy full refunds without refund records count once from the order row.
+ * netPaise reconciles with ledger sale/sale_refund entries for the day.
  */
 export function dailySales(pos: PosState, workspaceId: string, date: string) {
   const sold = pos.orders.filter((o) => o.workspaceId === workspaceId && o.businessDate === date);
-  const refunded = pos.orders.filter(
-    (o) => o.workspaceId === workspaceId && o.status === "refunded" && o.refundBusinessDate === date);
-  const byMethod = { cash: 0, upi: 0, card: 0 } as Record<string, Paise>;
+  const refundEvents = (pos.refunds ?? []).filter(
+    (r) => r.workspaceId === workspaceId && r.businessDate === date && r.status === "posted");
+  const ordersWithRefunds = new Set((pos.refunds ?? []).map((r) => r.orderId));
+  const legacyRefunded = pos.orders.filter(
+    (o) => o.workspaceId === workspaceId && o.status === "refunded"
+      && o.refundBusinessDate === date && !ordersWithRefunds.has(o.id));
+  const byMethod = { cash: 0, upi: 0, card: 0, bank: 0 } as Record<string, Paise>;
   for (const o of sold) {
     const pay = pos.payments.find((p) => p.orderId === o.id);
     if (pay) byMethod[pay.method] += pay.amountPaise;
   }
-  for (const o of refunded) {
+  for (const r of refundEvents) byMethod[r.settlementMethod] -= r.totalPaise;
+  for (const o of legacyRefunded) {
     const pay = pos.payments.find((p) => p.orderId === o.id);
     if (pay) byMethod[pay.method] -= o.refundedPaise ?? o.totalPaise;
   }
   const grossPaise = add(...sold.map((o) => assertPaise(o.totalPaise, "order total")));
-  const refundsPaise = add(...refunded.map((o) => assertPaise(o.refundedPaise ?? o.totalPaise, "refunded amount")));
+  const refundsPaise = add(
+    ...refundEvents.map((r) => assertPaise(r.totalPaise, "refund total")),
+    ...legacyRefunded.map((o) => assertPaise(o.refundedPaise ?? o.totalPaise, "refunded amount")));
   return {
     orderCount: sold.length,
-    refundCount: refunded.length,
+    refundCount: refundEvents.length + legacyRefunded.length,
     grossPaise,
     refundsPaise,
     netPaise: grossPaise - refundsPaise,
     taxPaise: sold.reduce((s, o) => s + o.taxPaise, 0)
-      - refunded.reduce((s, o) => s + o.taxPaise, 0),
+      - refundEvents.reduce((s, r) => s + r.taxPaise, 0)
+      - legacyRefunded.reduce((s, o) => s + o.taxPaise, 0),
     discountPaise: sold.reduce((s, o) => s + o.discountPaise, 0)
-      - refunded.reduce((s, o) => s + o.discountPaise, 0),
+      - refundEvents.reduce((s, r) => s + r.discountPaise, 0)
+      - legacyRefunded.reduce((s, o) => s + o.discountPaise, 0),
     byMethod,
   };
+}
+
+/** Period sales/refund report (daily/monthly/custom): sums dailySales. */
+export function posSalesReport(pos: PosState, workspaceId: string, fromDate: string, toDate: string) {
+  assertValidDate(fromDate, "report from date"); assertValidDate(toDate, "report to date");
+  if (fromDate > toDate) throw new Error("Report from date is after to date");
+  const dates = new Set<string>();
+  for (const o of pos.orders) {
+    if (o.workspaceId === workspaceId && o.businessDate >= fromDate && o.businessDate <= toDate) dates.add(o.businessDate);
+    if (o.workspaceId === workspaceId && o.refundBusinessDate
+      && o.refundBusinessDate >= fromDate && o.refundBusinessDate <= toDate) dates.add(o.refundBusinessDate);
+  }
+  for (const r of pos.refunds ?? []) {
+    if (r.workspaceId === workspaceId && r.businessDate >= fromDate && r.businessDate <= toDate) dates.add(r.businessDate);
+  }
+  const byMethod = { cash: 0, upi: 0, card: 0, bank: 0 } as Record<string, Paise>;
+  let orderCount = 0, refundCount = 0, grossPaise = 0, refundsPaise = 0, taxPaise = 0, discountPaise = 0;
+  for (const d of [...dates].sort()) {
+    const s = dailySales(pos, workspaceId, d);
+    orderCount += s.orderCount; refundCount += s.refundCount;
+    grossPaise += s.grossPaise; refundsPaise += s.refundsPaise;
+    taxPaise += s.taxPaise; discountPaise += s.discountPaise;
+    for (const k of Object.keys(byMethod)) byMethod[k] += s.byMethod[k] ?? 0;
+  }
+  return { fromDate, toDate, orderCount, refundCount, grossPaise, refundsPaise,
+    netPaise: grossPaise - refundsPaise, taxPaise, discountPaise, byMethod };
+}
+
+/** Tax summary by rate: sale tax on sale date minus refund tax on refund date. */
+export function posTaxSummary(pos: PosState, workspaceId: string, fromDate: string, toDate: string) {
+  const byRate = new Map<number, { taxBps: number; grossTaxPaise: Paise; refundTaxPaise: Paise; netTaxPaise: Paise }>();
+  const row = (bps: number) => {
+    let r = byRate.get(bps);
+    if (!r) { r = { taxBps: bps, grossTaxPaise: 0, refundTaxPaise: 0, netTaxPaise: 0 }; byRate.set(bps, r); }
+    return r;
+  };
+  for (const o of pos.orders) {
+    if (o.workspaceId !== workspaceId || o.businessDate < fromDate || o.businessDate > toDate) continue;
+    for (const i of o.items) row(i.taxBps).grossTaxPaise += i.taxPaise;
+  }
+  const ordersWithRefunds = new Set((pos.refunds ?? []).map((r) => r.orderId));
+  for (const r of pos.refunds ?? []) {
+    if (r.workspaceId !== workspaceId || r.businessDate < fromDate || r.businessDate > toDate) continue;
+    for (const i of r.items) row(i.taxBps).refundTaxPaise += i.taxPaise;
+  }
+  for (const o of pos.orders) {
+    if (o.workspaceId !== workspaceId || o.status !== "refunded" || ordersWithRefunds.has(o.id)
+      || !o.refundBusinessDate || o.refundBusinessDate < fromDate || o.refundBusinessDate > toDate) continue;
+    for (const i of o.items) row(i.taxBps).refundTaxPaise += i.taxPaise;
+  }
+  for (const r of byRate.values()) r.netTaxPaise = r.grossTaxPaise - r.refundTaxPaise;
+  return [...byRate.values()].sort((a, b) => a.taxBps - b.taxBps);
 }
 
 // ---------- Orbis One: owner transfers ----------

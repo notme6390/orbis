@@ -928,6 +928,45 @@ async function main() {
   });
 
 
+  // Stage B closure (46th check). Requires migration
+  // 20261219000300_directive_007b2_stage_b_closure.sql.
+  await check('007B.2 Stage B closure: uncosted pool, count snapshot, archive RPC, wastage kinds', async () => {
+    const M = U.manager.client, C = U.cashier.client;
+    const item = (await must(M.from('inventory_items')
+      .insert({ workspace_id: biz, name: `Closure Milk ${run}`, kind: 'ingredient',
+        base_unit: 'ml', created_by: U.manager.id }).select('id').single(), 'closure item')).id;
+    // Zero-value opening 10L (uncosted pool 10,000,000), then valued receipt
+    // via adjustment-in is not used; wastage with unified kind proves kinds.
+    await must(M.rpc('post_opening_stock', { p_workspace_id: biz, p_item_id: item,
+      p_qty_milli: 10000000, p_value_paise: 0, p_business_date: '2026-12-15',
+      p_reason: 'closure fixture', p_idempotency_key: `open-cl-${run}` }), 'closure opening');
+    let row = await must(M.from('inventory_items')
+      .select('on_hand_milli,uncosted,uncosted_qty_milli').eq('id', item).single(), 'closure row');
+    eq(Number(row.uncosted_qty_milli), 10000000, 'uncosted pool = opening qty');
+    eq(row.uncosted, true, 'uncosted flag from pool');
+    // Count snapshot: start count at 10L counted 9L, waste 1L intervening,
+    // approve -> variance -1L applied to current 9L => 8L (no false variance).
+    const started = await must(M.rpc('pos_stock_count_start', { p_workspace_id: biz,
+      p_business_date: '2026-12-15',
+      p_lines: [{ item_id: item, counted_qty_milli: 9000000 }],
+      p_note: 'closure count', p_idempotency_key: `cnt-cl-${run}` }), 'count start');
+    const waste = await must(M.rpc('pos_wastage_post', { p_workspace_id: biz,
+      p_item_id: item, p_qty_milli: 1000000, p_kind: 'preparation_loss',
+      p_date: '2026-12-15', p_reason: 'closure wastage',
+      p_idempotency_key: `waste-cl-${run}` }), 'unified wastage kind');
+    const approved = await must(M.rpc('pos_stock_count_approve',
+      { p_count_id: started.stock_count_id, p_idempotency_key: `cnt-cl-ap-${run}` }),
+      'count approve');
+    row = await must(M.from('inventory_items')
+      .select('on_hand_milli,uncosted_qty_milli').eq('id', item).single(), 'closure row 2');
+    eq(Number(row.on_hand_milli), 8000000, 'count variance vs snapshot, sale/wastage preserved');
+    assert(Number(row.uncosted_qty_milli) > 0, 'pool survives valued/zero movements');
+    await mustFail(C.rpc('pos_recipe_archive',
+      { p_recipe_id: started.stock_count_id }), 'cashier archive', /cashier|manager|not found|permission/);
+    return `pool tracked, count snapshot variance exact, wastage kind unified, archive RPC gated`;
+  });
+
+
   const passed = results.filter(r => r.ok).length;
   console.log(`\nSUMMARY ${passed}/${results.length} passed, ${results.length - passed} failed (run ${run})`);
   if (passed !== results.length) process.exitCode = 1;

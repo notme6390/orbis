@@ -88,7 +88,12 @@ export function assertTimezone(timezone: string): string {
 /** Business date (YYYY-MM-DD) of an instant in the given timezone. */
 export function dateInTimezone(timezone: string = DEFAULT_TIMEZONE, at: Date = new Date()): string {
   assertTimezone(timezone);
-  return new Intl.DateTimeFormat("en-CA", { timeZone: timezone }).format(at);
+  // formatToParts: en-CA ordering/separators vary by runtime, YYYY-MM-DD must not.
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit",
+  }).formatToParts(at);
+  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+  return `${get("year")}-${get("month")}-${get("day")}`;
 }
 export const todayInTimezone = dateInTimezone;
 export const todayIST = (): string => dateInTimezone(DEFAULT_TIMEZONE);
@@ -99,8 +104,14 @@ export const currentMonthIST = (): string => currentMonthInTimezone(DEFAULT_TIME
 /** Last `count` business dates ending today in `timezone`, oldest first. */
 export function lastBusinessDates(count: number, timezone: string = DEFAULT_TIMEZONE, at: Date = new Date()): string[] {
   if (!Number.isSafeInteger(count) || count <= 0) throw new Error("count must be a positive integer");
+  // Calendar arithmetic on the timezone-local date: subtracting fixed 24h
+  // spans duplicates/skips a date across DST transitions, splitting or
+  // merging daily report buckets.
+  const [y, m, d] = dateInTimezone(timezone, at).split("-").map(Number);
   const out: string[] = [];
-  for (let i = count - 1; i >= 0; i--) out.push(dateInTimezone(timezone, new Date(at.getTime() - i * 86400000)));
+  for (let i = count - 1; i >= 0; i--) {
+    out.push(new Date(Date.UTC(y, m - 1, d - i)).toISOString().slice(0, 10));
+  }
   return out;
 }
 export function assertValidDate(date: string, label = "date"): string {

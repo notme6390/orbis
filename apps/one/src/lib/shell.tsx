@@ -1,6 +1,6 @@
 "use client";
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { OrbitLogo } from "@orbis/ui";
+import { OrbitLogo, logError } from "@orbis/ui";
 import { supabaseBrowserClient, isSupabaseConfigured } from "@orbis/db";
 import { Moon, Sun, LogOut, WifiOff } from "lucide-react";
 
@@ -236,7 +236,7 @@ export function AuthGate(props: { appName: string; children: (user: { id: string
         const { error } = await sb.auth.signInWithPassword({ email, password });
         if (error) throw error;
       }
-    } catch (err) { setMsg(err instanceof Error ? err.message : "Something went wrong"); }
+    } catch (err) { logError("action", err); setMsg(err instanceof Error ? err.message : "Something went wrong"); }
     finally { setBusy(false); }
   };
 

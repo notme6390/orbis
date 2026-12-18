@@ -16,7 +16,8 @@ import {
   theoreticalRecipeCost, estimatedRecipeMargin,
   postWastage, wastageReport, startStockCount, approveStockCount,
   migrateProductStockToInventory, createPurchaseOrder, setPurchaseOrderStatus,
-  postSupplierReturn, WASTAGE_KINDS,
+  postSupplierReturn, WASTAGE_KINDS, profitabilityReport, profitabilityCsv,
+  inventoryAnalytics, supplierAgeingCsv, periodRange, recordStockCountObservation,
   type BaseUnit, type InventoryKind, type CostingMode, type WastageKind,
   type Recipe, type StockMovementType, type PurchaseOrderStatus,
   type CartLine, type PosInvoice, type PosOrder, type CreditNote,
@@ -1368,6 +1369,7 @@ function Reports({ state, ws }: { state: PosAppState; ws: string }) {
           </ul>)}
         <button className="btn-ghost mt-2" onClick={exportRefundsCsv}>Export refunds CSV</button>
       </Card>
+      <ProfitabilityCard state={state} ws={ws} />
       <Card>
         <h2 className="mb-2 font-semibold">Export</h2>
         <button className="btn" onClick={exportCsv}>Export orders CSV</button>
@@ -1375,6 +1377,90 @@ function Reports({ state, ws }: { state: PosAppState; ws: string }) {
       </Card>
     </div>
   );
+}
+
+function ProfitabilityCard({ state, ws }: { state: PosAppState; ws: string }) {
+  const [kind, setKind] = useState<"daily" | "weekly" | "monthly" | "custom">("monthly");
+  const today = dateInTimezone(state.pos.profile.timezone);
+  const [from, setFrom] = useState(`${today.slice(0, 7)}-01`);
+  const [to, setTo] = useState(today);
+  const [remote, setRemote] = useState<Record<string, unknown> | null>(null);
+  const range = kind === "custom" ? { fromDate: from, toDate: to } : periodRange(kind, today);
+  useEffect(() => {
+    if (!SUPABASE_MODE || state.role === "cashier") return;
+    let live = true;
+    db.rpcProfitabilityReport(ws, range.fromDate, range.toDate)
+      .then((r) => { if (live) setRemote(r); }).catch(() => { if (live) setRemote(null); });
+    return () => { live = false; };
+  }, [ws, range.fromDate, range.toDate, state.role]);
+  if (state.role === "cashier") return (
+    <Card><h2 className="mb-2 font-semibold">Profitability</h2>
+      <p className="text-sm text-slate-500">Cashiers cannot access costs, margins or profitability.</p></Card>);
+  const role = state.role as Role;
+  const report = SUPABASE_MODE ? null : profitabilityReport(state.pos,
+    { workspaceId: ws, fromDate: range.fromDate, toDate: range.toDate, role });
+  const analytics = SUPABASE_MODE ? null : inventoryAnalytics(state.pos,
+    { workspaceId: ws, fromDate: range.fromDate, toDate: range.toDate, role });
+  const t = report?.total;
+  const num = (k: string) => Number(remote?.[k] ?? 0);
+  return (
+    <Card>
+      <h2 className="mb-2 font-semibold">Profitability (Stage C)</h2>
+      <p className="mb-3 text-xs text-slate-500">Fully-costed profit uses fully-costed revenue and
+        COGS only. Partially/uncosted revenue is separate — unknown cost is never zero.
+        Management reporting only, not statutory/GST.</p>
+      <div className="mb-3 flex flex-wrap gap-2">
+        {(["daily", "weekly", "monthly", "custom"] as const).map((k) => (
+          <button key={k} className={kind === k ? "btn" : "btn-ghost"} onClick={() => setKind(k)}>{k}</button>))}
+        {kind === "custom" && (<>
+          <input type="date" aria-label="From date" value={from} onChange={(e) => setFrom(e.target.value)} />
+          <input type="date" aria-label="To date" value={to} onChange={(e) => setTo(e.target.value)} /></>)}
+        <span className="self-center text-xs text-slate-500">{range.fromDate} → {range.toDate} ({state.pos.profile.timezone})</span>
+      </div>
+      {SUPABASE_MODE ? (remote ? (
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <Stat label="Net revenue (ex-tax)" value={formatINR(num("total_net_revenue_paise"))} />
+          <Stat label="Fully-costed net revenue" value={formatINR(num("fully_costed_net_revenue_paise"))} />
+          <Stat label="Known COGS" value={formatINR(num("known_cogs_paise"))} />
+          <Stat label="Fully-costed gross profit" value={formatINR(num("fully_costed_gross_profit_paise"))}
+            sub={`Completeness: ${String(remote.completeness ?? "")}`} />
+        </div>) : <p className="text-sm text-slate-500">Loading profitability… (requires Stage C migration)</p>
+      ) : t && (
+        <>
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+            <Stat label="Net revenue (ex-tax)" value={formatINR(t.totalNetRevenuePaise)} />
+            <Stat label="Fully-costed net revenue" value={formatINR(t.fullyCostedNetRevenuePaise)}
+              sub={`Partial ${formatINR(t.partiallyCostedNetRevenuePaise)} · Uncosted ${formatINR(t.uncostedNetRevenuePaise)}`} />
+            <Stat label="Known COGS" value={formatINR(t.knownCogsPaise)} />
+            <Stat label="Fully-costed gross profit" value={formatINR(t.fullyCostedGrossProfitPaise)}
+              sub={t.fullyCostedGrossMarginBps === null ? "Margin N/A" : `Margin ${(t.fullyCostedGrossMarginBps / 100).toFixed(1)}% · ${t.completeness}`} />
+          </div>
+          {report!.warnings.map((w) => <p key={w} className="mt-2 text-xs text-amber-600">{w}</p>)}
+          {report!.byProduct.length > 0 && (
+            <table className="mt-3 w-full text-sm"><thead><tr className="text-left text-slate-500">
+              <th className="py-1">Product</th><th>Qty</th><th>Net revenue</th><th>Known COGS</th><th>Margin</th></tr></thead>
+              <tbody>{report!.byProduct.map((r) => (
+                <tr key={r.key} className="border-t border-slate-100 dark:border-slate-800">
+                  <td className="py-1">{r.name}</td><td>{r.qtySold}</td>
+                  <td>{formatINR(r.totalNetRevenuePaise)}</td><td>{formatINR(r.knownCogsPaise)}</td>
+                  <td>{r.fullyCostedGrossMarginBps === null ? "N/A" : `${(r.fullyCostedGrossMarginBps / 100).toFixed(1)}%`}</td></tr>))}
+              </tbody></table>)}
+          {analytics && <p className="mt-2 text-xs text-slate-500">
+            Inventory known value {formatINR(analytics.valuation.totalKnownValuePaise)} ·
+            Turnover {analytics.turnover === null ? "N/A" : analytics.turnover} ({analytics.turnoverBasis}) ·
+            Wastage {formatINR(analytics.wastage.totalKnownCostPaise)} ·
+            Reorder suggestions {analytics.reorderSuggestions.length} (advisory only)</p>}
+          <div className="mt-3 flex gap-2">
+            <button className="btn-ghost" onClick={() =>
+              download("orbis-profitability.csv", profitabilityCsv(report!, role), "text/csv")}>
+              Export profitability CSV</button>
+            <button className="btn-ghost" onClick={() =>
+              download("orbis-supplier-ageing.csv",
+                supplierAgeingCsv(state.pos, { workspaceId: ws, asOf: range.toDate, role }), "text/csv")}>
+              Export supplier ageing CSV</button>
+          </div>
+        </>)}
+    </Card>);
 }
 
 function Settings({ state, ws, user, apply, run, setLocal }: { state: PosAppState; ws: string; user: { id: string; email: string }; apply: (s: PosAppState) => void;
@@ -1533,14 +1619,14 @@ function Customers({ state, ws, user, apply, run }: Ctx & { user: { id: string }
 
 function Inventory({ state, ws, user, apply, run }: Ctx & { user: { id: string } }) {
   const [form, setForm] = useState({ name: "", kind: "ingredient", baseUnit: "ml", reorder: "" });
-  const [receipt, setReceipt] = useState({ itemId: "", supplierId: "", qty: "", unit: "l", price: "", invoiceRef: "" });
+  const [receipt, setReceipt] = useState({ supplierId: "", invoiceRef: "", lines: [{ itemId: "", qty: "", unit: "l", price: "" }] });
   const [cutoverResult, setCutoverResult] = useState("");
   const [recipeForm, setRecipeForm] = useState({ productId: "", yieldQty: "1",
     lines: [{ itemId: "", qty: "" }] as { itemId: string; qty: string }[] });
   const [waste, setWaste] = useState({ itemId: "", qty: "", kind: "spoilage" as WastageKind, reason: "" });
   const [count, setCount] = useState({ itemId: "", qty: "", reason: "", addedValue: "" });
-  const [po, setPo] = useState({ supplierId: "", itemId: "", qty: "", unit: "l", price: "", send: true });
-  const [poReceive, setPoReceive] = useState({ poId: "", qty: "", price: "" });
+  const [po, setPo] = useState({ supplierId: "", send: true, lines: [{ itemId: "", qty: "", unit: "l", price: "" }] });
+  const [poReceive, setPoReceive] = useState({ poId: "", qtys: {} as Record<string, string>, price: "" });
   const [sret, setSret] = useState({ supplierId: "", receiptId: "", itemId: "", qty: "", reason: "" });
   if (state.role === "cashier") return <EmptyState title="Cashiers cannot access inventory costs" />;
   const role = state.role as Role;
@@ -1582,24 +1668,27 @@ function Inventory({ state, ws, user, apply, run }: Ctx & { user: { id: string }
     setForm({ name: "", kind: "ingredient", baseUnit: "ml", reorder: "" });
   }, "Inventory item added.");
   const receive = () => void run(async () => {
-    const line = { itemId: receipt.itemId, purchaseQtyMilli: milli(receipt.qty, "Quantity"),
-      purchaseUnit: receipt.unit, unitPricePaisePerPurchaseUnit: parseRupees(receipt.price) };
+    const lines = receipt.lines.filter((l) => l.itemId && l.qty && l.price).map((l) => ({
+      itemId: l.itemId, purchaseQtyMilli: milli(l.qty, "Quantity"),
+      purchaseUnit: l.unit, unitPricePaisePerPurchaseUnit: parseRupees(l.price) }));
+    if (!lines.length) throw new Error("Add at least one receipt line");
     if (SUPABASE_MODE) {
       await db.rpcPostGoodsReceipt({ p_workspace_id: ws, p_supplier_id: receipt.supplierId,
         p_purchase_order_id: null, p_supplier_invoice_ref: receipt.invoiceRef,
         p_received_on: today,
-        p_lines: [{ item_id: line.itemId, purchase_qty_milli: line.purchaseQtyMilli,
-          purchase_unit: line.purchaseUnit, unit_price_paise: line.unitPricePaisePerPurchaseUnit }],
+        p_lines: lines.map((l) => ({ item_id: l.itemId, purchase_qty_milli: l.purchaseQtyMilli,
+          purchase_unit: l.purchaseUnit, unit_price_paise: l.unitPricePaisePerPurchaseUnit })),
         p_discount_paise: 0, p_delivery_charge_paise: 0, p_tax_treatment: "included_in_cost",
         p_direct_purchase_reason: "direct purchase", p_over_receipt_override_reason: null,
         p_idempotency_key: uid("gr") });
     } else {
       const r = postGoodsReceipt(state.pos, state.ledger, { workspaceId: ws,
         supplierId: receipt.supplierId, receivedOn: today, supplierInvoiceRef: receipt.invoiceRef,
-        directPurchaseReason: "direct purchase", lines: [line],
+        directPurchaseReason: "direct purchase", lines,
         actorId: user.id, role, idempotencyKey: uid("gr") });
       apply({ ...state, pos: r.pos, ledger: r.ledger });
     }
+    setReceipt({ supplierId: "", invoiceRef: "", lines: [{ itemId: "", qty: "", unit: "l", price: "" }] });
   }, "Goods receipt posted; payable recorded (not an expense).");
   const paySupplier = (supplierId: string) => void run(async () => {
     const account = state.ledger.accounts.find((a) => a.workspaceId === ws && a.kind === "asset" && !a.archivedAt);
@@ -1702,11 +1791,16 @@ function Inventory({ state, ws, user, apply, run }: Ctx & { user: { id: string }
       const started = await db.rpcStockCountStart({ workspaceId: ws, businessDate: today,
         lines: [{ item_id: count.itemId, counted_qty_milli: countedMilli }],
         note: count.reason, idempotencyKey: uid("count") });
+      await db.rpcStockCountObserve(started.stock_count_id as string,
+        [{ item_id: count.itemId, counted_qty_milli: countedMilli }], new Date().toISOString());
       await db.rpcStockCountApprove(started.stock_count_id as string, uid("count-approve"));
     } else {
       const started = startStockCount(state.pos, state.ledger, { workspaceId: ws,
         itemId: count.itemId, actorId: user.id, role, idempotencyKey: uid("count") });
-      const approved = approveStockCount(started.pos, started.ledger, { workspaceId: ws,
+      const observed = recordStockCountObservation(started.pos, started.ledger, { workspaceId: ws,
+        countId: started.session.id, countedMilli, observedAt: new Date().toISOString(),
+        actorId: user.id, role });
+      const approved = approveStockCount(observed.pos, observed.ledger, { workspaceId: ws,
         countId: started.session.id, countedMilli,
         addedValuePaise: count.addedValue ? parseRupees(count.addedValue) : undefined,
         businessDate: today, reason: count.reason, actorId: user.id, role,
@@ -1717,22 +1811,24 @@ function Inventory({ state, ws, user, apply, run }: Ctx & { user: { id: string }
   }, "Stock count approved; variance posted against current on-hand.");
 
   const createPo = () => void run(async () => {
-    const line = { itemId: po.itemId, purchaseQtyMilli: milli(po.qty, "PO amount"),
-      purchaseUnit: po.unit, unitPricePaisePerPurchaseUnit: parseRupees(po.price) };
+    const lines = po.lines.filter((l) => l.itemId && l.qty && l.price).map((l) => ({
+      itemId: l.itemId, purchaseQtyMilli: milli(l.qty, "PO amount"),
+      purchaseUnit: l.unit, unitPricePaisePerPurchaseUnit: parseRupees(l.price) }));
+    if (!lines.length) throw new Error("Add at least one PO line");
     if (SUPABASE_MODE) {
       await db.rpcCreatePurchaseOrder({ p_workspace_id: ws, p_supplier_id: po.supplierId,
         p_ordered_on: today, p_expected_on: null, p_notes: "",
-        p_lines: [{ item_id: line.itemId, purchase_qty_milli: line.purchaseQtyMilli,
-          purchase_unit: line.purchaseUnit, unit_price_paise: line.unitPricePaisePerPurchaseUnit,
-          tax_rate_basis_points: 0 }],
+        p_lines: lines.map((l) => ({ item_id: l.itemId, purchase_qty_milli: l.purchaseQtyMilli,
+          purchase_unit: l.purchaseUnit, unit_price_paise: l.unitPricePaisePerPurchaseUnit,
+          tax_rate_basis_points: 0 })),
         p_send: po.send, p_idempotency_key: uid("po") });
     } else {
       const r = createPurchaseOrder(state.pos, state.ledger, { workspaceId: ws,
-        supplierId: po.supplierId, orderedOn: today, lines: [line], send: po.send,
+        supplierId: po.supplierId, orderedOn: today, lines, send: po.send,
         actorId: user.id, role, idempotencyKey: uid("po") });
       apply({ ...state, pos: r.pos, ledger: r.ledger });
     }
-    setPo({ supplierId: "", itemId: "", qty: "", unit: "l", price: "", send: true });
+    setPo({ supplierId: "", send: true, lines: [{ itemId: "", qty: "", unit: "l", price: "" }] });
   }, po.send ? "Purchase order created and sent (commitment only — no stock or payable yet)."
     : "Purchase order draft created (commitment only — no stock or payable yet).");
   const sendPo = (orderId: string) => void run(async () => {
@@ -1747,29 +1843,30 @@ function Inventory({ state, ws, user, apply, run }: Ctx & { user: { id: string }
   const receiveAgainstPo = () => void run(async () => {
     const order = purchaseOrders.find((o) => o.id === poReceive.poId);
     if (!order) throw new Error("Select a purchase order");
-    const openLine = order.items.find((i) => i.receivedQtyMilli < i.orderedQtyMilli) ?? order.items[0];
-    if (!openLine) throw new Error("Purchase order has no lines");
-    const line = { itemId: openLine.itemId, poItemId: openLine.id,
-      purchaseQtyMilli: milli(poReceive.qty, "Receipt amount"),
-      purchaseUnit: openLine.purchaseUnit,
-      unitPricePaisePerPurchaseUnit: poReceive.price
-        ? parseRupees(poReceive.price) : openLine.unitPricePaisePerPurchaseUnit };
+    const lines = order.items
+      .filter((i) => poReceive.qtys[i.id])
+      .map((i) => ({ itemId: i.itemId, poItemId: i.id,
+        purchaseQtyMilli: milli(poReceive.qtys[i.id], "Receipt amount"),
+        purchaseUnit: i.purchaseUnit,
+        unitPricePaisePerPurchaseUnit: poReceive.price
+          ? parseRupees(poReceive.price) : i.unitPricePaisePerPurchaseUnit }));
+    if (!lines.length) throw new Error("Enter a receipt quantity for at least one PO line");
     if (SUPABASE_MODE) {
       await db.rpcPostGoodsReceipt({ p_workspace_id: ws, p_supplier_id: order.supplierId,
         p_purchase_order_id: order.id, p_supplier_invoice_ref: "", p_received_on: today,
-        p_lines: [{ item_id: line.itemId, purchase_order_item_id: line.poItemId,
-          purchase_qty_milli: line.purchaseQtyMilli, purchase_unit: line.purchaseUnit,
-          unit_price_paise: line.unitPricePaisePerPurchaseUnit }],
+        p_lines: lines.map((l) => ({ item_id: l.itemId, purchase_order_item_id: l.poItemId,
+          purchase_qty_milli: l.purchaseQtyMilli, purchase_unit: l.purchaseUnit,
+          unit_price_paise: l.unitPricePaisePerPurchaseUnit })),
         p_discount_paise: 0, p_delivery_charge_paise: 0, p_tax_treatment: "included_in_cost",
         p_direct_purchase_reason: null, p_over_receipt_override_reason: null,
         p_idempotency_key: uid("gr") });
     } else {
       const r = postGoodsReceipt(state.pos, state.ledger, { workspaceId: ws,
         supplierId: order.supplierId, purchaseOrderId: order.id, receivedOn: today,
-        lines: [line], actorId: user.id, role, idempotencyKey: uid("gr") });
+        lines, actorId: user.id, role, idempotencyKey: uid("gr") });
       apply({ ...state, pos: r.pos, ledger: r.ledger });
     }
-    setPoReceive({ poId: "", qty: "", price: "" });
+    setPoReceive({ poId: "", qtys: {}, price: "" });
   }, "Receipt posted against purchase order (partial receipt leaves the PO open).");
   const postReturn = () => void run(async () => {
     const qtyMilli = milli(sret.qty, "Return amount");
@@ -1972,23 +2069,32 @@ function Inventory({ state, ws, user, apply, run }: Ctx & { user: { id: string }
           <div><label htmlFor="po-vendor">PO vendor</label>
             <select id="po-vendor" value={po.supplierId} onChange={(e) => setPo({ ...po, supplierId: e.target.value })}>
               <option value="">Select vendor</option>{supplierOptions}</select></div>
-          <div><label htmlFor="po-ing">PO ingredient</label>
-            <select id="po-ing" value={po.itemId} onChange={(e) => setPo({ ...po, itemId: e.target.value })}>
-              <option value="">Select ingredient</option>{itemOptions}</select></div>
-          <div><label htmlFor="po-amt">PO amount</label>
-            <input id="po-amt" inputMode="decimal" value={po.qty}
-              onChange={(e) => setPo({ ...po, qty: e.target.value })} /></div>
-          <div><label htmlFor="po-unit">PO unit</label>
-            <input id="po-unit" value={po.unit} onChange={(e) => setPo({ ...po, unit: e.target.value })} /></div>
-          <div><label htmlFor="po-price">PO price (₹ per PO unit)</label>
-            <input id="po-price" inputMode="decimal" value={po.price}
-              onChange={(e) => setPo({ ...po, price: e.target.value })} /></div>
           <label className="flex items-end gap-2 pb-2 text-sm">
             <input type="checkbox" checked={po.send}
               onChange={(e) => setPo({ ...po, send: e.target.checked })} /> Send immediately</label>
         </div>
-        <button className="btn mt-3" disabled={!po.supplierId || !po.itemId || !po.qty || !po.price}
-          onClick={createPo}>Create purchase order</button>
+        {po.lines.map((l, idx) => (
+          <div key={idx} className="mt-2 grid gap-3 sm:grid-cols-4">
+            <div><label htmlFor={`po-ing-${idx}`}>PO ingredient {idx + 1}</label>
+              <select id={`po-ing-${idx}`} value={l.itemId} onChange={(e) => {
+                const lines = [...po.lines]; lines[idx] = { ...l, itemId: e.target.value }; setPo({ ...po, lines }); }}>
+                <option value="">Select ingredient</option>{itemOptions}</select></div>
+            <div><label htmlFor={`po-amt-${idx}`}>PO amount</label>
+              <input id={`po-amt-${idx}`} inputMode="decimal" value={l.qty} onChange={(e) => {
+                const lines = [...po.lines]; lines[idx] = { ...l, qty: e.target.value }; setPo({ ...po, lines }); }} /></div>
+            <div><label htmlFor={`po-unit-${idx}`}>PO unit</label>
+              <input id={`po-unit-${idx}`} value={l.unit} onChange={(e) => {
+                const lines = [...po.lines]; lines[idx] = { ...l, unit: e.target.value }; setPo({ ...po, lines }); }} /></div>
+            <div><label htmlFor={`po-price-${idx}`}>PO price (₹ per PO unit)</label>
+              <input id={`po-price-${idx}`} inputMode="decimal" value={l.price} onChange={(e) => {
+                const lines = [...po.lines]; lines[idx] = { ...l, price: e.target.value }; setPo({ ...po, lines }); }} /></div>
+          </div>))}
+        <div className="mt-3 flex gap-2">
+          <button className="btn-ghost" onClick={() =>
+            setPo({ ...po, lines: [...po.lines, { itemId: "", qty: "", unit: "l", price: "" }] })}>Add PO line</button>
+          <button className="btn" disabled={!po.supplierId || !po.lines.some((l) => l.itemId && l.qty && l.price)}
+            onClick={createPo}>Create purchase order</button>
+        </div>
         {purchaseOrders.length > 0 && (
           <ul className="mt-4 divide-y divide-slate-100 text-sm dark:divide-slate-800">
             {purchaseOrders.slice(0, 10).map((o) => (
@@ -2006,21 +2112,27 @@ function Inventory({ state, ws, user, apply, run }: Ctx & { user: { id: string }
         <div className="mt-4 grid gap-3 sm:grid-cols-3">
           <div><label htmlFor="por-po">Receive against PO</label>
             <select id="por-po" value={poReceive.poId}
-              onChange={(e) => setPoReceive({ ...poReceive, poId: e.target.value })}>
+              onChange={(e) => setPoReceive({ ...poReceive, poId: e.target.value, qtys: {} })}>
               <option value="">Select purchase order</option>
               {purchaseOrders.filter((o) => ["sent", "partially_received"].includes(o.status))
                 .map((o) => <option key={o.id} value={o.id}>{o.poNumber} ({o.status})</option>)}</select></div>
-          <div><label htmlFor="por-amt">Receipt amount (PO units)</label>
-            <input id="por-amt" inputMode="decimal" value={poReceive.qty}
-              onChange={(e) => setPoReceive({ ...poReceive, qty: e.target.value })} /></div>
           <div><label htmlFor="por-price">Receipt price (₹, blank = PO price)</label>
             <input id="por-price" inputMode="decimal" value={poReceive.price}
               onChange={(e) => setPoReceive({ ...poReceive, price: e.target.value })} /></div>
         </div>
-        <button className="btn mt-3" disabled={!poReceive.poId || !poReceive.qty}
+        {purchaseOrders.find((o) => o.id === poReceive.poId)?.items.map((i) => (
+          <div key={i.id} className="mt-2 flex flex-wrap items-center gap-2 text-sm">
+            <span>{i.descriptionSnapshot}: received {(i.receivedQtyMilli / 1000).toLocaleString("en-IN")}
+              {" "}of {(i.orderedQtyMilli / 1000).toLocaleString("en-IN")} base units</span>
+            <input aria-label={`Receipt amount ${i.descriptionSnapshot}`} inputMode="decimal"
+              placeholder={`Qty (${i.purchaseUnit})`} className="w-32"
+              value={poReceive.qtys[i.id] ?? ""}
+              onChange={(e) => setPoReceive({ ...poReceive, qtys: { ...poReceive.qtys, [i.id]: e.target.value } })} />
+          </div>))}
+        <button className="btn mt-3" disabled={!poReceive.poId || !Object.values(poReceive.qtys).some(Boolean)}
           onClick={receiveAgainstPo}>Receive against PO</button>
-        <p className="mt-1 text-xs text-slate-500">Compact form: receives the first open PO line;
-          enter less than ordered for a partial receipt.</p>
+        <p className="mt-1 text-xs text-slate-500">Multi-line partial receipts supported;
+          enter less than ordered to leave lines open. Over-receipt is blocked.</p>
         <div className="mt-4 grid gap-3 sm:grid-cols-3">
           <div><label htmlFor="ret-vendor">Return vendor</label>
             <select id="ret-vendor" value={sret.supplierId}
@@ -2077,28 +2189,37 @@ function Inventory({ state, ws, user, apply, run }: Ctx & { user: { id: string }
       <Card>
         <h2 className="mb-2 font-semibold">Receive goods (direct purchase)</h2>
         <div className="grid gap-3 sm:grid-cols-3">
-          <div><label htmlFor="gr-item">Item</label>
-            <select id="gr-item" value={receipt.itemId} onChange={(e) => setReceipt({ ...receipt, itemId: e.target.value })}>
-              <option value="">Select item</option>
-              {valuation.rows.map((r) => <option key={r.itemId} value={r.itemId}>{r.name}</option>)}</select></div>
           <div><label htmlFor="gr-supplier">Supplier</label>
             <select id="gr-supplier" value={receipt.supplierId} onChange={(e) => setReceipt({ ...receipt, supplierId: e.target.value })}>
               <option value="">Select supplier</option>
               {suppliers.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}</select></div>
-          <div><label htmlFor="gr-qty">Quantity</label>
-            <input id="gr-qty" inputMode="decimal" value={receipt.qty}
-              onChange={(e) => setReceipt({ ...receipt, qty: e.target.value })} /></div>
-          <div><label htmlFor="gr-unit">Purchase unit</label>
-            <input id="gr-unit" value={receipt.unit} onChange={(e) => setReceipt({ ...receipt, unit: e.target.value })} /></div>
-          <div><label htmlFor="gr-price">Price per unit (₹)</label>
-            <input id="gr-price" inputMode="decimal" value={receipt.price}
-              onChange={(e) => setReceipt({ ...receipt, price: e.target.value })} /></div>
           <div><label htmlFor="gr-ref">Supplier invoice ref</label>
             <input id="gr-ref" value={receipt.invoiceRef}
               onChange={(e) => setReceipt({ ...receipt, invoiceRef: e.target.value })} /></div>
         </div>
-        <button className="btn mt-3" disabled={!receipt.itemId || !receipt.supplierId || !receipt.qty || !receipt.price}
-          onClick={receive}>Post goods receipt</button>
+        {receipt.lines.map((l, idx) => (
+          <div key={idx} className="mt-2 grid gap-3 sm:grid-cols-4">
+            <div><label htmlFor={`gr-item-${idx}`}>Item {idx + 1}</label>
+              <select id={`gr-item-${idx}`} value={l.itemId} onChange={(e) => {
+                const lines = [...receipt.lines]; lines[idx] = { ...l, itemId: e.target.value }; setReceipt({ ...receipt, lines }); }}>
+                <option value="">Select item</option>
+                {valuation.rows.map((r) => <option key={r.itemId} value={r.itemId}>{r.name}</option>)}</select></div>
+            <div><label htmlFor={`gr-qty-${idx}`}>Quantity</label>
+              <input id={`gr-qty-${idx}`} inputMode="decimal" value={l.qty} onChange={(e) => {
+                const lines = [...receipt.lines]; lines[idx] = { ...l, qty: e.target.value }; setReceipt({ ...receipt, lines }); }} /></div>
+            <div><label htmlFor={`gr-unit-${idx}`}>Purchase unit</label>
+              <input id={`gr-unit-${idx}`} value={l.unit} onChange={(e) => {
+                const lines = [...receipt.lines]; lines[idx] = { ...l, unit: e.target.value }; setReceipt({ ...receipt, lines }); }} /></div>
+            <div><label htmlFor={`gr-price-${idx}`}>Price per unit (₹)</label>
+              <input id={`gr-price-${idx}`} inputMode="decimal" value={l.price} onChange={(e) => {
+                const lines = [...receipt.lines]; lines[idx] = { ...l, price: e.target.value }; setReceipt({ ...receipt, lines }); }} /></div>
+          </div>))}
+        <div className="mt-3 flex gap-2">
+          <button className="btn-ghost" onClick={() =>
+            setReceipt({ ...receipt, lines: [...receipt.lines, { itemId: "", qty: "", unit: "l", price: "" }] })}>Add receipt line</button>
+          <button className="btn" disabled={!receipt.supplierId || !receipt.lines.some((l) => l.itemId && l.qty && l.price)}
+            onClick={receive}>Post goods receipt</button>
+        </div>
       </Card>
       <Card>
         <h2 className="mb-2 font-semibold">Stock valuation{low.length ? ` · ${low.length} low` : ""}</h2>

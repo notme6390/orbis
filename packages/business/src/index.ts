@@ -5,9 +5,11 @@
  * Finalized invoices are immutable snapshots. Checkout is idempotent and posts
  * a ledger entry to the business workspace (sale) so Orbis One can consolidate.
  */
+export * from "./pdf";
 import { percentOf, assertPaise, allocateProportional, mulQty, add, type Paise } from "@orbis/money";
 import {
   uid, payloadFingerprint, assertWorkspaceWritable, assertValidDate,
+  monthlyFlows, netWorth, monthOf,
   type LedgerState, type Transaction,
 } from "@orbis/personal";
 
@@ -42,6 +44,26 @@ export interface PosOrder {
   refundBusinessDate?: string | null; refundedPaise?: Paise;
   refundedDiscountPaise?: Paise; refundedTaxPaise?: Paise;
   payloadHash?: string;
+  /** Directive 007A optional customer attachment + historical snapshot. */
+  customerId?: string | null;
+  customerSnapshot?: { name: string; phone: string; email: string } | null;
+}
+export interface PosCustomer {
+  id: string; workspaceId: string; name: string;
+  phone: string; email: string; notes: string;
+  archivedAt: string | null; anonymizedAt?: string | null;
+  createdAt: string; updatedAt: string;
+}
+export type CreditNoteReversalMode = "document_only" | "payout_never_made" | "repayment_received";
+export interface PosRefundReversal {
+  id: string; workspaceId: string; refundId: string; creditNoteId: string;
+  creditNoteNumber: string; orderId: string; mode: CreditNoteReversalMode;
+  reason: string; authorizedBy: string; businessDate: string;
+  settlementAccountId: string | null; settlementMethod: string | null;
+  amountPaise: Paise; /** ledger amount actually posted (+), 0 for document_only */
+  ledgerAmountPaise: Paise; ledgerTransactionId: string | null;
+  stockRemovedQuantity: number; idempotencyKey: string; payloadHash: string;
+  createdAt: string;
 }
 export type RefundCondition = "resellable" | "damaged" | "consumed" | "not_returned";
 export interface RefundSelection {
@@ -100,6 +122,7 @@ export interface PosState {
   suppliers: Supplier[]; held: HeldOrder[]; nextInvoiceSeq: number;
   inventoryAdjustments?: InventoryAdjustment[];
   refunds?: PosRefund[]; creditNotes?: CreditNote[]; nextCreditNoteSeq?: number;
+  customers?: PosCustomer[]; refundReversals?: PosRefundReversal[];
 }
 
 export interface CheckoutTotals {
@@ -165,6 +188,7 @@ export interface CheckoutInput {
   tenderedPaise?: Paise | null; referenceNote?: string;
   businessDate: string; actorId: string; role: Role; idempotencyKey: string;
   ledgerAccountId: string; // business cash/bank account receiving the sale entry
+  customerId?: string | null;
 }
 
 /**
@@ -228,6 +252,11 @@ export function checkout(
     if (tendered < totals.totalPaise) throw new Error("Tendered amount is less than the total");
     change = tendered - totals.totalPaise;
   }
+  let customer: PosCustomer | null = null;
+  if (input.customerId) {
+    customer = (pos.customers ?? []).find((c) => c.id === input.customerId && c.workspaceId === input.workspaceId) ?? null;
+    if (!customer || customer.archivedAt) throw new Error("Customer not found in this workspace");
+  }
   const settleAccount = ledger.accounts.find((a) => a.id === input.ledgerAccountId && a.workspaceId === input.workspaceId);
   if (!settleAccount || settleAccount.archivedAt) throw new Error("Settlement account not found in this workspace");
   for (const item of totals.items) item.id = uid("oitem");
@@ -241,6 +270,8 @@ export function checkout(
     idempotencyKey: input.idempotencyKey, createdBy: input.actorId,
     businessDate: input.businessDate, createdAt: new Date().toISOString(), refundReason: null,
     refundBusinessDate: null, refundedPaise: 0, refundedDiscountPaise: 0, refundedTaxPaise: 0, payloadHash: fingerprint,
+    customerId: customer?.id ?? null,
+    customerSnapshot: customer ? { name: customer.name, phone: customer.phone, email: customer.email } : null,
   };
   const seq = nextPos.nextInvoiceSeq;
   const invoice: PosInvoice = {
@@ -323,8 +354,14 @@ export interface RefundCalc {
 }
 
 /** Prior posted refunds for an order, plus legacy full-refund compatibility. */
+export function reversedRefundIds(pos: PosState): Set<string> {
+  return new Set((pos.refundReversals ?? [])
+    .filter((r) => r.mode !== "document_only").map((r) => r.refundId));
+}
 export function priorRefundsFor(pos: PosState, orderId: string): PosRefund[] {
-  return (pos.refunds ?? []).filter((r) => r.orderId === orderId && r.status === "posted");
+  const reversed = reversedRefundIds(pos);
+  return (pos.refunds ?? []).filter(
+    (r) => r.orderId === orderId && r.status === "posted" && !reversed.has(r.id));
 }
 
 export function remainingRefundable(pos: PosState, order: PosOrder) {
@@ -630,8 +667,9 @@ export function refundOrder(
  */
 export function dailySales(pos: PosState, workspaceId: string, date: string) {
   const sold = pos.orders.filter((o) => o.workspaceId === workspaceId && o.businessDate === date);
+  const reversedIds = reversedRefundIds(pos);
   const refundEvents = (pos.refunds ?? []).filter(
-    (r) => r.workspaceId === workspaceId && r.businessDate === date && r.status === "posted");
+    (r) => r.workspaceId === workspaceId && r.businessDate === date && r.status === "posted" && !reversedIds.has(r.id));
   const ordersWithRefunds = new Set((pos.refunds ?? []).map((r) => r.orderId));
   const legacyRefunded = pos.orders.filter(
     (o) => o.workspaceId === workspaceId && o.status === "refunded"
@@ -712,8 +750,9 @@ export function refundReportEntries(
   assertValidDate(fromDate, "report from date"); assertValidDate(toDate, "report to date");
   const invoiceOf = (orderId: string) =>
     pos.invoices.find((i) => i.orderId === orderId)?.invoiceNumber ?? null;
+  const reversedIds = reversedRefundIds(pos);
   const entries: RefundReportEntry[] = (pos.refunds ?? [])
-    .filter((r) => r.workspaceId === workspaceId && r.status === "posted"
+    .filter((r) => r.workspaceId === workspaceId && r.status === "posted" && !reversedIds.has(r.id)
       && r.businessDate >= fromDate && r.businessDate <= toDate)
     .map((r) => ({
       id: r.id, orderId: r.orderId, creditNoteNumber: r.creditNoteNumber,
@@ -758,8 +797,9 @@ export function posTaxSummary(pos: PosState, workspaceId: string, fromDate: stri
     for (const i of o.items) row(i.taxBps).grossTaxPaise += i.taxPaise;
   }
   const ordersWithRefunds = new Set((pos.refunds ?? []).map((r) => r.orderId));
+  const reversedTaxIds = reversedRefundIds(pos);
   for (const r of pos.refunds ?? []) {
-    if (r.workspaceId !== workspaceId || r.businessDate < fromDate || r.businessDate > toDate) continue;
+    if (r.workspaceId !== workspaceId || reversedTaxIds.has(r.id) || r.businessDate < fromDate || r.businessDate > toDate) continue;
     for (const i of r.items) row(i.taxBps).refundTaxPaise += i.taxPaise;
   }
   for (const o of pos.orders) {
@@ -779,6 +819,8 @@ export interface OwnerTransferGroup {
   businessAccountId: string; personalAccountId: string;
   amountPaise: Paise; occurredOn: string; status: "posted" | "reversed";
   reversalOfGroupId: string | null; idempotencyKey: string; createdAt: string;
+  /** Set on a reversal group: why the original group was reversed. */
+  reversalReason?: string;
 }
 
 /**
@@ -792,10 +834,15 @@ export function postOwnerTransfer(
   ledger: LedgerState, groups: OwnerTransferGroup[],
   input: { kind: "draw" | "contribution"; businessWorkspaceId: string; personalWorkspaceId: string; businessAccountId: string; personalAccountId: string; amountPaise: Paise; occurredOn: string; actorId: string; idempotencyKey: string; actorRole?: Role },
 ): { ledger: LedgerState; groups: OwnerTransferGroup[]; group: OwnerTransferGroup; duplicate: boolean } {
+  // Decision 04: owner-only, checked before idempotent replay so a staff
+  // actor cannot replay (or probe) an owner's key.
+  if (input.actorRole && input.actorRole !== "owner") {
+    throw new Error("Owner transfers are owner-only");
+  }
   const fingerprint = payloadFingerprint("owner_transfer", { ...input, idempotencyKey: undefined });
   const dup = groups.find((g) => g.actorId === input.actorId && g.idempotencyKey === input.idempotencyKey);
   if (dup) {
-    const same = dup.kind === input.kind && dup.businessWorkspaceId === input.businessWorkspaceId
+    const same = !dup.reversalOfGroupId && dup.kind === input.kind && dup.businessWorkspaceId === input.businessWorkspaceId
       && dup.personalWorkspaceId === input.personalWorkspaceId
       && dup.businessAccountId === input.businessAccountId
       && dup.personalAccountId === input.personalAccountId
@@ -804,11 +851,6 @@ export function postOwnerTransfer(
     return { ledger, groups, group: dup, duplicate: true };
   }
   void fingerprint;
-  // Decision 04: owner transfers are owner-only — admin/manager/cashier can
-  // never post one, even if a UI mistakenly offers the form.
-  if (input.actorRole && input.actorRole !== "owner") {
-    throw new Error("Owner transfers are owner-only");
-  }
   assertWorkspaceWritable(ledger, input.businessWorkspaceId);
   assertWorkspaceWritable(ledger, input.personalWorkspaceId);
   assertValidDate(input.occurredOn);
@@ -857,6 +899,143 @@ export function postOwnerTransfer(
     entityId: group.id, detail: `${input.amountPaise} paise`, createdAt: new Date().toISOString(),
   });
   return { ledger: next, groups: [...groups, group], group, duplicate: false };
+}
+
+
+/**
+ * Atomic owner-transfer reversal (Orbis One): negating reversal headers in
+ * BOTH workspaces + original group/transactions marked reversed, in one
+ * state transition. The reversal keeps the original kind/classification —
+ * reversing a draw is not capital introduced. Owner-only, reason required,
+ * idempotent by key (exact replay duplicates; a second reversal under a
+ * new key, or reversing a reversal, is rejected). Accounts archived since
+ * the original transfer do not block unwinding it.
+ */
+export function reverseOwnerTransfer(
+  ledger: LedgerState, groups: OwnerTransferGroup[],
+  input: { groupId: string; occurredOn: string; reason: string;
+    actorId: string; actorRole: Role; idempotencyKey: string },
+): { ledger: LedgerState; groups: OwnerTransferGroup[]; group: OwnerTransferGroup; duplicate: boolean } {
+  if (input.actorRole !== "owner") throw new Error("Owner transfers are owner-only");
+  const reason = input.reason.trim();
+  if (!reason) throw new Error("Reversal reason is required");
+  if (!input.idempotencyKey?.trim()) throw new Error("Idempotency key is required");
+  assertValidDate(input.occurredOn, "reversal date");
+  const dup = groups.find((g) => g.actorId === input.actorId && g.idempotencyKey === input.idempotencyKey);
+  if (dup) {
+    const same = dup.reversalOfGroupId === input.groupId
+      && dup.occurredOn === input.occurredOn && dup.reversalReason === reason;
+    if (!same) throw new Error("Idempotency key reused with a different payload");
+    return { ledger, groups, group: dup, duplicate: true };
+  }
+  const original = groups.find((g) => g.id === input.groupId);
+  if (!original) throw new Error("Owner transfer group not found");
+  if (original.reversalOfGroupId) throw new Error("A reversal group cannot be reversed; post a new owner transfer instead");
+  if (original.status === "reversed") throw new Error("Owner transfer is already reversed");
+  if (input.occurredOn < original.occurredOn) throw new Error("Reversal date cannot be before the original transfer date");
+  assertWorkspaceWritable(ledger, original.businessWorkspaceId);
+  assertWorkspaceWritable(ledger, original.personalWorkspaceId);
+  const originalTxns = ledger.transactions.filter((t) => t.transferGroupId === original.id);
+  const bizTxn = originalTxns.find((t) => t.workspaceId === original.businessWorkspaceId);
+  const perTxn = originalTxns.find((t) => t.workspaceId === original.personalWorkspaceId);
+  if (originalTxns.length !== 2 || !bizTxn || !perTxn) {
+    throw new Error("Owner transfer group does not have exactly two transaction headers — data integrity error");
+  }
+  for (const [accountId, ws] of [[original.businessAccountId, original.businessWorkspaceId],
+      [original.personalAccountId, original.personalWorkspaceId]] as const) {
+    const acc = ledger.accounts.find((a) => a.id === accountId && a.workspaceId === ws);
+    if (!acc || acc.kind !== "asset") throw new Error("Owner transfer account is missing or not an asset in its workspace");
+  }
+  const next: LedgerState = JSON.parse(JSON.stringify(ledger));
+  const group: OwnerTransferGroup = {
+    ...original, id: uid("otg"), actorId: input.actorId,
+    occurredOn: input.occurredOn, status: "posted",
+    reversalOfGroupId: original.id, idempotencyKey: input.idempotencyKey,
+    createdAt: new Date().toISOString(), reversalReason: reason,
+  };
+  for (const orig of [bizTxn, perTxn]) {
+    const reversal: Transaction = {
+      id: uid("txn"), workspaceId: orig.workspaceId, type: "reversal",
+      categoryId: null, occurredOn: input.occurredOn,
+      description: `Reversal: ${orig.description}`, notes: reason,
+      status: "posted", reversalOfId: orig.id, refundOfId: null,
+      transferGroupId: group.id,
+      idempotencyKey: `${input.idempotencyKey}:${orig.workspaceId}`,
+      createdBy: input.actorId, createdAt: new Date().toISOString(),
+    };
+    next.transactions.push(reversal);
+    for (const e of ledger.entries.filter((x) => x.transactionId === orig.id)) {
+      next.entries.push({ id: uid("ent"), transactionId: reversal.id, accountId: e.accountId, amountPaise: -e.amountPaise });
+    }
+    const stored = next.transactions.find((t) => t.id === orig.id);
+    if (stored) stored.status = "reversed";
+  }
+  next.audit.push({
+    id: uid("aud"), workspaceId: original.businessWorkspaceId, actorId: input.actorId,
+    action: "owner_transfer.reverse", entityType: "owner_transfer_group",
+    entityId: original.id, detail: reason, createdAt: new Date().toISOString(),
+  });
+  const nextGroups = groups.map((g) => g.id === original.id ? { ...g, status: "reversed" as const } : g);
+  nextGroups.push(group);
+  return { ledger: next, groups: nextGroups, group, duplicate: false };
+}
+
+/** Consolidated external flows for a month: owner transfers eliminated. */
+export function consolidatedExternalFlows(
+  ledger: LedgerState, businessWorkspaceId: string, personalWorkspaceId: string, month: string,
+) {
+  const business = monthlyFlows(ledger, businessWorkspaceId, month);
+  const personal = monthlyFlows(ledger, personalWorkspaceId, month);
+  const incomePaise = add(business.incomePaise, personal.incomePaise);
+  const expensePaise = add(business.expensePaise, personal.expensePaise);
+  return { business, personal, incomePaise, expensePaise, netPaise: add(incomePaise, -expensePaise) };
+}
+
+export interface ReconciliationSummary {
+  workspaceId: string; openingPaise: Paise;
+  externalInPaise: Paise; externalOutPaise: Paise;
+  ownerNetPaise: Paise; unlinkedDebtPaise: Paise;
+  closingNetWorthPaise: Paise; balanced: boolean;
+}
+/**
+ * All-time reconciliation identity for one workspace:
+ * opening + external in − external out + owner-transfer net
+ * − unlinked-debt outstanding = closing net worth.
+ * (Monthly flows against an all-time closing balance do not reconcile;
+ * this is the all-time form, with every term derived from the ledger.)
+ */
+export function reconciliationSummary(ledger: LedgerState, workspaceId: string): ReconciliationSummary {
+  const txnById = new Map(ledger.transactions.map((t) => [t.id, t]));
+  let opening = 0, ownerNet = 0;
+  for (const e of ledger.entries) {
+    const t = txnById.get(e.transactionId);
+    if (!t || t.workspaceId !== workspaceId) continue;
+    if (t.type === "opening") opening += e.amountPaise;
+    else if (t.type.startsWith("owner_")) ownerNet += e.amountPaise;
+    else if (t.type === "reversal" && t.reversalOfId) {
+      const orig = txnById.get(t.reversalOfId);
+      if (orig?.type === "opening") opening += e.amountPaise;
+      else if (orig?.type.startsWith("owner_")) ownerNet += e.amountPaise;
+    }
+  }
+  const months = new Set(ledger.transactions
+    .filter((t) => t.workspaceId === workspaceId).map((t) => monthOf(t.occurredOn)));
+  let externalIn = 0, externalOut = 0;
+  for (const m of months) {
+    const f = monthlyFlows(ledger, workspaceId, m);
+    externalIn += f.incomePaise; externalOut += f.expensePaise;
+  }
+  const unlinkedDebtPaise = add(...ledger.debts
+    .filter((d) => d.workspaceId === workspaceId && !d.accountId)
+    .map((d) => assertPaise(d.outstandingPaise, "outstanding")));
+  const closingNetWorthPaise = netWorth(ledger, workspaceId);
+  const expected = add(opening, externalIn, -externalOut, ownerNet, -unlinkedDebtPaise);
+  return {
+    workspaceId, openingPaise: opening, externalInPaise: externalIn,
+    externalOutPaise: externalOut, ownerNetPaise: ownerNet,
+    unlinkedDebtPaise, closingNetWorthPaise,
+    balanced: expected === closingNetWorthPaise,
+  };
 }
 
 /**
@@ -932,4 +1111,233 @@ export function adjustInventory(
     createdAt: new Date().toISOString(),
   });
   return { pos: nextPos, ledger: nextLedger, adjustment, duplicate: false };
+}
+
+// ---------- Directive 007A: customers ----------
+const cleanContact = (v: string | undefined, label: string, max: number) => {
+  const t = (v ?? "").trim();
+  if (t.length > max) throw new Error(`${label} is too long`);
+  return t;
+};
+export function createCustomer(pos: PosState, ledger: LedgerState,
+  input: { workspaceId: string; name: string; phone?: string; email?: string; notes?: string; actorId: string },
+): { pos: PosState; ledger: LedgerState; customer: PosCustomer } {
+  assertWorkspaceWritable(ledger, input.workspaceId);
+  const name = cleanContact(input.name, "Customer name", 120);
+  if (!name) throw new Error("Customer name is required");
+  const phone = cleanContact(input.phone, "Phone", 32);
+  const email = cleanContact(input.email, "Email", 160);
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error("Customer email is invalid");
+  if (phone && !/^[+\d][\d\s-]{5,30}$/.test(phone)) throw new Error("Customer phone is invalid");
+  const dup = (pos.customers ?? []).find((c) => c.workspaceId === input.workspaceId && !c.archivedAt
+    && ((phone && c.phone === phone) || (email && c.email.toLowerCase() === email.toLowerCase())));
+  if (dup) throw new Error(`Customer already exists in this workspace: ${dup.name}`);
+  const nextPos: PosState = JSON.parse(JSON.stringify(pos));
+  const nextLedger: LedgerState = JSON.parse(JSON.stringify(ledger));
+  const now = new Date().toISOString();
+  const customer: PosCustomer = { id: uid("cust"), workspaceId: input.workspaceId, name,
+    phone, email, notes: cleanContact(input.notes, "Notes", 500),
+    archivedAt: null, anonymizedAt: null, createdAt: now, updatedAt: now };
+  nextPos.customers = [...(nextPos.customers ?? []), customer];
+  nextLedger.audit.push({ id: uid("aud"), workspaceId: input.workspaceId, actorId: input.actorId,
+    action: "pos.customer_created", entityType: "pos_customer", entityId: customer.id,
+    detail: name, createdAt: now });
+  return { pos: nextPos, ledger: nextLedger, customer };
+}
+export function searchCustomers(pos: PosState, workspaceId: string, query: string): PosCustomer[] {
+  const q = query.trim().toLowerCase();
+  return (pos.customers ?? []).filter((c) => c.workspaceId === workspaceId && !c.archivedAt
+    && (!q || c.name.toLowerCase().includes(q) || c.phone.includes(q) || c.email.toLowerCase().includes(q)))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+export function customerHistory(pos: PosState, workspaceId: string, customerId: string) {
+  const customer = (pos.customers ?? []).find((c) => c.id === customerId && c.workspaceId === workspaceId);
+  if (!customer) throw new Error("Customer not found in this workspace");
+  const orders = pos.orders.filter((o) => o.workspaceId === workspaceId && o.customerId === customerId)
+    .sort((a, b) => b.businessDate.localeCompare(a.businessDate));
+  const reversed = reversedRefundIds(pos);
+  const refunds = (pos.refunds ?? []).filter((r) => !reversed.has(r.id)
+    && orders.some((o) => o.id === r.orderId));
+  return { customer, orders, refunds,
+    totalSpentPaise: orders.reduce((s, o) => s + o.totalPaise, 0),
+    totalRefundedPaise: refunds.reduce((s, r) => s + r.totalPaise, 0) };
+}
+/** Deletion = anonymize when history exists (invoices keep their snapshot);
+ *  hard-remove only when the customer has no orders. Owner/admin only. */
+export function deleteCustomer(pos: PosState, ledger: LedgerState,
+  input: { workspaceId: string; customerId: string; actorId: string; role: Role },
+): { pos: PosState; ledger: LedgerState; anonymized: boolean } {
+  if (input.role !== "owner" && input.role !== "admin") {
+    throw new Error("Only owner/admin can delete customer records");
+  }
+  assertWorkspaceWritable(ledger, input.workspaceId);
+  const customer = (pos.customers ?? []).find(
+    (c) => c.id === input.customerId && c.workspaceId === input.workspaceId);
+  if (!customer) throw new Error("Customer not found in this workspace");
+  const hasHistory = pos.orders.some((o) => o.customerId === input.customerId);
+  const nextPos: PosState = JSON.parse(JSON.stringify(pos));
+  const nextLedger: LedgerState = JSON.parse(JSON.stringify(ledger));
+  const now = new Date().toISOString();
+  if (hasHistory) {
+    const c = nextPos.customers!.find((x) => x.id === input.customerId)!;
+    c.name = "Deleted customer"; c.phone = ""; c.email = ""; c.notes = "";
+    c.archivedAt = now; c.anonymizedAt = now; c.updatedAt = now;
+  } else {
+    nextPos.customers = (nextPos.customers ?? []).filter((c) => c.id !== input.customerId);
+  }
+  nextLedger.audit.push({ id: uid("aud"), workspaceId: input.workspaceId, actorId: input.actorId,
+    action: hasHistory ? "pos.customer_anonymized" : "pos.customer_deleted",
+    entityType: "pos_customer", entityId: input.customerId, detail: "", createdAt: now });
+  return { pos: nextPos, ledger: nextLedger, anonymized: hasHistory };
+}
+export function exportCustomersCsv(pos: PosState, workspaceId: string): string {
+  const esc = (v: string) => `"${v.replace(/"/g, '""')}"`;
+  const rows = [["name", "phone", "email", "orders", "total_spent_paise", "total_refunded_paise"]];
+  for (const c of searchCustomers(pos, workspaceId, "")) {
+    const h = customerHistory(pos, workspaceId, c.id);
+    rows.push([c.name, c.phone, c.email, String(h.orders.length),
+      String(h.totalSpentPaise), String(h.totalRefundedPaise)]);
+  }
+  return rows.map((r) => r.map(esc).join(",")).join("\n");
+}
+
+// ---------- Directive 007A: credit-note reversal ----------
+/**
+ * Controlled reversal; original refund/credit-note rows are never edited.
+ * Accounting modes (documented in docs/audit/CREDIT_NOTE_SPECIFICATION.md):
+ * - document_only: void the document (e.g. for reissue); NO ledger/stock
+ *   movement and the refund stays effective for refundable limits, so the
+ *   customer cannot be refunded twice.
+ * - payout_never_made: attested erroneous record — payout never left the
+ *   business. Correcting ledger entry +total to the ORIGINAL settlement
+ *   account restores book balance to physical cash; refund becomes
+ *   non-effective (a correct refund may be issued). Restocked units that
+ *   were never physically returned are removed from stock when
+ *   stockPhysicallyReturned=false is attested via removeRestockedStock.
+ * - repayment_received: customer actually repaid; entry +total to the
+ *   stated account/method on the repayment date. Stock removed only when
+ *   the customer took the goods back (removeRestockedStock attested).
+ * Reversing a document alone never increases a cash balance.
+ */
+export function reverseCreditNote(pos: PosState, ledger: LedgerState,
+  input: { refundId: string; mode: CreditNoteReversalMode; reason: string;
+    actorId: string; role: Role; businessDate: string; idempotencyKey: string;
+    settlementAccountId?: string; settlementMethod?: string;
+    removeRestockedStock?: boolean },
+): { pos: PosState; ledger: LedgerState; reversal: PosRefundReversal; duplicate: boolean } {
+  if (input.role === "cashier") throw new Error("Cashiers cannot reverse credit notes — owner/admin/manager only");
+  if (!input.reason.trim()) throw new Error("Reversal reason is required");
+  if (!input.idempotencyKey?.trim()) throw new Error("Idempotency key is required");
+  assertValidDate(input.businessDate, "reversal date");
+  const refund = (pos.refunds ?? []).find((r) => r.id === input.refundId);
+  if (!refund) throw new Error("Refund not found");
+  const fingerprint = payloadFingerprint("pos_refund_reversal", {
+    refundId: input.refundId, mode: input.mode, reason: input.reason.trim(),
+    actorId: input.actorId, businessDate: input.businessDate,
+    settlementAccountId: input.settlementAccountId ?? null,
+    settlementMethod: input.settlementMethod ?? null,
+    removeRestockedStock: !!input.removeRestockedStock,
+  });
+  const existing = (pos.refundReversals ?? []).find(
+    (r) => r.workspaceId === refund.workspaceId && r.idempotencyKey === input.idempotencyKey);
+  if (existing) {
+    if (existing.payloadHash !== fingerprint) throw new Error("Idempotency key reused with a different payload");
+    return { pos, ledger, reversal: existing, duplicate: true };
+  }
+  if ((pos.refundReversals ?? []).some((r) => r.refundId === refund.id)) {
+    throw new Error("Credit note already reversed");
+  }
+  assertWorkspaceWritable(ledger, refund.workspaceId);
+  if (input.businessDate < refund.businessDate) throw new Error("Reversal date cannot be before the refund date");
+  const order = pos.orders.find((o) => o.id === refund.orderId);
+  if (!order) throw new Error("Original order not found");
+  let accountId: string | null = null;
+  if (input.mode === "payout_never_made") accountId = refund.settlementAccountId;
+  if (input.mode === "repayment_received") {
+    if (!input.settlementAccountId) throw new Error("Repayment account is required");
+    accountId = input.settlementAccountId;
+  }
+  if (accountId) {
+    const acc = ledger.accounts.find((a) => a.id === accountId && a.workspaceId === refund.workspaceId);
+    if (!acc || acc.archivedAt || acc.kind !== "asset") {
+      throw new Error("Settlement account must be an active asset account in the refund workspace");
+    }
+  }
+  const nextPos: PosState = JSON.parse(JSON.stringify(pos));
+  const nextLedger: LedgerState = JSON.parse(JSON.stringify(ledger));
+  const now = new Date().toISOString();
+  let txnId: string | null = null;
+  let ledgerAmount = 0;
+  if (input.mode !== "document_only" && refund.totalPaise !== 0) {
+    const txn: Transaction = {
+      id: uid("txn"), workspaceId: refund.workspaceId, type: "reversal", categoryId: null,
+      occurredOn: input.businessDate,
+      description: input.mode === "repayment_received"
+        ? `Repayment received for reversed credit note ${refund.creditNoteNumber}`
+        : `Correction: refund ${refund.creditNoteNumber} payout never made`,
+      notes: input.reason.trim(), status: "posted",
+      reversalOfId: refund.ledgerTransactionId, refundOfId: null, transferGroupId: null,
+      idempotencyKey: `refund-reversal:${input.idempotencyKey}`,
+      createdBy: input.actorId, createdAt: now,
+    };
+    nextLedger.transactions.push(txn);
+    nextLedger.entries.push({ id: uid("ent"), transactionId: txn.id,
+      accountId: accountId!, amountPaise: refund.totalPaise });
+    txnId = txn.id; ledgerAmount = refund.totalPaise;
+  }
+  let stockRemoved = 0;
+  if (input.mode !== "document_only" && input.removeRestockedStock) {
+    nextPos.inventoryAdjustments = nextPos.inventoryAdjustments ?? [];
+    for (const item of refund.items) {
+      if (item.restockedQuantity <= 0) continue;
+      const p = nextPos.products.find((x) => x.id === item.productId);
+      if (!p || p.stockQty === null) continue;
+      if (p.stockQty < item.restockedQuantity) {
+        throw new Error(`Cannot remove restocked ${p.name}: only ${p.stockQty} on hand`);
+      }
+      p.stockQty -= item.restockedQuantity;
+      stockRemoved += item.restockedQuantity;
+      nextPos.inventoryAdjustments.push({
+        id: uid("adj"), workspaceId: refund.workspaceId, productId: item.productId,
+        deltaQty: -item.restockedQuantity, resultingQty: p.stockQty,
+        reason: `Credit note ${refund.creditNoteNumber} reversal: goods not retained`,
+        actorId: input.actorId,
+        idempotencyKey: `${input.idempotencyKey}:stock:${item.productId}`, createdAt: now,
+      });
+    }
+  }
+  const reversal: PosRefundReversal = {
+    id: uid("refrev"), workspaceId: refund.workspaceId, refundId: refund.id,
+    creditNoteId: refund.creditNoteId, creditNoteNumber: refund.creditNoteNumber,
+    orderId: refund.orderId, mode: input.mode, reason: input.reason.trim(),
+    authorizedBy: input.actorId, businessDate: input.businessDate,
+    settlementAccountId: accountId,
+    settlementMethod: input.settlementMethod ?? (input.mode === "document_only" ? null : refund.settlementMethod),
+    amountPaise: refund.totalPaise, ledgerAmountPaise: ledgerAmount,
+    ledgerTransactionId: txnId, stockRemovedQuantity: stockRemoved,
+    idempotencyKey: input.idempotencyKey, payloadHash: fingerprint, createdAt: now,
+  };
+  nextPos.refundReversals = [...(nextPos.refundReversals ?? []), reversal];
+  if (input.mode !== "document_only") {
+    // Recompute order refunded totals/status from effective refunds.
+    const o = nextPos.orders.find((x) => x.id === order.id)!;
+    const effective = priorRefundsFor(nextPos, o.id);
+    o.refundedPaise = effective.reduce((s, r) => s + r.totalPaise, 0);
+    o.refundedDiscountPaise = effective.reduce((s, r) => s + r.discountPaise, 0);
+    o.refundedTaxPaise = effective.reduce((s, r) => s + r.taxPaise, 0);
+    const remaining = remainingRefundable(nextPos, o);
+    o.status = remaining.remainingPaise === 0 ? "refunded"
+      : effective.length ? "partially_refunded" : "completed";
+    const inv = nextPos.invoices.find((i) => i.orderId === o.id);
+    if (inv) inv.status = o.status === "refunded" ? "credited"
+      : o.status === "partially_refunded" ? "partially_credited" : "issued";
+    const pay = nextPos.payments.find((p) => p.orderId === o.id);
+    if (pay) pay.status = o.status === "refunded" ? "refunded"
+      : o.status === "partially_refunded" ? "partially_refunded" : "recorded";
+  }
+  nextLedger.audit.push({ id: uid("aud"), workspaceId: refund.workspaceId, actorId: input.actorId,
+    action: "pos.credit_note_reversed", entityType: "pos_refund", entityId: refund.id,
+    detail: `${refund.creditNoteNumber} ${input.mode} ${refund.totalPaise} paise: ${input.reason.trim()}`,
+    createdAt: now });
+  return { pos: nextPos, ledger: nextLedger, reversal, duplicate: false };
 }

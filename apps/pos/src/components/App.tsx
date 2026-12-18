@@ -3,7 +3,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { formatINR, parseRupees, toCsv } from "@orbis/money";
 import {
   computeCheckout, checkout, refundPartial, computePartialRefund, remainingRefundable,
-  dailySales, posSalesReport, posTaxSummary, adjustInventory,
+  dailySales, posSalesReport, posTaxSummary, refundReportEntries, adjustInventory,
   type CartLine, type PosInvoice, type PosOrder, type CreditNote,
   type RefundCondition, type RefundSelection, type Role,
 } from "@orbis/business";
@@ -235,11 +235,17 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
     } catch (e) { setError(e instanceof Error ? e.message : "Failed to load business data"); }
   };
   useEffect(() => { void reload(); }, []);
+  // Re-fetch when entering a data view so Orders/Reports never show the
+  // pre-sale/pre-refund snapshot if a mutation reload raced navigation.
+  useEffect(() => {
+    if (["orders", "reports", "dashboard"].includes(view)) void reload();
+  }, [view]);
 
   const run = async (fn: () => Promise<void> | void, ok?: string) => {
     setError(""); setNotice("");
-    try { await fn(); if (SUPABASE_MODE) await reload(); if (ok) setNotice(ok); }
+    try { await fn(); if (ok) setNotice(ok); }
     catch (e) { setError(e instanceof Error ? e.message : (e as {message?:string})?.message ?? "Something went wrong"); window.scrollTo({ top: 0, behavior: "smooth" }); }
+    finally { if (SUPABASE_MODE) await reload(); }
   };
   const apply = (next: PosAppState) => { if (!SUPABASE_MODE) setLocal(next); };
 
@@ -613,6 +619,7 @@ function Orders({ state, ws, user, apply, run }: Ctx & { user: { id: string } })
           void result;
           setLastCreditNote(null);
           setRefundingId(null);
+          return;
         }
         const r = refundPartial(state.pos, state.ledger, {
           orderId: order.id, selections, reason, actorId: user.id,
@@ -668,7 +675,7 @@ function Orders({ state, ws, user, apply, run }: Ctx & { user: { id: string } })
                       const cn = (state.pos.creditNotes ?? []).find((c) => c.id === r.creditNoteId);
                       return (
                       <li key={r.id} className="flex flex-wrap items-center justify-between gap-2">
-                        <span><strong>{r.creditNoteNumber}</strong> · {r.businessDate} · {r.reason}
+                        <span><strong>{r.creditNoteNumber ?? r.invoiceNumber ?? "Legacy refund"}</strong> · {r.businessDate} · {r.reason}
                           · {r.settlementMethod.toUpperCase()} · by {r.authorizedBy}
                           <span className="block text-slate-500">
                             {r.items.map((i) => `${i.productName} ×${i.quantity}${i.restockedQuantity ? ` (restocked ${i.restockedQuantity})` : ""}`).join(", ")}
@@ -990,13 +997,12 @@ function Reports({ state, ws }: { state: PosAppState; ws: string }) {
   }), [state.pos, ws, timezone]);
   const monthReport = posSalesReport(state.pos, ws, `${month}-01`, `${month}-31`);
   const taxRows = posTaxSummary(state.pos, ws, `${month}-01`, `${month}-31`);
-  const refundHistory = (state.pos.refunds ?? [])
-    .filter((r) => r.workspaceId === ws && r.businessDate.startsWith(month))
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  // Includes legacy full refunds so list/CSV match headline count+amount.
+  const refundHistory = refundReportEntries(state.pos, ws, `${month}-01`, `${month}-31`);
   const exportRefundsCsv = () => {
     const rows: (string | number)[][] = [["credit_note", "invoice", "refund_date", "reason",
       "settlement_method", "authorized_by", "subtotal_paise", "discount_paise", "tax_paise", "total_paise"]];
-    for (const r of refundHistory) rows.push([r.creditNoteNumber, r.invoiceNumber ?? "", r.businessDate,
+    for (const r of refundHistory) rows.push([r.creditNoteNumber ?? "", r.invoiceNumber ?? "", r.businessDate,
       r.reason, r.settlementMethod, r.authorizedBy, r.subtotalPaise, r.discountPaise, r.taxPaise, r.totalPaise]);
     download("orbis-pos-refunds.csv", toCsv(rows), "text/csv");
   };
@@ -1041,7 +1047,7 @@ function Reports({ state, ws }: { state: PosAppState; ws: string }) {
           <ul className="divide-y divide-slate-100 text-sm dark:divide-slate-800">
             {refundHistory.map((r) => (
               <li key={r.id} className="flex flex-wrap justify-between gap-2 py-1">
-                <span><strong>{r.creditNoteNumber}</strong> · {r.businessDate} · {r.reason}
+                <span><strong>{r.creditNoteNumber ?? r.invoiceNumber ?? "Legacy refund"}</strong> · {r.businessDate} · {r.reason}
                   <span className="block text-xs text-slate-500">
                     {r.items.map((i) => `${i.productName} ×${i.quantity}`).join(", ")} · {r.settlementMethod.toUpperCase()}</span></span>
                 <span className="font-semibold">−{formatINR(r.totalPaise)}</span></li>))}

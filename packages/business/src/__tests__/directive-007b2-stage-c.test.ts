@@ -159,7 +159,10 @@ describe("007B.2 Stage C profitability", () => {
     buy(ctx, milk, 20000, "l", 20000, "buy-expensive");
     expect(report(ctx).total.knownCogsPaise).toBe(21750);
     const an = inventoryAnalytics(ctx.pos, { workspaceId: WS, fromDate: "2026-12-01", toDate: "2026-12-31", role: "manager" });
-    expect(an.turnover).not.toBeNull();
+    // Directive 008 ORB-024: no pre-period movement history => turnover
+    // N/A (opening valuation unknown, not assumed zero).
+    expect(an.turnover).toBeNull();
+    expect(an.turnoverBasis).toMatch(/opening valuation unknown/);
     expect(an.valuation.totalKnownValuePaise).toBeGreaterThan(0);
   });
 

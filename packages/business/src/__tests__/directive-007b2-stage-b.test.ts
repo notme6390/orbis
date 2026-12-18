@@ -224,9 +224,15 @@ describe("007B.2 Stage B", () => {
 
     addProduct(ctx, { id: "orphan", name: "Orphan", costingMode: "recipe" });
     expect(() => sell(ctx, [{ productId: "orphan", quantity: 1 }], "sale-orphan")).toThrow(/No active recipe/);
+    // Stage B closure semantics: the ACTIVE recipe of a sellable
+    // recipe-mode product cannot be archived (archive product first).
+    expect(() => archiveRecipe(ctx.pos, ctx.ledger, { workspaceId: WS, recipeId: d.recipe.id, actorId: "m", role: "manager" }))
+      .toThrow(/archive the product first/);
+    ctx.pos.products.find((x) => x.id === "batch")!.archivedAt = new Date().toISOString();
     const arch = archiveRecipe(ctx.pos, ctx.ledger, { workspaceId: WS, recipeId: d.recipe.id, actorId: "m", role: "manager" });
     ctx.pos = arch.pos; ctx.ledger = arch.ledger;
-    expect(() => sell(ctx, [{ productId: "batch", quantity: 3 }], "sale-y4")).toThrow(/No active recipe/);
+    expect(arch.recipe.status).toBe("archived");
+    expect(() => sell(ctx, [{ productId: "batch", quantity: 3 }], "sale-y4")).toThrow(/not available/);
 
     // Theoretical cost extrapolates WAC when stock is insufficient.
     const ctx2 = base();
@@ -307,16 +313,24 @@ describe("007B.2 Stage B", () => {
     expect(r2.refund.items[0].cogsRestoredPaise).toBe(0);
     expect(item(ctx, juiceItem)).toMatchObject({ onHandMilli: 8000, valuePaise: 40000 });
 
-    // Recipe refund: ingredients are never restored, COGS retained.
+    // Recipe refund (Stage B closure, SQL parity): restockQuantity > 0 is
+    // REJECTED for recipe costing; refunding without restock preserves
+    // the original COGS and restores no ingredients.
     const c = cafe();
     const csale = sell(c.ctx, [{ productId: "cappuccino", quantity: 2 }], "sale-fr");
     const milkAfterSale = item(c.ctx, c.milk).onHandMilli;
-    const cr = refundPartial(c.ctx.pos, c.ctx.ledger, { orderId: csale.order.id,
+    expect(() => refundPartial(c.ctx.pos, c.ctx.ledger, { orderId: csale.order.id,
       selections: [{ productId: "cappuccino", quantity: 1, restockQuantity: 1, condition: "resellable" }],
+      reason: "wrong order", actorId: "m", role: "manager", businessDate: "2026-12-14",
+      ledgerAccountId: c.ctx.accId, idempotencyKey: "ref-fr-restock" }))
+      .toThrow(/cannot be restocked/);
+    const cr = refundPartial(c.ctx.pos, c.ctx.ledger, { orderId: csale.order.id,
+      selections: [{ productId: "cappuccino", quantity: 1, restockQuantity: 0, condition: "consumed" }],
       reason: "wrong order", actorId: "m", role: "manager", businessDate: "2026-12-14",
       ledgerAccountId: c.ctx.accId, idempotencyKey: "ref-fr" });
     c.ctx.pos = cr.pos; c.ctx.ledger = cr.ledger;
-    expect(cr.refund.items[0]).toMatchObject({ restockedQuantity: 1, cogsRestoredPaise: 0, stockMovementId: null });
+    expect(cr.refund.items[0]).toMatchObject({ restockedQuantity: 0, cogsRestoredPaise: 0, stockMovementId: null });
+    expect(c.ctx.pos.orders[0].items[0].cogsPaise).toBe(5690); // COGS preserved
     expect(item(c.ctx, c.milk).onHandMilli).toBe(milkAfterSale);
     expect(c.ctx.pos.stockMovements!.filter((m) => m.type === "refund_restock")).toHaveLength(0);
   });
@@ -540,7 +554,7 @@ describe("007B.2 Stage B", () => {
       .toThrow(/no linked inventory item/);
   });
 
-  it("stock count session: variance vs current on-hand at approval", () => {
+  it("stock count session: variance vs expected-at-start snapshot, applied to current", () => {
     const ctx = base();
     const milk = addItem(ctx, "Milk", "ingredient", "ml");
     buy(ctx, milk, 10000, "l", 6500, "gr-count"); // 10L
@@ -552,7 +566,10 @@ describe("007B.2 Stage B", () => {
     expect(started.session.expectedMilliAtStart).toBe(10000000);
     expect(() => startStockCount(ctx.pos, ctx.ledger, { workspaceId: WS, itemId: milk,
       actorId: "m", role: "manager" })).toThrow(/already open/);
-    // 2L sold between start and approval must not count as shrinkage.
+    // Stage B closure semantics: counted 7L against the 10L snapshot at
+    // count start = -3L variance. The 2L sold between start and approval
+    // is the intervening delta (preserved, not shrinkage): applying -3L
+    // to current 8L leaves 5L.
     const c = consumeAtWac(ctx.pos, ctx.ledger, { workspaceId: WS, itemId: milk, qtyMilli: 2000000,
       businessDate: "2026-12-11", reason: "sold", actorId: "m", role: "manager", idempotencyKey: "c-count" });
     ctx.pos = c.pos; ctx.ledger = c.ledger;
@@ -560,14 +577,16 @@ describe("007B.2 Stage B", () => {
       countedMilli: 7000000, businessDate: "2026-12-12", reason: "weekly count",
       actorId: "m", role: "manager", idempotencyKey: "cnt-approve" });
     ctx.pos = approved.pos; ctx.ledger = approved.ledger;
-    expect(approved.varianceMilli).toBe(-1000000); // 7 counted - 8 current, not -3
-    expect(approved.movement).toMatchObject({ type: "count_variance", qtyMilli: -1000000, valuePaise: -6500 });
-    expect(item(ctx, milk)).toMatchObject({ onHandMilli: 7000000, valuePaise: 45500 });
+    expect(approved.varianceMilli).toBe(-3000000); // 7 counted - 10 expected at start
+    expect(approved.interveningDeltaMilli).toBe(-2000000);
+    expect(approved.session).toMatchObject({ interveningDeltaMilli: -2000000, resultingMilli: 5000000 });
+    expect(approved.movement).toMatchObject({ type: "count_variance", qtyMilli: -3000000, valuePaise: -19500 });
+    expect(item(ctx, milk)).toMatchObject({ onHandMilli: 5000000, valuePaise: 32500 });
     const replay = approveStockCount(ctx.pos, ctx.ledger, { workspaceId: WS, countId: started.session.id,
       countedMilli: 7000000, businessDate: "2026-12-12", reason: "weekly count",
       actorId: "m", role: "manager", idempotencyKey: "cnt-approve" });
     expect(replay.duplicate).toBe(true);
-    expect(item(ctx, milk).onHandMilli).toBe(7000000);
+    expect(item(ctx, milk).onHandMilli).toBe(5000000);
 
     // Counting into zero stock needs an explicit added value.
     const sugar = addItem(ctx, "Sugar", "ingredient", "g");

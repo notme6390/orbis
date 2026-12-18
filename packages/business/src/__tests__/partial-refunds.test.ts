@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   checkout, refundPartial, refundOrder, computePartialRefund, remainingRefundable,
-  dailySales, posSalesReport, posTaxSummary,
+  dailySales, posSalesReport, posTaxSummary, refundReportEntries,
   type PosState, type PosProduct,
 } from "../index";
 import {
@@ -242,5 +242,28 @@ describe("Directive 006 reporting & One consolidation", () => {
     expect(r.refund.totalPaise).toBe(calc.totalPaise);
     expect(r.refund.taxPaise).toBe(calc.taxPaise);
     expect(r.refund.discountPaise).toBe(calc.discountPaise);
+  });
+});
+
+describe("E2E fix: refund report count/list match incl. legacy refunds", () => {
+  it("legacy full refund + partial refund: entries = count, sum = refundsPaise", () => {
+    const { pos, ledger, accId } = fixture([prod("p1", 10000)]);
+    const s1 = sell(pos, ledger, accId, [{ productId: "p1", quantity: 1 }], 0, "ck-legacy");
+    const s2 = sell(s1.pos, s1.ledger, accId, [{ productId: "p1", quantity: 2 }], 0, "ck-partial");
+    // Simulate pre-Directive-006 full refund: order row only, no refund record.
+    const legacyPos: PosState = JSON.parse(JSON.stringify(s2.pos));
+    const legacyOrder = legacyPos.orders.find((o) => o.id === s1.order.id)!;
+    legacyOrder.status = "refunded"; legacyOrder.refundedPaise = legacyOrder.totalPaise;
+    legacyOrder.refundBusinessDate = "2026-12-16"; legacyOrder.refundReason = "Legacy return";
+    const r = refund(legacyPos, s2.ledger, accId, s2.order.id,
+      [{ productId: "p1", quantity: 1 }], "r-partial");
+    const report = posSalesReport(r.pos, WS, "2026-12-01", "2026-12-31");
+    const entries = refundReportEntries(r.pos, WS, "2026-12-01", "2026-12-31");
+    expect(report.refundCount).toBe(2);
+    expect(entries).toHaveLength(report.refundCount);
+    expect(entries.reduce((sum, e) => sum + e.totalPaise, 0)).toBe(report.refundsPaise);
+    expect(entries.filter((e) => e.legacy)).toHaveLength(1);
+    expect(entries.find((e) => e.legacy)?.invoiceNumber).toBeTruthy();
+    expect(entries.find((e) => !e.legacy)?.creditNoteNumber).toBeTruthy();
   });
 });

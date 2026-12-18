@@ -10,6 +10,9 @@ import {
   exportSuppliersCsv, supplierHistory, canInvite, createStaffInvitation,
   acceptStaffInvitation, cancelStaffInvitation, changeStaffRole,
   revokeStaffMember, hashInvitationToken,
+  createInventoryItem, postGoodsReceipt, postSupplierPayment,
+  inventoryValuation, lowStockReport, supplierOutstandingPaise,
+  type BaseUnit, type InventoryKind,
   type CartLine, type PosInvoice, type PosOrder, type CreditNote,
   type RefundCondition, type RefundSelection, type Role, type CreditNoteReversalMode, type PricingMode,
 } from "@orbis/business";
@@ -26,7 +29,7 @@ import * as db from "@/lib/supabase-data";
 const VIEWS = [
   { id: "dashboard", label: "Dashboard" }, { id: "checkout", label: "Checkout" },
   { id: "orders", label: "Orders & Invoices" }, { id: "products", label: "Products" },
-  { id: "customers", label: "Customers" }, { id: "suppliers", label: "Suppliers" }, { id: "expenses", label: "Expenses" }, { id: "reports", label: "Reports" },
+  { id: "customers", label: "Customers" }, { id: "suppliers", label: "Suppliers" }, { id: "inventory", label: "Inventory" }, { id: "expenses", label: "Expenses" }, { id: "reports", label: "Reports" },
   { id: "settings", label: "Settings & Staff" },
 ];
 
@@ -245,6 +248,18 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
           notes: (x.notes as string) ?? "", createdBy: x.created_by as string,
           createdAt: x.created_at as string, updatedAt: x.updated_at as string,
         })),
+        inventoryItems: ((t.inventoryItems ?? []) as Record<string, unknown>[]).map((x) => ({
+          id: x.id as string, workspaceId: wsId, name: x.name as string,
+          sku: (x.sku as string) ?? null, kind: x.kind as InventoryKind,
+          baseUnit: x.base_unit as BaseUnit, onHandMilli: Number(x.on_hand_milli),
+          valuePaise: Number(x.value_paise),
+          reorderLevelMilli: x.reorder_level_milli === null ? null : Number(x.reorder_level_milli),
+          parLevelMilli: x.par_level_milli === null ? null : Number(x.par_level_milli),
+          allowFractionalPieces: Boolean(x.allow_fractional_pieces),
+          productId: (x.product_id as string) ?? null, conversions: [],
+          archivedAt: (x.archived_at as string) ?? null, createdBy: x.created_by as string,
+          createdAt: x.created_at as string, updatedAt: x.updated_at as string,
+        })),
         staffMembers: (t.members as Record<string, unknown>[]).map((m) => ({
           userId: m.user_id as string, email: m.user_id as string,
           role: m.role as Role, joinedAt: m.created_at as string,
@@ -363,6 +378,7 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
       {effectiveView === "orders" && <Orders state={state} ws={ws} user={user} apply={apply} run={run} />}
       {effectiveView === "products" && <Products state={state} ws={ws} user={user} apply={apply} run={run} />}
       {effectiveView === "customers" && <Customers state={state} ws={ws} user={user} apply={apply} run={run} />}
+      {effectiveView === "inventory" && <Inventory state={state} ws={ws} user={user} apply={apply} run={run} />}
       {effectiveView === "suppliers" && <Suppliers state={state} ws={ws} user={user} apply={apply} run={run} />}
       {effectiveView === "expenses" && <Expenses state={state} ws={ws} user={user} apply={apply} run={run} />}
       {effectiveView === "reports" && <Reports state={state} ws={ws} />}
@@ -1058,7 +1074,7 @@ function Products({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
               mutate((n) => { n.pos.categories.push({ id: uid("pcat"), workspaceId: ws, name: newCat.trim(), archivedAt: null }); }, "Category added.", () => db.insertPosCategory(ws, newCat.trim())); setNewCat(""); }}>Add</button>
           </div>
           <p className="mt-2 text-sm text-slate-500">{state.pos.categories.filter((c) => !c.archivedAt).map((c) => c.name).join(" · ")}</p>
-          <p className="mt-2 text-xs text-slate-500">Suppliers live in the Suppliers tab. Inventory is basic stock counting with deduction on sale. Recipes/ingredients/COGS are deferred — no fake profit numbers.</p>
+          <p className="mt-2 text-xs text-slate-500">Suppliers live in the Suppliers tab. Inventory is basic stock counting with deduction on sale. Inventory subledger (007B.2 Stage A) is in the Inventory tab; recipes/COGS at checkout are Stage B — no fake profit numbers.</p>
         </Card>
       </div>
     </div>
@@ -1366,6 +1382,143 @@ function Customers({ state, ws, user, apply, run }: Ctx & { user: { id: string }
     </div>
   );
 }
+
+function Inventory({ state, ws, user, apply, run }: Ctx & { user: { id: string } }) {
+  const [form, setForm] = useState({ name: "", kind: "ingredient", baseUnit: "ml", reorder: "" });
+  const [receipt, setReceipt] = useState({ itemId: "", supplierId: "", qty: "", unit: "l", price: "", invoiceRef: "" });
+  if (state.role === "cashier") return <EmptyState title="Cashiers cannot access inventory costs" />;
+  const valuation = inventoryValuation(state.pos, ws, state.role as Role);
+  const low = lowStockReport(state.pos, ws, state.role as Role);
+  const today = dateInTimezone(state.pos.profile.timezone);
+  const addItem = () => void run(async () => {
+    const reorderLevelMilli = form.reorder ? Math.round(Number(form.reorder) * 1000) : null;
+    if (SUPABASE_MODE) {
+      await db.insertInventoryItem({ workspace_id: ws, name: form.name.trim(), kind: form.kind,
+        base_unit: form.baseUnit, reorder_level_milli: reorderLevelMilli, created_by: user.id });
+    } else {
+      const r = createInventoryItem(state.pos, state.ledger, { workspaceId: ws, name: form.name,
+        kind: form.kind as InventoryKind, baseUnit: form.baseUnit as BaseUnit,
+        reorderLevelMilli, actorId: user.id, role: state.role as Role });
+      apply({ ...state, pos: r.pos, ledger: r.ledger });
+    }
+    setForm({ name: "", kind: "ingredient", baseUnit: "ml", reorder: "" });
+  }, "Inventory item added.");
+  const receive = () => void run(async () => {
+    const line = { itemId: receipt.itemId, purchaseQtyMilli: Math.round(Number(receipt.qty) * 1000),
+      purchaseUnit: receipt.unit, unitPricePaisePerPurchaseUnit: parseRupees(receipt.price) };
+    if (SUPABASE_MODE) {
+      await db.rpcPostGoodsReceipt({ p_workspace_id: ws, p_supplier_id: receipt.supplierId,
+        p_purchase_order_id: null, p_supplier_invoice_ref: receipt.invoiceRef,
+        p_received_on: today,
+        p_lines: [{ item_id: line.itemId, purchase_qty_milli: line.purchaseQtyMilli,
+          purchase_unit: line.purchaseUnit, unit_price_paise: line.unitPricePaisePerPurchaseUnit }],
+        p_discount_paise: 0, p_delivery_charge_paise: 0, p_tax_treatment: "included_in_cost",
+        p_direct_purchase_reason: "direct purchase", p_over_receipt_override_reason: null,
+        p_idempotency_key: uid("gr") });
+    } else {
+      const r = postGoodsReceipt(state.pos, state.ledger, { workspaceId: ws,
+        supplierId: receipt.supplierId, receivedOn: today, supplierInvoiceRef: receipt.invoiceRef,
+        directPurchaseReason: "direct purchase", lines: [line],
+        actorId: user.id, role: state.role as Role, idempotencyKey: uid("gr") });
+      apply({ ...state, pos: r.pos, ledger: r.ledger });
+    }
+  }, "Goods receipt posted; payable recorded (not an expense).");
+  const paySupplier = (supplierId: string) => void run(async () => {
+    const account = state.ledger.accounts.find((a) => a.workspaceId === ws && a.kind === "asset" && !a.archivedAt);
+    if (!account) throw new Error("No business asset account");
+    if (SUPABASE_MODE) {
+      const outstanding = await db.rpcSupplierOutstanding(ws, supplierId);
+      if (outstanding <= 0) throw new Error("Nothing outstanding");
+      await db.rpcPostSupplierPayment({ p_workspace_id: ws, p_supplier_id: supplierId,
+        p_paid_on: today, p_amount_paise: outstanding, p_method: "bank",
+        p_account_id: account.id, p_reference_note: "", p_allocations: null,
+        p_advance_approved_by_owner: false, p_idempotency_key: uid("spay") });
+    } else {
+      const outstanding = supplierOutstandingPaise(state.pos, ws, supplierId);
+      if (outstanding <= 0) throw new Error("Nothing outstanding");
+      const r = postSupplierPayment(state.pos, state.ledger, { workspaceId: ws, supplierId,
+        paidOn: today, amountPaise: outstanding, method: "bank", accountId: account.id,
+        actorId: user.id, role: state.role as Role, idempotencyKey: uid("spay") });
+      apply({ ...state, pos: r.pos, ledger: r.ledger });
+    }
+  }, "Supplier paid; payable settled.");
+  return (
+    <div className="space-y-4">
+      <Card>
+        <h2 className="mb-2 font-semibold">Inventory (007B.2 Stage A)</h2>
+        <p className="mb-3 text-xs text-slate-500">Weighted-average costing. Receipts capitalise
+          stock + payable; supplier payments are not operating expenses. Checkout consumption
+          and recipes are Stage B. Total value {formatINR(valuation.totalValuePaise)}.</p>
+        <div className="grid gap-3 sm:grid-cols-4">
+          <div><label htmlFor="inv-name">Item name</label>
+            <input id="inv-name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} /></div>
+          <div><label htmlFor="inv-kind">Kind</label>
+            <select id="inv-kind" value={form.kind} onChange={(e) => setForm({ ...form, kind: e.target.value })}>
+              <option value="ingredient">Ingredient</option><option value="finished_good">Finished good</option>
+              <option value="packaging">Packaging</option><option value="consumable">Consumable</option></select></div>
+          <div><label htmlFor="inv-unit">Base unit</label>
+            <select id="inv-unit" value={form.baseUnit} onChange={(e) => setForm({ ...form, baseUnit: e.target.value })}>
+              <option value="g">g</option><option value="ml">ml</option><option value="pcs">pcs</option></select></div>
+          <div><label htmlFor="inv-reorder">Reorder level (base units)</label>
+            <input id="inv-reorder" inputMode="decimal" value={form.reorder}
+              onChange={(e) => setForm({ ...form, reorder: e.target.value })} /></div>
+        </div>
+        <button className="btn mt-3" disabled={!form.name.trim()} onClick={addItem}>Add item</button>
+      </Card>
+      <Card>
+        <h2 className="mb-2 font-semibold">Receive goods (direct purchase)</h2>
+        <div className="grid gap-3 sm:grid-cols-3">
+          <div><label htmlFor="gr-item">Item</label>
+            <select id="gr-item" value={receipt.itemId} onChange={(e) => setReceipt({ ...receipt, itemId: e.target.value })}>
+              <option value="">Select item</option>
+              {valuation.rows.map((r) => <option key={r.itemId} value={r.itemId}>{r.name}</option>)}</select></div>
+          <div><label htmlFor="gr-supplier">Supplier</label>
+            <select id="gr-supplier" value={receipt.supplierId} onChange={(e) => setReceipt({ ...receipt, supplierId: e.target.value })}>
+              <option value="">Select supplier</option>
+              {state.pos.suppliers.filter((x) => x.workspaceId === ws && !x.archivedAt)
+                .map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}</select></div>
+          <div><label htmlFor="gr-qty">Quantity</label>
+            <input id="gr-qty" inputMode="decimal" value={receipt.qty}
+              onChange={(e) => setReceipt({ ...receipt, qty: e.target.value })} /></div>
+          <div><label htmlFor="gr-unit">Purchase unit</label>
+            <input id="gr-unit" value={receipt.unit} onChange={(e) => setReceipt({ ...receipt, unit: e.target.value })} /></div>
+          <div><label htmlFor="gr-price">Price per unit (₹)</label>
+            <input id="gr-price" inputMode="decimal" value={receipt.price}
+              onChange={(e) => setReceipt({ ...receipt, price: e.target.value })} /></div>
+          <div><label htmlFor="gr-ref">Supplier invoice ref</label>
+            <input id="gr-ref" value={receipt.invoiceRef}
+              onChange={(e) => setReceipt({ ...receipt, invoiceRef: e.target.value })} /></div>
+        </div>
+        <button className="btn mt-3" disabled={!receipt.itemId || !receipt.supplierId || !receipt.qty || !receipt.price}
+          onClick={receive}>Post goods receipt</button>
+      </Card>
+      <Card>
+        <h2 className="mb-2 font-semibold">Stock valuation{low.length ? ` · ${low.length} low` : ""}</h2>
+        {valuation.rows.length === 0 ? <EmptyState title="No inventory items" /> : (
+          <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+            {valuation.rows.map((r) => (
+              <li key={r.itemId} className="flex flex-wrap justify-between gap-2 py-2 text-sm">
+                <span><strong>{r.name}</strong> ({r.kind})
+                  <span className="block text-xs text-slate-500">
+                    {(r.onHandMilli / 1000).toLocaleString("en-IN")} {r.baseUnit}
+                    {r.avgCostPaisePerBaseUnit !== null && ` · avg ${formatINR(r.avgCostPaisePerBaseUnit)}/${r.baseUnit}`}
+                    {low.some((l) => l.itemId === r.itemId) && " · LOW STOCK"}</span></span>
+                <span>{formatINR(r.valuePaise)}</span>
+              </li>))}
+          </ul>)}
+        {!SUPABASE_MODE && state.pos.suppliers.filter((x) => x.workspaceId === ws && !x.archivedAt).map((x) => {
+          const outstanding = supplierOutstandingPaise(state.pos, ws, x.id);
+          return outstanding !== 0 ? (
+            <p key={x.id} className="mt-2 flex flex-wrap items-center justify-between text-sm">
+              <span>{x.name}: outstanding {formatINR(outstanding)}</span>
+              {outstanding > 0 && <button className="btn-ghost" onClick={() => paySupplier(x.id)}>Pay in full</button>}
+            </p>) : null;
+        })}
+      </Card>
+    </div>
+  );
+}
+
 
 function Suppliers({ state, ws, user, apply, run }: Ctx & { user: { id: string } }) {
   const [query, setQuery] = useState(""); const [showArchived, setShowArchived] = useState(false);

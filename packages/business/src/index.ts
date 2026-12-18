@@ -11,6 +11,7 @@
 export * from "./pdf";
 export * from "./inventory";
 export * from "./recipes";
+export * from "./profitability";
 import { percentOf, assertPaise, allocateProportional, mulQty, add, type Paise } from "@orbis/money";
 import {
   uid, payloadFingerprint, assertWorkspaceWritable, assertValidDate,

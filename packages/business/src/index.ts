@@ -692,6 +692,59 @@ export function posSalesReport(pos: PosState, workspaceId: string, fromDate: str
     netPaise: grossPaise - refundsPaise, taxPaise, discountPaise, byMethod };
 }
 
+export interface RefundReportEntry {
+  id: string; orderId: string; creditNoteNumber: string | null;
+  invoiceNumber: string | null; businessDate: string; reason: string;
+  settlementMethod: string; authorizedBy: string;
+  subtotalPaise: Paise; discountPaise: Paise; taxPaise: Paise; totalPaise: Paise;
+  items: { productName: string; quantity: number }[]; legacy: boolean;
+}
+
+/**
+ * Refund report rows for a period: posted refund records PLUS legacy
+ * full refunds (pre-Directive-006 orders with no refund record), matching
+ * posSalesReport/dailySales refundCount and refundsPaise exactly. Listing
+ * only pos_refunds understated the list vs the headline count/amount.
+ */
+export function refundReportEntries(
+  pos: PosState, workspaceId: string, fromDate: string, toDate: string,
+): RefundReportEntry[] {
+  assertValidDate(fromDate, "report from date"); assertValidDate(toDate, "report to date");
+  const invoiceOf = (orderId: string) =>
+    pos.invoices.find((i) => i.orderId === orderId)?.invoiceNumber ?? null;
+  const entries: RefundReportEntry[] = (pos.refunds ?? [])
+    .filter((r) => r.workspaceId === workspaceId && r.status === "posted"
+      && r.businessDate >= fromDate && r.businessDate <= toDate)
+    .map((r) => ({
+      id: r.id, orderId: r.orderId, creditNoteNumber: r.creditNoteNumber,
+      invoiceNumber: r.invoiceNumber ?? invoiceOf(r.orderId),
+      businessDate: r.businessDate, reason: r.reason,
+      settlementMethod: r.settlementMethod, authorizedBy: r.authorizedBy,
+      subtotalPaise: r.subtotalPaise, discountPaise: r.discountPaise,
+      taxPaise: r.taxPaise, totalPaise: r.totalPaise,
+      items: r.items.map((i) => ({ productName: i.productName, quantity: i.quantity })),
+      legacy: false,
+    }));
+  const ordersWithRefunds = new Set((pos.refunds ?? []).map((r) => r.orderId));
+  for (const o of pos.orders) {
+    if (o.workspaceId !== workspaceId || o.status !== "refunded" || ordersWithRefunds.has(o.id)
+      || !o.refundBusinessDate || o.refundBusinessDate < fromDate || o.refundBusinessDate > toDate) continue;
+    const pay = pos.payments.find((p) => p.orderId === o.id);
+    entries.push({
+      id: `legacy:${o.id}`, orderId: o.id, creditNoteNumber: null,
+      invoiceNumber: invoiceOf(o.id), businessDate: o.refundBusinessDate,
+      reason: o.refundReason ?? "", settlementMethod: pay?.method ?? "cash",
+      authorizedBy: "", subtotalPaise: o.subtotalPaise,
+      discountPaise: o.discountPaise, taxPaise: o.taxPaise,
+      totalPaise: o.refundedPaise ?? o.totalPaise,
+      items: o.items.map((i) => ({ productName: i.productName, quantity: i.quantity })),
+      legacy: true,
+    });
+  }
+  return entries.sort((a, b) =>
+    b.businessDate.localeCompare(a.businessDate) || b.id.localeCompare(a.id));
+}
+
 /** Tax summary by rate: sale tax on sale date minus refund tax on refund date. */
 export function posTaxSummary(pos: PosState, workspaceId: string, fromDate: string, toDate: string) {
   const byRate = new Map<number, { taxBps: number; grossTaxPaise: Paise; refundTaxPaise: Paise; netTaxPaise: Paise }>();

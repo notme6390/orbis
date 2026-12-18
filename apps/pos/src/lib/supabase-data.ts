@@ -64,13 +64,14 @@ export async function rpcPosExpense(args: {
   paymentMethod: string; accountId: string; vendor: string; notes: string; idempotencyKey: string;
 }) {
   const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
-  const { error } = await sb.rpc("post_pos_expense", {
+  const { data, error } = await sb.rpc("post_pos_expense", {
     p_workspace_id: args.workspaceId, p_category_label: args.categoryLabel,
     p_amount_paise: args.amountPaise, p_expense_date: args.expenseDate,
     p_payment_method: args.paymentMethod, p_account_id: args.accountId,
     p_vendor: args.vendor || null, p_notes: args.notes || null, p_idempotency_key: args.idempotencyKey,
   });
   if (error) throw error;
+  return data as string;
 }
 /**
  * Full POS reporting dataset (Decision 06.8): order items, payments, ledger
@@ -111,6 +112,14 @@ export async function fetchPosTables(workspaceId: string) {
     sb.from("pos_customers").select("*").eq("workspace_id", workspaceId),
     sb.from("pos_refund_reversals").select("*").eq("workspace_id", workspaceId),
   ]);
+  // Directive 007B.1 tables: tolerate pre-migration database similarly.
+  const [suppliers, invitations, members] = await Promise.all([
+    sb.from("pos_suppliers").select("*").eq("workspace_id", workspaceId),
+    sb.from("staff_invitations").select("id,workspace_id,email,role,expires_at,status,created_at")
+      .eq("workspace_id", workspaceId),
+    sb.from("workspace_memberships").select("user_id,role,created_at")
+      .eq("workspace_id", workspaceId),
+  ]);
   return {
     products: products.data ?? [], categories: categories.data ?? [],
     orders: orders.data ?? [], orderItems: orderItems.data ?? [],
@@ -124,6 +133,9 @@ export async function fetchPosTables(workspaceId: string) {
     refundsAvailable,
     customers: customers.error ? [] : (customers.data ?? []),
     refundReversals: refundReversals.error ? [] : (refundReversals.data ?? []),
+    suppliers: suppliers.error ? [] : (suppliers.data ?? []),
+    invitations: invitations.error ? [] : (invitations.data ?? []),
+    members: members.error ? [] : (members.data ?? []),
   };
 }
 
@@ -229,4 +241,51 @@ export async function rpcReverseCreditNote(args: {
     p_idempotency_key: args.idempotencyKey,
   });
   if (error) throw error; return data as Record<string, unknown>;
+}
+
+/** Directive 007B.1 suppliers + staff invitations. */
+export async function insertSupplier(row: Record<string, unknown>) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { error } = await sb.from("pos_suppliers").insert(row); if (error) throw error;
+}
+export async function updateSupplier(id: string, patch: Record<string, unknown>) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { error } = await sb.from("pos_suppliers").update(patch).eq("id", id); if (error) throw error;
+}
+export async function rpcLinkExpenseSupplier(expenseId: string, supplierId: string | null) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { error } = await sb.rpc("link_expense_supplier",
+    { p_expense_id: expenseId, p_supplier_id: supplierId });
+  if (error) throw error;
+}
+export async function rpcCreateStaffInvitation(args: {
+  workspaceId: string; email: string; role: string; tokenHash: string;
+}) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("create_staff_invitation", {
+    p_workspace_id: args.workspaceId, p_email: args.email, p_role: args.role,
+    p_token_hash: args.tokenHash, p_expires_in_days: 7 });
+  if (error) throw error; return data;
+}
+export async function rpcAcceptStaffInvitation(tokenHash: string) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("accept_staff_invitation", { p_token_hash: tokenHash });
+  if (error) throw error; return data;
+}
+export async function rpcCancelStaffInvitation(invitationId: string) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { error } = await sb.rpc("cancel_staff_invitation", { p_invitation_id: invitationId });
+  if (error) throw error;
+}
+export async function rpcChangeStaffRole(workspaceId: string, userId: string, role: string) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { error } = await sb.rpc("change_staff_role",
+    { p_workspace_id: workspaceId, p_user_id: userId, p_new_role: role });
+  if (error) throw error;
+}
+export async function rpcRevokeStaffMember(workspaceId: string, userId: string) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { error } = await sb.rpc("revoke_staff_member",
+    { p_workspace_id: workspaceId, p_user_id: userId });
+  if (error) throw error;
 }

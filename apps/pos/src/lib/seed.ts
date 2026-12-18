@@ -39,7 +39,11 @@ export function demoSeed(): PosAppState {
       prod("Chocolate Cake Slice", 140, 2, 8), prod("Brownie", 90, 2, 3),
     ],
     orders: [], payments: [], invoices: [],
-    suppliers: [{ id: uid("sup"), workspaceId: BIZ_WS, name: "Demo Dairy Supplier", phone: "", archivedAt: null }],
+    suppliers: [{ id: uid("sup"), workspaceId: BIZ_WS, name: "Demo Dairy Supplier", phone: "",
+      contactPerson: "Demo Contact", email: "", address: "", category: "dairy", notes: "",
+      archivedAt: null, createdBy: "demo-owner" }],
+    staffMembers: [{ userId: "demo-owner", email: "owner@demo.invalid", role: "owner", joinedAt: "2026-12-01" }],
+    staffInvitations: [],
     held: [], nextInvoiceSeq: 1, inventoryAdjustments: [],
     refunds: [], creditNotes: [], nextCreditNoteSeq: 1,
   };

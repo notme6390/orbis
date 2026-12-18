@@ -9,7 +9,7 @@
 import type { Paise } from "@orbis/money";
 import { assertValidDate, dateInTimezone, DEFAULT_TIMEZONE, type LedgerState } from "@orbis/personal";
 import type { PosState, Role, OrderItemSnapshot } from "./index";
-import { inventoryValuation, lowStockReport, supplierAgeing, receiptOpenPaise, wastageReport, uncostedQtyMilliOf } from "./inventory";
+import { inventoryValuation, lowStockReport, supplierAgeing, receiptAgeingComponents, wastageReport } from "./inventory";
 
 export type CostingClass = "fully_costed" | "partially_costed" | "uncosted";
 export function classifyLine(i: OrderItemSnapshot): CostingClass {
@@ -224,27 +224,47 @@ export function inventoryAnalytics(pos: PosState, input: {
   const openingValue = valueAt(dayBefore, true);
   const closingValue = valueAt(input.toDate, true);
   const movements = (pos.stockMovements ?? []).filter(m => m.workspaceId === input.workspaceId);
-  const hasUncosted = (pos.inventoryItems ?? []).some(i =>
-    i.workspaceId === input.workspaceId && uncostedQtyMilliOf(i) > 0);
-  const cogsKnown = movements.filter(m => m.type === "consumption"
-    && m.businessDate >= input.fromDate && m.businessDate <= input.toDate)
-    .reduce((s, m) => s - m.valuePaise, 0)
-    - movements.filter(m => m.type === "refund_restock"
-    && m.businessDate >= input.fromDate && m.businessDate <= input.toDate)
-    .reduce((s, m) => s + m.valuePaise, 0);
+  // Uncosted pool at a date, from signed movement pool deltas (not merely
+  // today's items): period-end state must not change with later receipts.
+  const poolAt = (date: string) => movements
+    .filter(m => m.businessDate <= date)
+    .reduce((sum, m) => sum + (m.uncostedQtyMilli ?? 0), 0);
+  const openingUncostedQtyMilli = poolAt(dayBefore);
+  const closingUncostedQtyMilli = poolAt(input.toDate);
+  const inPeriod = movements.filter(m =>
+    m.businessDate >= input.fromDate && m.businessDate <= input.toDate);
+  // Uncosted quantity consumed in period makes known COGS incomplete even
+  // if the pool is empty by period end.
+  const uncostedConsumedQtyMilli = inPeriod
+    .filter(m => m.type === "consumption")
+    .reduce((sum, m) => sum + Math.max(-(m.uncostedQtyMilli ?? 0), 0), 0);
+  const cogsKnown = inPeriod.filter(m => m.type === "consumption")
+    .reduce((s2, m) => s2 - m.valuePaise, 0)
+    - inPeriod.filter(m => m.type === "refund_restock")
+    .reduce((s2, m) => s2 + m.valuePaise, 0);
+  const periodDays = Math.round((Date.parse(input.toDate) - Date.parse(input.fromDate)) / 86_400_000) + 1;
+  // Directive 008 (ORB-024): no assumed-zero opening estimate. Turnover is
+  // N/A unless opening AND closing known valuations exist, no uncosted
+  // pool/consumption touches the period, average value is positive and
+  // net known COGS is non-negative. Period turnover, not annualised.
   let turnover: number | null = null, turnoverBasis: string;
-  if (closingValue === null) {
+  if (openingValue === null) {
+    turnoverBasis = "N/A: no inventory movement history before period start — opening valuation unknown (not assumed zero)";
+  } else if (closingValue === null) {
     turnoverBasis = "N/A: historical valuation unavailable at period end";
-  } else if (hasUncosted) {
-    turnoverBasis = "N/A: uncosted inventory present — known-value turnover would be misleading";
+  } else if (openingUncostedQtyMilli > 0 || closingUncostedQtyMilli > 0 || uncostedConsumedQtyMilli > 0) {
+    turnoverBasis = "N/A: uncosted inventory/consumption in period — known-value turnover would be misleading";
+  } else if (cogsKnown < 0) {
+    turnoverBasis = "N/A: net known COGS is negative in period (refund restocks exceed consumption)";
   } else {
-    const avg = ((openingValue ?? 0) + closingValue) / 2;
+    const avg = (openingValue + closingValue) / 2;
     if (avg <= 0) turnoverBasis = "N/A: average inventory valuation is zero or negative";
     else { turnover = Math.round((cogsKnown / avg) * 10000) / 10000;
-      turnoverBasis = openingValue === null ? "Estimate: opening valuation assumed 0 (no movements before period); COGS (known) / average known valuation" : "COGS (known) / average of opening & closing known valuation from movement history"; }
+      turnoverBasis = `Period turnover (not annualised, ${periodDays} days): net known COGS / average of opening & closing known valuation from movement history`; }
   }
   return { valuation, openingKnownValuePaise: openingValue, closingKnownValuePaise: closingValue,
-    knownCogsPaise: cogsKnown, turnover, turnoverBasis,
+    knownCogsPaise: cogsKnown, turnover, turnoverBasis, periodDays,
+    openingUncostedQtyMilli, closingUncostedQtyMilli, uncostedConsumedQtyMilli,
     wastage: wastageReport(pos, input.workspaceId, input.fromDate, input.toDate),
     lowStock: lowStockReport(pos, input.workspaceId, input.role),
     reorderSuggestions: lowStockReport(pos, input.workspaceId, input.role)
@@ -262,29 +282,36 @@ export function supplierAgeingReport(pos: PosState, input: {
       const receipts = (pos.goodsReceipts ?? [])
         .filter(r => r.workspaceId === input.workspaceId && r.supplierId === s.id && r.status === "posted")
         .map(r => {
-          const outstandingPaise = receiptOpenPaise(pos, r);
+          const { paymentAllocatedPaise, returnedPaise, outstandingPaise } =
+            receiptAgeingComponents(pos, r);
           const daysOverdue = Math.floor((Date.parse(input.asOf) - Date.parse(r.dueOn)) / 86_400_000);
           const bucket = outstandingPaise <= 0 ? "settled" : daysOverdue <= 0 ? "current"
             : daysOverdue <= 30 ? "1-30" : daysOverdue <= 60 ? "31-60" : "over-60";
+          // ORB-022: payment allocations and linked returns separated;
+          // allocatedPaise now means payment allocations ONLY.
           return { receiptId: r.id, receivedOn: r.receivedOn, dueOn: r.dueOn,
             totalPayablePaise: r.totalPayablePaise,
-            allocatedPaise: r.totalPayablePaise - outstandingPaise,
-            outstandingPaise, daysOverdue, bucket };
+            paymentAllocatedPaise, allocatedPaise: paymentAllocatedPaise,
+            returnedPaise, outstandingPaise, daysOverdue, bucket };
         });
       return { supplierId: s.id, supplierName: s.name, ...ageing,
         totalOutstandingPaise: ageing.outstandingPaise, receipts };
     })
     .filter(r => r.totalOutstandingPaise !== 0 || r.receipts.length > 0);
   return { asOf: input.asOf, rows,
+    totalGrossOpenPaise: rows.reduce((s, r) => s + r.grossOpenPaise, 0),
+    totalUnallocatedAdvancePaise: rows.reduce((s, r) => s + r.unallocatedAdvancePaise, 0),
+    totalUnlinkedReturnsPaise: rows.reduce((s, r) => s + r.unlinkedReturnsPaise, 0),
     totalOutstandingPaise: rows.reduce((s, r) => s + r.totalOutstandingPaise, 0) };
 }
 export function supplierAgeingCsv(pos: PosState, input: { workspaceId: string; asOf: string; role: Role }): string {
   const r = supplierAgeingReport(pos, input);
-  const head = "supplier,receipt_id,received_on,due_on,total_payable_paise,allocated_paise,outstanding_paise,days_overdue,bucket";
+  const head = "supplier,receipt_id,received_on,due_on,total_payable_paise,payment_allocated_paise,returned_paise,outstanding_paise,days_overdue,bucket";
   const lines: string[] = [head];
   for (const s of r.rows) for (const rec of s.receipts) {
     lines.push([s.supplierName, rec.receiptId, rec.receivedOn, rec.dueOn, rec.totalPayablePaise,
-      rec.allocatedPaise, rec.outstandingPaise, rec.daysOverdue, rec.bucket].map(csvCell).join(","));
+      rec.paymentAllocatedPaise, rec.returnedPaise, rec.outstandingPaise,
+      rec.daysOverdue, rec.bucket].map(csvCell).join(","));
   }
   return lines.join("\n") + "\n";
 }
@@ -330,14 +357,28 @@ export function managementPnl(pos: PosState, ledger: LedgerState, input: {
     knownCogsPaise: t.knownCogsPaise, fullyCostedCogsPaise: t.fullyCostedCogsPaise,
     grossProfitFullyCostedPaise: fullyGross,
     grossMarginFullyCostedBps: t.fullyCostedGrossMarginBps,
-    completeness: t.completeness, warnings: prof.warnings,
+    completeness: t.completeness,
+    warnings: (t.completeness === "incomplete" || wastage.totalUncostedQtyMilli > 0)
+      ? [...prof.warnings, "Net operating profit N/A: incomplete costing (see netOperatingProfitBasis)."]
+      : prof.warnings,
     wastageKnownCostPaise: wastage.totalKnownCostPaise,
     wastageUncostedQtyMilli: wastage.totalUncostedQtyMilli,
     operatingExpensesPaise: opex,
-    // Net operating profit on the fully-costed population only, labelled;
-    // opex/wastage are business-wide, so this is management estimate when
-    // coverage incomplete (warning propagates).
-    netOperatingProfitFullyCostedBasisPaise: fullyGross - wastage.totalKnownCostPaise - opex,
+    // Directive 008 (ORB-021): net operating profit is N/A (null) when
+    // cost coverage is incomplete or wastage has uncosted quantity —
+    // business-wide opex/wastage cannot be netted against a partial
+    // fully-costed gross profit to present a profit figure. Fully-costed
+    // gross profit above remains, labelled as its own population.
+    netOperatingProfitFullyCostedBasisPaise:
+      (t.completeness === "incomplete" || wastage.totalUncostedQtyMilli > 0)
+        ? null
+        : fullyGross - wastage.totalKnownCostPaise - opex,
+    netOperatingProfitBasis:
+      t.completeness === "incomplete"
+        ? "N/A: incomplete cost coverage — net operating profit cannot be stated; fully-costed gross profit covers fully-costed sales only"
+        : wastage.totalUncostedQtyMilli > 0
+          ? "N/A: uncosted wastage in period — net operating profit cannot be stated"
+          : "Fully-costed gross profit - known wastage - operating expenses (complete cost coverage)",
     cashFlow: { saleCashPaise: saleCash, refundCashPaise: refundCash,
       supplierPaymentsPaise: supplierPaymentsCash, ownerNetPaise: ownerNetCash,
       operatingExpensesCashPaise: opex },

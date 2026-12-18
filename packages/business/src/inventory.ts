@@ -993,9 +993,18 @@ export function supplierOutstandingPaise(pos: PosState, workspaceId: string, sup
     .reduce((s, r) => s + r.valuePaise, 0);
   return open - advances - unlinkedReturns;
 }
+/**
+ * Directive 008 (ORB-022): ageing separation. Buckets age GROSS open
+ * receipts only; unallocated advances and unlinked supplier returns are
+ * separate credit components, never netted silently into buckets.
+ * Identity: outstanding = grossOpen - unallocatedAdvance - unlinkedReturns
+ * (receipt opens are non-negative by allocation/return caps).
+ * advancePaise = unallocatedAdvance + unlinkedReturns (total credit),
+ * reported even when net outstanding is still positive.
+ */
 export function supplierAgeing(pos: PosState, workspaceId: string, supplierId: string, asOf: string) {
   assertValidDate(asOf, "as-of date");
-  const buckets = { currentPaise: 0, days1To30Paise: 0, days31To60Paise: 0, over60Paise: 0, advancePaise: 0 };
+  const buckets = { currentPaise: 0, days1To30Paise: 0, days31To60Paise: 0, over60Paise: 0 };
   for (const r of (pos.goodsReceipts ?? []).filter(
     (x) => x.workspaceId === workspaceId && x.supplierId === supplierId && x.status === "posted")) {
     const open = receiptOpenPaise(pos, r);
@@ -1006,9 +1015,31 @@ export function supplierAgeing(pos: PosState, workspaceId: string, supplierId: s
     else if (overdue <= 60) buckets.days31To60Paise += open;
     else buckets.over60Paise += open;
   }
+  const grossOpenPaise = buckets.currentPaise + buckets.days1To30Paise
+    + buckets.days31To60Paise + buckets.over60Paise;
+  const unallocatedAdvancePaise = (pos.supplierPayments ?? [])
+    .filter((p) => p.workspaceId === workspaceId && p.supplierId === supplierId && p.status === "posted")
+    .reduce((sum, p) => sum + p.unallocatedPaise, 0);
+  const unlinkedReturnsPaise = (pos.supplierReturns ?? [])
+    .filter((r) => r.workspaceId === workspaceId && r.supplierId === supplierId && !r.receiptId)
+    .reduce((sum, r) => sum + r.valuePaise, 0);
   const outstanding = supplierOutstandingPaise(pos, workspaceId, supplierId);
-  if (outstanding < 0) buckets.advancePaise = -outstanding;
-  return { ...buckets, outstandingPaise: outstanding };
+  return { ...buckets, grossOpenPaise, unallocatedAdvancePaise, unlinkedReturnsPaise,
+    advancePaise: unallocatedAdvancePaise + unlinkedReturnsPaise,
+    netCreditPaise: Math.max(-outstanding, 0), outstandingPaise: outstanding };
+}
+/** Per-receipt separation: payment allocations vs linked returns (ORB-022). */
+export function receiptAgeingComponents(pos: PosState, receipt: GoodsReceipt) {
+  const paymentAllocatedPaise = (pos.supplierPayments ?? [])
+    .filter((p) => p.status === "posted")
+    .flatMap((p) => p.allocations)
+    .filter((a) => a.receiptId === receipt.id)
+    .reduce((s, a) => s + a.amountPaise, 0);
+  const returnedPaise = (pos.supplierReturns ?? [])
+    .filter((r) => r.receiptId === receipt.id)
+    .reduce((s, r) => s + r.valuePaise, 0);
+  return { paymentAllocatedPaise, returnedPaise,
+    outstandingPaise: receiptOpenPaise(pos, receipt) };
 }
 
 export function postSupplierPayment(pos: PosState, ledger: LedgerState, input: {

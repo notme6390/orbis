@@ -1,14 +1,13 @@
 # ORBIS — Project Status
 
-**PM Directive 006 implemented locally (2026-12-18):** partial POS refunds
-& credit notes on branch `feature/pos-partial-refunds` (from Directive 005
-closure `a0e3c36` / verified `f4f2de4` tree). Domain exact allocation,
-migration `20261218000100_pos_partial_refunds.sql`, POS refund UI,
-reporting. Tests **57/57**, typecheck/lint/build pass (all 3 apps);
-migration + Tests A/B/D/E verified on embedded Postgres; npm audit blocked
-locally (CI to confirm). NOT applied to orbis-dev, NOT deployed, PR #1
-unmerged, no production. Next (needs approval): apply migration to
-orbis-dev → live acceptance (36 checks) → one batched POS preview + E2E.
+**PM Directive 006 live-verified (2026-12-18):** partial POS refunds
+& credit notes on branch `feature/pos-partial-refunds` (remote head
+`63894ad`, CI #106 green incl. npm audit gate). Tests **57/57**,
+typecheck/lint/build pass (all 3 apps). Migration
+`20261218000100_pos_partial_refunds.sql` applied to orbis-dev
+("Success"); live acceptance **36/36 PASSED (run mxt4kzv4)** incl.
+Test C true concurrency. NOT deployed, PR #1 unmerged, no production.
+Next (needs approval): one batched POS preview + browser E2E/screenshots.
 See `docs/audit/PARTIAL_REFUNDS_TEST_RESULTS.md`.
 
 **PM Directive 005 Phase C PASSED (2026-12-17):** fresh disposable

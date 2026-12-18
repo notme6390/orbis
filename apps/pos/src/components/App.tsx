@@ -1417,14 +1417,34 @@ function ProfitabilityCard({ state, ws }: { state: PosAppState; ws: string }) {
           <input type="date" aria-label="To date" value={to} onChange={(e) => setTo(e.target.value)} /></>)}
         <span className="self-center text-xs text-slate-500">{range.fromDate} → {range.toDate} ({state.pos.profile.timezone})</span>
       </div>
-      {SUPABASE_MODE ? (remote ? (
+      {SUPABASE_MODE ? (remote ? (<>
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
           <Stat label="Net revenue (ex-tax)" value={formatINR(num("total_net_revenue_paise"))} />
-          <Stat label="Fully-costed net revenue" value={formatINR(num("fully_costed_net_revenue_paise"))} />
+          <Stat label="Fully-costed net revenue" value={formatINR(num("fully_costed_net_revenue_paise"))}
+            sub={`Partial ${formatINR(num("partially_costed_net_revenue_paise"))} · Uncosted ${formatINR(num("uncosted_net_revenue_paise"))}`} />
           <Stat label="Known COGS" value={formatINR(num("known_cogs_paise"))} />
           <Stat label="Fully-costed gross profit" value={formatINR(num("fully_costed_gross_profit_paise"))}
-            sub={`Completeness: ${String(remote.completeness ?? "")}`} />
-        </div>) : <p className="text-sm text-slate-500">Loading profitability… (requires Stage C migration)</p>
+            sub={remote.fully_costed_gross_margin_bps == null ? `Margin N/A · ${String(remote.completeness ?? "")}`
+              : `Margin ${(Number(remote.fully_costed_gross_margin_bps) / 100).toFixed(1)}% · ${String(remote.completeness ?? "")}`} />
+        </div>
+        {remote.completeness === "incomplete" && <p className="mt-2 text-xs text-amber-600">
+          Incomplete cost coverage: fully-costed profit/margin apply to fully-costed sales only;
+          partially/uncosted revenue shown separately. Unknown cost is not zero.</p>}
+        {([["By product", remote.by_product], ["By category", remote.by_category]] as const).map(([title, rows]) => {
+          const list = Array.isArray(rows) ? rows as Record<string, unknown>[] : [];
+          return list.length > 0 && (
+            <table key={title} className="mt-3 w-full text-sm"><thead><tr className="text-left text-slate-500">
+              <th className="py-1">{title}</th><th>Qty</th><th>Net revenue</th><th>Known COGS</th><th>Margin</th></tr></thead>
+              <tbody>{list.map((r) => (
+                <tr key={String(r.key)} className="border-t border-slate-100 dark:border-slate-800">
+                  <td className="py-1">{String(r.name ?? "")}</td><td>{Number(r.qty_sold ?? 0)}</td>
+                  <td>{formatINR(Number(r.total_net_revenue_paise ?? 0))}</td>
+                  <td>{formatINR(Number(r.known_cogs_paise ?? 0))}</td>
+                  <td>{r.fully_costed_gross_margin_bps == null ? "N/A"
+                    : `${(Number(r.fully_costed_gross_margin_bps) / 100).toFixed(1)}%`}</td></tr>))}
+              </tbody></table>);
+        })}
+      </>) : <p className="text-sm text-slate-500">Loading profitability… (requires Stage C migration)</p>
       ) : t && (
         <>
           <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
@@ -1440,6 +1460,15 @@ function ProfitabilityCard({ state, ws }: { state: PosAppState; ws: string }) {
             <table className="mt-3 w-full text-sm"><thead><tr className="text-left text-slate-500">
               <th className="py-1">Product</th><th>Qty</th><th>Net revenue</th><th>Known COGS</th><th>Margin</th></tr></thead>
               <tbody>{report!.byProduct.map((r) => (
+                <tr key={r.key} className="border-t border-slate-100 dark:border-slate-800">
+                  <td className="py-1">{r.name}</td><td>{r.qtySold}</td>
+                  <td>{formatINR(r.totalNetRevenuePaise)}</td><td>{formatINR(r.knownCogsPaise)}</td>
+                  <td>{r.fullyCostedGrossMarginBps === null ? "N/A" : `${(r.fullyCostedGrossMarginBps / 100).toFixed(1)}%`}</td></tr>))}
+              </tbody></table>)}
+          {report!.byCategory.length > 0 && (
+            <table className="mt-3 w-full text-sm"><thead><tr className="text-left text-slate-500">
+              <th className="py-1">By category</th><th>Qty</th><th>Net revenue</th><th>Known COGS</th><th>Margin</th></tr></thead>
+              <tbody>{report!.byCategory.map((r) => (
                 <tr key={r.key} className="border-t border-slate-100 dark:border-slate-800">
                   <td className="py-1">{r.name}</td><td>{r.qtySold}</td>
                   <td>{formatINR(r.totalNetRevenuePaise)}</td><td>{formatINR(r.knownCogsPaise)}</td>
@@ -2169,11 +2198,13 @@ function Inventory({ state, ws, user, apply, run }: Ctx & { user: { id: string }
               if (!ageing) return null;
               return (
                 <li key={x.id} className="flex flex-wrap items-center justify-between gap-2 py-1">
-                  <span>{x.name}: outstanding {formatINR(ageing.outstandingPaise)}
+                  <span>{x.name}: net outstanding {formatINR(ageing.outstandingPaise)}
                     <span className="block text-xs text-slate-500">
-                      current {formatINR(ageing.currentPaise)} · 1–30d {formatINR(ageing.days1To30Paise)}
+                      gross open {formatINR(ageing.grossOpenPaise)}: current {formatINR(ageing.currentPaise)}
+                      {" "}· 1–30d {formatINR(ageing.days1To30Paise)}
                       {" "}· 31–60d {formatINR(ageing.days31To60Paise)} · 60d+ {formatINR(ageing.over60Paise)}
-                      {ageing.advancePaise > 0 && ` · advance/credit ${formatINR(ageing.advancePaise)}`}
+                      {ageing.unallocatedAdvancePaise > 0 && ` · unallocated advance ${formatINR(ageing.unallocatedAdvancePaise)}`}
+                      {ageing.unlinkedReturnsPaise > 0 && ` · unlinked returns ${formatINR(ageing.unlinkedReturnsPaise)}`}
                     </span></span>
                   {ageing.outstandingPaise > 0
                     && <button className="btn-ghost" onClick={() => paySupplier(x.id)}>Pay in full</button>}

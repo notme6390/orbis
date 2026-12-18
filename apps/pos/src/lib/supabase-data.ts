@@ -351,8 +351,8 @@ export async function rpcSupplierOutstanding(workspaceId: string, supplierId: st
 
 // Directive 007B.2 Stage B RPCs (migration 20261219000200). All manager+;
 // cashier calls are denied in the database, and recipe/consumption rows are
-// manager-only under RLS. Note: migration 13 has no recipe-archive RPC and
-// no update policy on pos_recipes, so archiving is demo-only for now.
+// manager-only under RLS. Migration 14 adds pos_recipe_archive (manager+,
+// audited; active recipe of a sellable product cannot be archived).
 export async function rpcRecipeCreateDraft(args: {
   workspaceId: string; productId: string; yieldQtyMilli: number;
   lines: { item_id: string; qty_milli: number }[]; idempotencyKey: string;
@@ -368,6 +368,11 @@ export async function rpcRecipeCreateDraft(args: {
 export async function rpcRecipeActivate(recipeId: string) {
   const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
   const { data, error } = await sb.rpc("pos_recipe_activate", { p_recipe_id: recipeId });
+  if (error) throw error; return data as Record<string, unknown>;
+}
+export async function rpcRecipeArchive(recipeId: string) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("pos_recipe_archive", { p_recipe_id: recipeId });
   if (error) throw error; return data as Record<string, unknown>;
 }
 export async function rpcWastagePost(args: {

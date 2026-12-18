@@ -216,13 +216,15 @@ function ManagementPnlCard({ state, bizWs, month }: { state: OneAppState; bizWs:
   const prof = (remote?.profitability ?? {}) as Record<string, unknown>;
   const cash = (remote?.cash_flow ?? {}) as Record<string, unknown>;
   const bal = (remote?.balance_sheet_items ?? {}) as Record<string, unknown>;
-  const rows: [string, number][] = SUPABASE_MODE ? [
+  const rows: [string, number | null][] = SUPABASE_MODE ? [
     ["Net revenue (ex-tax)", Number(prof.total_net_revenue_paise ?? 0)],
     ["Known COGS", Number(prof.known_cogs_paise ?? 0)],
     ["Fully-costed gross profit", Number(prof.fully_costed_gross_profit_paise ?? 0)],
     ["Wastage (known)", Number(remote?.wastage_known_cost_paise ?? 0)],
     ["Operating expenses", Number(remote?.operating_expenses_paise ?? 0)],
-    ["Net operating profit (fully-costed basis)", Number(remote?.net_operating_profit_fully_costed_basis_paise ?? 0)],
+    ["Net operating profit (fully-costed basis)",
+      remote?.net_operating_profit_fully_costed_basis_paise == null ? null
+        : Number(remote.net_operating_profit_fully_costed_basis_paise)],
     ["Supplier payments (cash, not expense)", Number(cash.supplier_payments_paise ?? 0)],
     ["Inventory known value", Number(bal.inventory_known_value_paise ?? 0)],
     ["Supplier liabilities", Number(bal.supplier_liabilities_paise ?? 0)],
@@ -245,9 +247,12 @@ function ManagementPnlCard({ state, bizWs, month }: { state: OneAppState; bizWs:
         cost coverage propagates — fully-costed profit only. Not statutory/GST.</p>
       {SUPABASE_MODE && !remote
         ? <p className="text-sm text-slate-500">Loading P&amp;L… (requires Stage C migration)</p>
-        : <ul className="text-sm">{rows.map(([label, v]) => (
+        : <><ul className="text-sm">{rows.map(([label, v]) => (
             <li key={label} className="flex justify-between border-t border-slate-100 py-1 dark:border-slate-800">
-              <span>{label}</span><span className="font-semibold">{formatINR(v)}</span></li>))}</ul>}
+              <span>{label}</span><span className="font-semibold">{v === null ? "N/A" : formatINR(v)}</span></li>))}</ul>
+          <p className="mt-2 text-xs text-amber-600">{SUPABASE_MODE
+            ? String(remote?.net_operating_profit_basis ?? "")
+            : demo?.netOperatingProfitBasis ?? ""}</p></>}
     </Card>);
 }
 

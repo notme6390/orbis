@@ -6,8 +6,12 @@ import {
   dailySales, posSalesReport, posTaxSummary, refundReportEntries, adjustInventory,
   priorRefundsFor, reverseCreditNote, createCustomer, searchCustomers, customerHistory,
   deleteCustomer, exportCustomersCsv, invoicePdf, creditNotePdf,
+  createSupplier, updateSupplier, setSupplierArchived, searchSuppliers,
+  exportSuppliersCsv, supplierHistory, canInvite, createStaffInvitation,
+  acceptStaffInvitation, cancelStaffInvitation, changeStaffRole,
+  revokeStaffMember, hashInvitationToken,
   type CartLine, type PosInvoice, type PosOrder, type CreditNote,
-  type RefundCondition, type RefundSelection, type Role, type CreditNoteReversalMode,
+  type RefundCondition, type RefundSelection, type Role, type CreditNoteReversalMode, type PricingMode,
 } from "@orbis/business";
 import {
   accountBalance, postTransaction, uid, monthlyFlows,
@@ -22,7 +26,7 @@ import * as db from "@/lib/supabase-data";
 const VIEWS = [
   { id: "dashboard", label: "Dashboard" }, { id: "checkout", label: "Checkout" },
   { id: "orders", label: "Orders & Invoices" }, { id: "products", label: "Products" },
-  { id: "customers", label: "Customers" }, { id: "expenses", label: "Expenses" }, { id: "reports", label: "Reports" },
+  { id: "customers", label: "Customers" }, { id: "suppliers", label: "Suppliers" }, { id: "expenses", label: "Expenses" }, { id: "reports", label: "Reports" },
   { id: "settings", label: "Settings & Staff" },
 ];
 
@@ -62,6 +66,7 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
           currency: "INR" as const, timezone,
           receiptFooter: ((t.profile as Record<string, unknown>).receipt_footer as string) ?? "Thank you",
           invoicePrefix: "INV-", defaultTaxBps: 500,
+          defaultPricingMode: ((t.profile as Record<string, unknown>).default_pricing_mode as PricingMode) ?? "tax_exclusive",
         } : { ...base.pos.profile, workspaceId: wsId, name: "My Business", timezone },
         categories: (t.categories as Record<string, unknown>[]).map((c) => ({ id: c.id as string, workspaceId: wsId, name: c.name as string, archivedAt: (c.archived_at as string | null) ?? null })),
         products: (t.products as Record<string, unknown>[]).map((p) => ({
@@ -70,6 +75,7 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
           taxBps: Number(p.tax_rate_basis_points ?? 500),
           stockQty: p.stock_quantity === null || p.stock_quantity === undefined ? null : Number(p.stock_quantity),
           isAvailable: Boolean(p.is_available), archivedAt: (p.archived_at as string | null) ?? null,
+          pricingMode: (p.pricing_mode as PricingMode | null) ?? undefined,
         })),
         orders: (t.orders as Record<string, unknown>[]).map((o) => ({
           id: o.id as string, workspaceId: wsId, status: (o.status === "refunded" || o.status === "partially_refunded" ? o.status : "completed") as "completed" | "partially_refunded" | "refunded",
@@ -84,6 +90,8 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
               discountAllocatedPaise: Number(i.discount_allocated_paise),
               taxBps: Number(i.tax_rate_basis_points), taxPaise: Number(i.tax_paise),
               lineTotalPaise: Number(i.line_total_paise),
+              pricingMode: (i.pricing_mode as PricingMode | null) ?? undefined,
+              taxablePaise: i.taxable_paise === null || i.taxable_paise === undefined ? undefined : Number(i.taxable_paise),
             })),
           subtotalPaise: Number(o.subtotal_paise), discountPaise: Number(o.discount_paise),
           taxablePaise: Number(o.taxable_paise), taxPaise: Number(o.tax_paise), totalPaise: Number(o.total_paise),
@@ -115,7 +123,11 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
                 lineSubtotalPaise: Number(x.line_subtotal_paise),
                 discountAllocatedPaise: Number(x.discount_allocated_paise),
                 taxBps: Number(x.tax_rate_basis_points), taxPaise: Number(x.tax_paise),
-                lineTotalPaise: Number(x.line_subtotal_paise) - Number(x.discount_allocated_paise) + Number(x.tax_paise),
+                lineTotalPaise: x.line_total_paise === undefined || x.line_total_paise === null
+                  ? Number(x.line_subtotal_paise) - Number(x.discount_allocated_paise) + Number(x.tax_paise)
+                  : Number(x.line_total_paise),
+                pricingMode: (x.pricing_mode as PricingMode | null) ?? undefined,
+                taxablePaise: x.taxable_paise === undefined || x.taxable_paise === null ? undefined : Number(x.taxable_paise),
               })),
               subtotalPaise: Number(snap.subtotal_paise ?? 0),
               discountPaise: Number(snap.discount_paise ?? 0),
@@ -225,7 +237,26 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
           idempotencyKey: r.idempotency_key as string, payloadHash: r.payload_hash as string,
           createdAt: r.created_at as string,
         })),
-        suppliers: [], held: [], nextInvoiceSeq: (t.invoices as unknown[]).length + 1,
+        suppliers: (t.suppliers as Record<string, unknown>[]).map((x) => ({
+          id: x.id as string, workspaceId: wsId, name: x.name as string,
+          phone: (x.phone as string) ?? "", archivedAt: (x.archived_at as string | null) ?? null,
+          contactPerson: (x.contact_person as string) ?? "", email: (x.email as string) ?? "",
+          address: (x.address as string) ?? "", category: (x.category as string) ?? "",
+          notes: (x.notes as string) ?? "", createdBy: x.created_by as string,
+          createdAt: x.created_at as string, updatedAt: x.updated_at as string,
+        })),
+        staffMembers: (t.members as Record<string, unknown>[]).map((m) => ({
+          userId: m.user_id as string, email: m.user_id as string,
+          role: m.role as Role, joinedAt: m.created_at as string,
+        })),
+        staffInvitations: (t.invitations as Record<string, unknown>[]).map((i) => ({
+          id: i.id as string, workspaceId: wsId, email: i.email as string,
+          role: i.role as Exclude<Role, "owner">, tokenHash: "",
+          invitedBy: "", expiresAt: i.expires_at as string,
+          status: i.status as "pending" | "accepted" | "cancelled" | "expired",
+          createdAt: i.created_at as string,
+        })),
+        held: [], nextInvoiceSeq: (t.invoices as unknown[]).length + 1,
         inventoryAdjustments: [],
       };
       const ledger: LedgerState = {
@@ -332,9 +363,10 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
       {effectiveView === "orders" && <Orders state={state} ws={ws} user={user} apply={apply} run={run} />}
       {effectiveView === "products" && <Products state={state} ws={ws} user={user} apply={apply} run={run} />}
       {effectiveView === "customers" && <Customers state={state} ws={ws} user={user} apply={apply} run={run} />}
+      {effectiveView === "suppliers" && <Suppliers state={state} ws={ws} user={user} apply={apply} run={run} />}
       {effectiveView === "expenses" && <Expenses state={state} ws={ws} user={user} apply={apply} run={run} />}
       {effectiveView === "reports" && <Reports state={state} ws={ws} />}
-      {effectiveView === "settings" && <Settings state={state} apply={apply} run={run} setLocal={setLocal} />}
+      {effectiveView === "settings" && <Settings state={state} ws={ws} user={user} apply={apply} run={run} setLocal={setLocal} />}
     </Shell>
   );
 }
@@ -908,7 +940,7 @@ function Products({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
   const [name, setName] = useState(""); const [price, setPrice] = useState("");
   const [catId, setCatId] = useState(""); const [tax, setTax] = useState("5");
   const [stock, setStock] = useState(""); const [newCat, setNewCat] = useState("");
-  const [supplier, setSupplier] = useState("");
+  const [pricingMode, setPricingMode] = useState<PricingMode>("tax_exclusive");
   const promptKey = usePromptIdempotencyKeys();
   const mutate = (fn: (s: PosAppState) => void, ok: string, remote?: () => Promise<void>) => void run(async () => {
     if (state.role === "cashier") throw new Error("Cashiers cannot edit products.");
@@ -928,7 +960,7 @@ function Products({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
       }
       next.pos.products.push({
         id: uid("prod"), workspaceId: ws, categoryId: catId || null, name: name.trim(), sku: "",
-        pricePaise, taxBps, stockQty, isAvailable: true, archivedAt: null,
+        pricePaise, taxBps, stockQty, isAvailable: true, archivedAt: null, pricingMode,
       });
     }, "Product added.", async () => {
       const pricePaise = parseRupees(price);
@@ -938,7 +970,7 @@ function Products({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
       const stockQty = stock === "" ? null : Number(stock);
       if (stockQty !== null && (!Number.isSafeInteger(stockQty) || stockQty < 0)) throw new Error("Stock must be a non-negative integer (blank = untracked)");
       await db.insertPosProduct({ workspace_id: ws, category_id: catId || null, name: name.trim(),
-        price_paise: pricePaise, tax_rate_basis_points: taxBps, stock_quantity: stockQty, is_available: true });
+        price_paise: pricePaise, tax_rate_basis_points: taxBps, stock_quantity: stockQty, is_available: true, pricing_mode: pricingMode });
     });
     setName(""); setPrice("");
   };
@@ -952,7 +984,7 @@ function Products({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
             <tr key={p.id} className={`border-t border-slate-100 dark:border-slate-800 ${p.archivedAt ? "opacity-50" : ""}`}>
               <td className="py-1 font-medium">{p.name}{p.archivedAt ? " (archived)" : ""}</td>
               <td>{state.pos.categories.find((c) => c.id === p.categoryId)?.name ?? "—"}</td>
-              <td>{formatINR(p.pricePaise)}</td><td>{(p.taxBps / 100)}%</td>
+              <td>{formatINR(p.pricePaise)}</td><td>{(p.taxBps / 100)}% {(p.pricingMode ?? state.pos.profile.defaultPricingMode ?? "tax_exclusive") === "tax_inclusive" ? "incl." : "excl."}</td>
               <td>{p.stockQty === null ? "untracked" : p.stockQty}</td>
               <td>{p.isAvailable ? "Yes" : "No"}</td>
               <td className="space-x-2 text-right">
@@ -1002,7 +1034,7 @@ function Products({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
           <h2 className="mb-3 font-semibold">Add product</h2>
           <form onSubmit={submit} className="grid gap-3 sm:grid-cols-2">
             <div><label htmlFor="pn">Name</label><input id="pn" required value={name} onChange={(e) => setName(e.target.value)} /></div>
-            <div><label htmlFor="pp">Price excl. tax (₹)</label><input id="pp" required inputMode="decimal" value={price} onChange={(e) => setPrice(e.target.value)} /></div>
+            <div><label htmlFor="pp">Price (₹)</label><input id="pp" required inputMode="decimal" value={price} onChange={(e) => setPrice(e.target.value)} /></div>
             <div><label htmlFor="pc">Category</label>
               <select id="pc" value={catId} onChange={(e) => setCatId(e.target.value)}>
                 <option value="">None</option>
@@ -1010,24 +1042,23 @@ function Products({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
               </select></div>
             <div><label htmlFor="pt">Tax %</label><input id="pt" inputMode="decimal" value={tax} onChange={(e) => setTax(e.target.value)} /></div>
             <div><label htmlFor="ps">Stock qty (blank = untracked)</label><input id="ps" type="number" min={0} value={stock} onChange={(e) => setStock(e.target.value)} /></div>
+            <div><label htmlFor="pmode">Pricing mode</label>
+              <select id="pmode" value={pricingMode} onChange={(e) => setPricingMode(e.target.value as PricingMode)}>
+                <option value="tax_exclusive">Tax-exclusive</option>
+                <option value="tax_inclusive">Tax-inclusive</option>
+              </select></div>
             <div className="flex items-end"><button className="btn w-full justify-center">Add product</button></div>
           </form>
         </Card>
         <Card>
-          <h2 className="mb-3 font-semibold">Categories & suppliers</h2>
+          <h2 className="mb-3 font-semibold">Categories</h2>
           <div className="flex gap-2">
             <input aria-label="New category" placeholder="New category" value={newCat} onChange={(e) => setNewCat(e.target.value)} />
             <button className="btn" onClick={() => { if (!newCat.trim()) return;
               mutate((n) => { n.pos.categories.push({ id: uid("pcat"), workspaceId: ws, name: newCat.trim(), archivedAt: null }); }, "Category added.", () => db.insertPosCategory(ws, newCat.trim())); setNewCat(""); }}>Add</button>
           </div>
           <p className="mt-2 text-sm text-slate-500">{state.pos.categories.filter((c) => !c.archivedAt).map((c) => c.name).join(" · ")}</p>
-          <div className="mt-4 flex gap-2">
-            <input aria-label="New supplier" placeholder="New supplier" value={supplier} onChange={(e) => setSupplier(e.target.value)} />
-            <button className="btn" onClick={() => { if (!supplier.trim()) return;
-              mutate((n) => { n.pos.suppliers.push({ id: uid("sup"), workspaceId: ws, name: supplier.trim(), phone: "", archivedAt: null }); }, "Supplier added."); setSupplier(""); }}>Add</button>
-          </div>
-          <p className="mt-2 text-sm text-slate-500">{state.pos.suppliers.filter((s) => !s.archivedAt).map((s) => s.name).join(" · ") || "No suppliers"}</p>
-          <p className="mt-2 text-xs text-slate-500">Inventory is basic stock counting with deduction on sale. Recipes/ingredients/COGS are deferred — no fake profit numbers.</p>
+          <p className="mt-2 text-xs text-slate-500">Suppliers live in the Suppliers tab. Inventory is basic stock counting with deduction on sale. Recipes/ingredients/COGS are deferred — no fake profit numbers.</p>
         </Card>
       </div>
     </div>
@@ -1037,10 +1068,10 @@ function Products({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
 function Expenses({ state, ws, user, apply, run }: Ctx & { user: { id: string } }) {
   const [label, setLabel] = useState("Rent"); const [amount, setAmount] = useState("");
   const [vendor, setVendor] = useState(""); const [method, setMethod] = useState<"cash" | "upi" | "card">("cash");
-  const [accountId, setAccountId] = useState("");
+  const [accountId, setAccountId] = useState(""); const [supplierId, setSupplierId] = useState("");
   const accounts = state.ledger.accounts.filter((a) => a.workspaceId === ws && !a.archivedAt && a.kind === "asset");
   const expenseKey = useFormIdempotencyKey("exp",
-    JSON.stringify([label, amount, vendor, method, accountId]));
+    JSON.stringify([label, amount, vendor, method, accountId, supplierId]));
   const expenses = state.ledger.transactions.filter((t) => t.workspaceId === ws && (t.type === "business_expense" || t.type === "expense"))
     .sort((a, b) => b.occurredOn.localeCompare(a.occurredOn));
   const submit = (e: React.FormEvent) => {
@@ -1049,12 +1080,17 @@ function Expenses({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
       const settle = accountId || accounts[0]?.id;
       if (!settle) throw new Error("Add a business account first");
       const amountPaise = parseRupees(amount); const key = expenseKey;
-      if (SUPABASE_MODE) await db.rpcPosExpense({ workspaceId: ws, categoryLabel: label, amountPaise, expenseDate: dateInTimezone(state.pos.profile.timezone), paymentMethod: method, accountId: settle, vendor, notes: "", idempotencyKey: key });
+      if (SUPABASE_MODE) {
+        const expenseId = await db.rpcPosExpense({ workspaceId: ws, categoryLabel: label, amountPaise, expenseDate: dateInTimezone(state.pos.profile.timezone), paymentMethod: method, accountId: settle, vendor, notes: "", idempotencyKey: key });
+        if (supplierId && expenseId) await db.rpcLinkExpenseSupplier(expenseId, supplierId);
+      }
       else {
         const cat = state.ledger.categories.find((c) => c.workspaceId === ws && c.kind === "expense" && c.name.toLowerCase().includes(label.toLowerCase()))
           ?? state.ledger.categories.find((c) => c.workspaceId === ws && c.name === "Other Expense");
         const r = postTransaction(state.ledger, { workspaceId: ws, type: "expense", accountId: settle, categoryId: cat?.id ?? null,
-          amountPaise, occurredOn: dateInTimezone(state.pos.profile.timezone), description: `${label}${vendor ? ` — ${vendor}` : ""}`, actorId: user.id, idempotencyKey: key });
+          amountPaise, occurredOn: dateInTimezone(state.pos.profile.timezone), description: `${label}${vendor ? ` — ${vendor}` : ""}`,
+          notes: supplierId ? `supplier:${supplierId}` : undefined,
+          actorId: user.id, idempotencyKey: key });
         apply({ ...state, ledger: r.state });
       }
       setAmount(""); setVendor("");
@@ -1079,6 +1115,11 @@ function Expenses({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
             <select id="eacc" value={accountId} onChange={(e) => setAccountId(e.target.value)}>
               <option value="">Default: {accounts[0]?.name ?? "none"}</option>
               {accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+            </select></div>
+          <div><label htmlFor="esup">Supplier (optional)</label>
+            <select id="esup" value={supplierId} onChange={(e) => setSupplierId(e.target.value)}>
+              <option value="">None</option>
+              {state.pos.suppliers.filter((x) => !x.archivedAt).map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
             </select></div>
           <div className="flex items-end"><button className="btn w-full justify-center">Record expense</button></div>
         </form>
@@ -1172,7 +1213,7 @@ function Reports({ state, ws }: { state: PosAppState; ws: string }) {
   );
 }
 
-function Settings({ state, apply, run, setLocal }: { state: PosAppState; apply: (s: PosAppState) => void;
+function Settings({ state, ws, user, apply, run, setLocal }: { state: PosAppState; ws: string; user: { id: string; email: string }; apply: (s: PosAppState) => void;
   run: Ctx["run"]; setLocal: React.Dispatch<React.SetStateAction<PosAppState>> }) {
   const [profile, setProfile] = useState(state.pos.profile);
   const [accName, setAccName] = useState(""); const [accOpening, setAccOpening] = useState("0");
@@ -1183,7 +1224,8 @@ function Settings({ state, apply, run, setLocal }: { state: PosAppState; apply: 
       if (SUPABASE_MODE) {
         await db.upsertBusinessProfile({ workspace_id: profile.workspaceId, display_name: profile.name.trim(),
           address: profile.address || null, phone: profile.phone || null, email: profile.email || null,
-          tax_identifier: profile.taxId || null, receipt_footer: profile.receiptFooter || null });
+          tax_identifier: profile.taxId || null, receipt_footer: profile.receiptFooter || null,
+          default_pricing_mode: profile.defaultPricingMode ?? "tax_exclusive" });
         return;
       }
       apply({ ...state, pos: { ...state.pos, profile } });
@@ -1220,6 +1262,12 @@ function Settings({ state, apply, run, setLocal }: { state: PosAppState; apply: 
               <option value="Asia/Dubai">Asia/Dubai</option>
               <option value="Asia/Singapore">Asia/Singapore</option>
             </select></div>
+          <div><label htmlFor="bpricing">Default pricing mode</label>
+            <select id="bpricing" value={profile.defaultPricingMode ?? "tax_exclusive"}
+              onChange={(e) => setProfile({ ...profile, defaultPricingMode: e.target.value as PricingMode })}>
+              <option value="tax_exclusive">Tax-exclusive (tax added)</option>
+              <option value="tax_inclusive">Tax-inclusive (tax inside price)</option>
+            </select></div>
           <div className="flex items-end"><button className="btn w-full justify-center">Save profile</button></div>
         </form>
       </Card>
@@ -1233,15 +1281,7 @@ function Settings({ state, apply, run, setLocal }: { state: PosAppState; apply: 
           <button className="btn" disabled={!accName.trim()} onClick={addAccount}>Add account</button>
         </div>
       </Card>
-      <Card>
-        <h2 className="mb-2 font-semibold">Staff & roles</h2>
-        <p className="text-sm text-slate-500">Roles: <strong>owner</strong> and <strong>cashier</strong> are active. Admin/manager exist in the database schema only, pending a separately tested milestone.
-          Cashiers can bill (10% discount cap) but cannot refund, record expenses, edit products/settings, or see any personal-finance data.
-          In Supabase mode the owner manages memberships via <code>set_workspace_member</code>; staff sign in with their own accounts.</p>
-        {!SUPABASE_MODE && <button className="btn-ghost mt-3 border-red-300 text-red-600" onClick={() => {
-          if (window.confirm("Delete all POS demo data in this browser and reseed?")) { localStorage.removeItem("orbis-pos-demo-v1"); setLocal(demoSeed()); }
-        }}>Delete demo data & reseed</button>}
-      </Card>
+      <StaffPanel state={state} ws={ws} user={user} apply={apply} run={run} setLocal={setLocal} />
     </div>
   );
 }
@@ -1324,5 +1364,231 @@ function Customers({ state, ws, user, apply, run }: Ctx & { user: { id: string }
           </div>)}
       </Card>
     </div>
+  );
+}
+
+function Suppliers({ state, ws, user, apply, run }: Ctx & { user: { id: string } }) {
+  const [query, setQuery] = useState(""); const [showArchived, setShowArchived] = useState(false);
+  const [form, setForm] = useState({ name: "", contactPerson: "", phone: "", email: "", address: "", category: "", notes: "" });
+  const [editId, setEditId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  if (state.role === "cashier") return <EmptyState title="Cashiers cannot access supplier information" />;
+  const suppliers = searchSuppliers(state.pos, ws, query, { includeArchived: showArchived });
+  const save = () => void run(async () => {
+    if (SUPABASE_MODE) {
+      const row = { workspace_id: ws, name: form.name.trim(),
+        contact_person: form.contactPerson || null, phone: form.phone || null,
+        email: form.email || null, address: form.address || null,
+        category: form.category || null, notes: form.notes || null,
+        updated_at: new Date().toISOString() };
+      if (editId) await db.updateSupplier(editId, row);
+      else await db.insertSupplier({ ...row, created_by: user.id });
+    } else if (editId) {
+      const r = updateSupplier(state.pos, state.ledger, { workspaceId: ws, supplierId: editId,
+        ...form, actorId: user.id, role: state.role as Role });
+      apply({ ...state, pos: r.pos, ledger: r.ledger });
+    } else {
+      const r = createSupplier(state.pos, state.ledger, { workspaceId: ws,
+        ...form, actorId: user.id, role: state.role as Role });
+      apply({ ...state, pos: r.pos, ledger: r.ledger });
+    }
+    setForm({ name: "", contactPerson: "", phone: "", email: "", address: "", category: "", notes: "" });
+    setEditId(null);
+  }, editId ? "Supplier updated." : "Supplier added.");
+  const selected = selectedId ? (() => {
+    try { return supplierHistory(state.pos, state.ledger, ws, selectedId); } catch { return null; }
+  })() : null;
+  const field = (label: string, key: keyof typeof form) => (
+    <div><label htmlFor={`sup-${key}`}>{label}</label>
+      <input id={`sup-${key}`} value={form[key]}
+        onChange={(e) => setForm({ ...form, [key]: e.target.value })} /></div>);
+  return (
+    <div className="space-y-4">
+      <Card>
+        <h2 className="mb-2 font-semibold">Suppliers</h2>
+        <p className="mb-3 text-xs text-slate-500">Workspace-isolated; cashiers have no access.
+          No balances are shown until purchase/payment records exist (007B.2).</p>
+        <div className="grid gap-3 sm:grid-cols-3">
+          <div><label htmlFor="sup-q">Search</label>
+            <input id="sup-q" value={query} onChange={(e) => setQuery(e.target.value)}
+              placeholder="Name, contact, category" /></div>
+          {field("Name", "name")}{field("Contact person", "contactPerson")}
+          {field("Phone", "phone")}{field("Email", "email")}{field("Category", "category")}
+          {field("Address", "address")}{field("Notes", "notes")}
+        </div>
+        <div className="mt-3 flex flex-wrap gap-2">
+          <button className="btn" disabled={!form.name.trim()} onClick={save}>
+            {editId ? "Save supplier" : "Add supplier"}</button>
+          <button className="btn-ghost" onClick={() =>
+            download("orbis-pos-suppliers.csv", exportSuppliersCsv(state.pos, ws, state.role as Role), "text/csv")}>
+            Export CSV</button>
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={showArchived}
+              onChange={(e) => setShowArchived(e.target.checked)} /> Show archived</label>
+        </div>
+      </Card>
+      <Card>
+        {suppliers.length === 0 ? <EmptyState title="No suppliers" /> : (
+          <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+            {suppliers.map((x) => (
+              <li key={x.id} className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm">
+                <span><strong>{x.name}</strong>{x.archivedAt ? " (archived)" : ""}
+                  <span className="block text-xs text-slate-500">
+                    {[x.contactPerson, x.phone, x.email, x.category].filter(Boolean).join(" · ") || "No contact details"}</span></span>
+                <span className="flex gap-2">
+                  <button className="btn-ghost" onClick={() =>
+                    setSelectedId(selectedId === x.id ? null : x.id)}>History</button>
+                  <button className="btn-ghost" onClick={() => { setEditId(x.id);
+                    setForm({ name: x.name, contactPerson: x.contactPerson ?? "", phone: x.phone,
+                      email: x.email ?? "", address: x.address ?? "", category: x.category ?? "",
+                      notes: x.notes ?? "" }); }}>Edit</button>
+                  <button className="btn-ghost" onClick={() => void run(async () => {
+                    if (SUPABASE_MODE) await db.updateSupplier(x.id,
+                      { archived_at: x.archivedAt ? null : new Date().toISOString(),
+                        updated_at: new Date().toISOString() });
+                    else {
+                      const r = setSupplierArchived(state.pos, state.ledger, { workspaceId: ws,
+                        supplierId: x.id, archived: !x.archivedAt, actorId: user.id,
+                        role: state.role as Role });
+                      apply({ ...state, pos: r.pos, ledger: r.ledger });
+                    }
+                  }, x.archivedAt ? "Supplier restored." : "Supplier archived.")}>
+                    {x.archivedAt ? "Restore" : "Archive"}</button>
+                </span>
+              </li>))}
+          </ul>)}
+        {selected && (
+          <div className="mt-3 rounded-xl bg-slate-50 p-3 text-sm dark:bg-slate-800/50">
+            <h3 className="font-semibold">{selected.supplier.name} — history</h3>
+            <p className="text-xs text-slate-500">Recorded expenses {formatINR(selected.recordedExpensePaise)}
+              · {selected.transactions.length} expense(s). Outstanding balances need 007B.2 purchase records.</p>
+            <ul className="mt-1 space-y-1 text-xs">
+              {selected.transactions.map((t) => (
+                <li key={t.id}>{t.occurredOn} · {t.description}</li>))}
+            </ul>
+          </div>)}
+      </Card>
+    </div>
+  );
+}
+
+function StaffPanel({ state, ws, user, apply, run, setLocal }:
+  { state: PosAppState; ws: string; user: { id: string; email: string };
+    apply: (s: PosAppState) => void; run: Ctx["run"];
+    setLocal: React.Dispatch<React.SetStateAction<PosAppState>> }) {
+  const [email, setEmail] = useState("");
+  const [role, setRole] = useState<Exclude<Role, "owner">>("cashier");
+  const [inviteLink, setInviteLink] = useState("");
+  const [acceptToken, setAcceptToken] = useState("");
+  const members = state.pos.staffMembers ?? [];
+  const invitations = (state.pos.staffInvitations ?? []).filter((i) => i.status === "pending");
+  const invite = () => void run(async () => {
+    if (!canInvite(state.role as Role, role)) throw new Error(`${state.role} cannot invite a ${role}`);
+    const token = crypto.randomUUID() + crypto.randomUUID();
+    const tokenHash = await hashInvitationToken(token);
+    if (SUPABASE_MODE) {
+      await db.rpcCreateStaffInvitation({ workspaceId: ws, email, role, tokenHash });
+    } else {
+      const r = createStaffInvitation(state.pos, state.ledger, { workspaceId: ws,
+        email, role, tokenHash, actorId: user.id, actorRole: state.role as Role });
+      apply({ ...state, pos: r.pos, ledger: r.ledger });
+    }
+    // Invitation-link workflow (no automated email delivery configured).
+    setInviteLink(`${window.location.origin}${window.location.pathname}?invite=${token}`);
+    setEmail("");
+  }, "Invitation created. Share the link privately — it is shown once.");
+  const accept = () => void run(async () => {
+    const token = acceptToken.includes("invite=")
+      ? acceptToken.split("invite=")[1].split("&")[0] : acceptToken.trim();
+    const tokenHash = await hashInvitationToken(token);
+    if (SUPABASE_MODE) await db.rpcAcceptStaffInvitation(tokenHash);
+    else {
+      const r = acceptStaffInvitation(state.pos, state.ledger,
+        { tokenHash, userId: user.id, email: user.email });
+      apply({ ...state, pos: r.pos, ledger: r.ledger });
+    }
+    setAcceptToken("");
+  }, "Invitation accepted.");
+  return (
+    <Card>
+      <h2 className="mb-2 font-semibold">Staff & roles</h2>
+      <p className="mb-3 text-xs text-slate-500">Owner invites admin/manager/cashier; admin invites
+        manager/cashier only; owner can never be granted by invitation. Invitations are
+        single-use, email-bound, expire in 7 days, and only the token hash is stored.
+        No automated email delivery — share the link privately.</p>
+      <h3 className="font-semibold">Staff directory</h3>
+      {members.length === 0
+        ? <p className="text-sm text-slate-500">No staff records loaded.</p>
+        : <ul className="divide-y divide-slate-100 text-sm dark:divide-slate-800">
+            {members.map((m) => (
+              <li key={m.userId} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                <span>{m.email} <span className="text-xs text-slate-500">({m.role})</span></span>
+                {m.role !== "owner" && (
+                  <span className="flex gap-2">
+                    <select aria-label={`Role for ${m.email}`} value={m.role}
+                      onChange={(e) => void run(async () => {
+                        const newRole = e.target.value as Role;
+                        if (SUPABASE_MODE) await db.rpcChangeStaffRole(ws, m.userId, newRole);
+                        else {
+                          const r = changeStaffRole(state.pos, state.ledger, { workspaceId: ws,
+                            userId: m.userId, newRole, actorId: user.id, actorRole: state.role as Role });
+                          apply({ ...state, pos: r.pos, ledger: r.ledger });
+                        }
+                      }, "Role changed (audited).")}>
+                      {(["admin", "manager", "cashier"] as const)
+                        .filter((r) => canInvite(state.role as Role, r))
+                        .map((r) => <option key={r} value={r}>{r}</option>)}
+                    </select>
+                    <button className="btn-ghost" onClick={() => void run(async () => {
+                      if (SUPABASE_MODE) await db.rpcRevokeStaffMember(ws, m.userId);
+                      else {
+                        const r = revokeStaffMember(state.pos, state.ledger, { workspaceId: ws,
+                          userId: m.userId, actorId: user.id, actorRole: state.role as Role });
+                        apply({ ...state, pos: r.pos, ledger: r.ledger });
+                      }
+                    }, "Staff revoked (audited).")}>Revoke</button>
+                  </span>)}
+              </li>))}
+          </ul>}
+      <h3 className="mt-4 font-semibold">Invite staff</h3>
+      <div className="mt-2 flex flex-wrap gap-2">
+        <input aria-label="Invite email" placeholder="staff@example.com" value={email}
+          onChange={(e) => setEmail(e.target.value)} className="w-64" />
+        <select aria-label="Invite role" value={role}
+          onChange={(e) => setRole(e.target.value as typeof role)}>
+          {(["admin", "manager", "cashier"] as const)
+            .filter((r) => canInvite(state.role as Role, r))
+            .map((r) => <option key={r} value={r}>{r}</option>)}
+        </select>
+        <button className="btn" disabled={!email.trim()} onClick={invite}>Create invitation</button>
+      </div>
+      {inviteLink && <p className="mt-2 break-all rounded-xl bg-amber-50 p-3 text-xs dark:bg-amber-950">
+        Invitation link (shown once, share privately): {inviteLink}</p>}
+      {invitations.length > 0 && (<>
+        <h3 className="mt-4 font-semibold">Pending invitations</h3>
+        <ul className="text-sm">{invitations.map((i) => (
+          <li key={i.id} className="flex flex-wrap justify-between gap-2 py-1">
+            <span>{i.email} ({i.role}) · expires {i.expiresAt.slice(0, 10)}</span>
+            <button className="underline" onClick={() => void run(async () => {
+              if (SUPABASE_MODE) await db.rpcCancelStaffInvitation(i.id);
+              else {
+                const r = cancelStaffInvitation(state.pos, state.ledger, { workspaceId: ws,
+                  invitationId: i.id, actorId: user.id, actorRole: state.role as Role });
+                apply({ ...state, pos: r.pos, ledger: r.ledger });
+              }
+            }, "Invitation cancelled.")}>Cancel</button>
+          </li>))}</ul></>)}
+      <h3 className="mt-4 font-semibold">Accept an invitation</h3>
+      <div className="mt-2 flex flex-wrap gap-2">
+        <input aria-label="Invitation link or token" placeholder="Paste invitation link"
+          value={acceptToken} onChange={(e) => setAcceptToken(e.target.value)} className="w-80" />
+        <button className="btn" disabled={!acceptToken.trim()} onClick={accept}>Accept</button>
+      </div>
+      {!SUPABASE_MODE && <button className="btn-ghost mt-4 border-red-300 text-red-600" onClick={() => {
+        if (window.confirm("Delete all POS demo data in this browser and reseed?")) {
+          localStorage.removeItem("orbis-pos-demo-v1"); setLocal(demoSeed());
+        }
+      }}>Delete demo data & reseed</button>}
+    </Card>
   );
 }

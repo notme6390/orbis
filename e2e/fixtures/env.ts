@@ -18,6 +18,15 @@ import path from "node:path";
  *   E2E_AUTH_FAILURE=1        wrong-password attempt (one try, fictional acct)
  *   E2E_ALLOW_RESET=1         password-reset email to the fictional account
  *   E2E_ALLOW_REGISTER=1      register E2E_REGISTER_EMAIL / E2E_REGISTER_PASSWORD
+ *
+ * CI (ORB-008, .github/workflows/ci.yml job `e2e-auth`): no stored test
+ * password exists. The job provisions a fictional account in-job via the
+ * Supabase signup API (e2e/scripts/provision-auth-users.mjs) from the
+ * GitHub secrets ORBIS_E2E_SUPABASE_URL /
+ * ORBIS_E2E_SUPABASE_PUBLISHABLE_KEY (publishable key only), masks the
+ * generated credentials, and runs only the `auth` project with
+ * trace/screenshot/video off. Without those secrets the job skips with a
+ * notice instead of failing. See docs/audit/ORB_008_013_AUTH_E2E.md.
  */
 
 export type AppKey = "money" | "pos" | "one";

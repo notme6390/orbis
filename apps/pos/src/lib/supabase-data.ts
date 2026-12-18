@@ -106,6 +106,11 @@ export async function fetchPosTables(workspaceId: string) {
     sb.from("credit_notes").select("*").eq("workspace_id", workspaceId).order("issued_at", { ascending: false }),
   ]);
   const refundsAvailable = !refunds.error && !refundItems.error && !creditNotes.error;
+  // Directive 007A tables: tolerate pre-migration database similarly.
+  const [customers, refundReversals] = await Promise.all([
+    sb.from("pos_customers").select("*").eq("workspace_id", workspaceId),
+    sb.from("pos_refund_reversals").select("*").eq("workspace_id", workspaceId),
+  ]);
   return {
     products: products.data ?? [], categories: categories.data ?? [],
     orders: orders.data ?? [], orderItems: orderItems.data ?? [],
@@ -117,6 +122,8 @@ export async function fetchPosTables(workspaceId: string) {
     refundItems: refundsAvailable ? (refundItems.data ?? []) : [],
     creditNotes: refundsAvailable ? (creditNotes.data ?? []) : [],
     refundsAvailable,
+    customers: customers.error ? [] : (customers.data ?? []),
+    refundReversals: refundReversals.error ? [] : (refundReversals.data ?? []),
   };
 }
 
@@ -192,4 +199,34 @@ export async function rpcPosRefundPartial(args: {
   });
   if (error) throw error;
   return data as Record<string, unknown>;
+}
+
+/** Directive 007A customer + credit-note reversal RPCs. */
+export async function insertCustomer(row: Record<string, unknown>) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { error } = await sb.from("pos_customers").insert(row); if (error) throw error;
+}
+export async function rpcAttachCustomer(orderId: string, customerId: string) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("pos_attach_customer",
+    { p_order_id: orderId, p_customer_id: customerId });
+  if (error) throw error; return data;
+}
+export async function rpcDeleteCustomer(customerId: string) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("pos_delete_customer", { p_customer_id: customerId });
+  if (error) throw error; return data;
+}
+export async function rpcReverseCreditNote(args: {
+  refundId: string; mode: string; reason: string; accountId: string | null;
+  settlementMethod: string | null; removeRestockedStock: boolean; idempotencyKey: string;
+}) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("pos_reverse_credit_note", {
+    p_refund_id: args.refundId, p_mode: args.mode, p_reason: args.reason,
+    p_account_id: args.accountId, p_settlement_method: args.settlementMethod,
+    p_remove_restocked_stock: args.removeRestockedStock,
+    p_idempotency_key: args.idempotencyKey,
+  });
+  if (error) throw error; return data as Record<string, unknown>;
 }

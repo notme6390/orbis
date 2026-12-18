@@ -718,6 +718,49 @@ async function main() {
   });
 
 
+  await check('Directive 007B.2 Stage A inventory/procurement/WAC/payables', async () => {
+    const sup = (await must(U.manager.client.from('pos_suppliers')
+      .insert({ workspace_id: biz, name: `Milk Supplier ${run}`, created_by: U.manager.id, payment_terms_days: 15 })
+      .select('id').single(), '007b2 supplier')).id;
+    const milk = (await must(U.manager.client.from('inventory_items')
+      .insert({ workspace_id: biz, name: `Milk ${run}`, kind: 'ingredient', base_unit: 'ml', created_by: U.manager.id })
+      .select('id').single(), '007b2 item')).id;
+    eq((await must(U.cashier.client.from('inventory_items').select('id').eq('workspace_id', biz), 'cashier inventory')).length, 0, 'cashier inventory isolation');
+    eq((await must(U.outsider.client.from('inventory_items').select('id').eq('workspace_id', biz), 'outsider inventory')).length, 0, 'outsider inventory isolation');
+    const gr = await must(U.manager.client.rpc('post_goods_receipt', { p_workspace_id: biz,
+      p_supplier_id: sup, p_purchase_order_id: null, p_supplier_invoice_ref: 'BILL-1',
+      p_received_on: '2026-12-10',
+      p_lines: [{ item_id: milk, purchase_qty_milli: 20000, purchase_unit: 'l', unit_price_paise: 6500 }],
+      p_discount_paise: 0, p_delivery_charge_paise: 0, p_tax_treatment: 'included_in_cost',
+      p_direct_purchase_reason: 'fixture', p_over_receipt_override_reason: null,
+      p_idempotency_key: `gr-007b2-${run}` }), '007b2 receipt');
+    eq(gr.total_payable_paise, 130000, 'F1 payable');
+    eq(await must(U.manager.client.rpc('supplier_outstanding_paise',
+      { p_workspace_id: biz, p_supplier_id: sup }), 'outstanding'), 130000, 'F1 outstanding');
+    await must(O.rpc('post_supplier_payment', { p_workspace_id: biz, p_supplier_id: sup,
+      p_paid_on: '2026-12-12', p_amount_paise: 130000, p_method: 'bank', p_account_id: till,
+      p_reference_note: '', p_allocations: null, p_advance_approved_by_owner: false,
+      p_idempotency_key: `pay-007b2-${run}` }), '007b2 payment');
+    eq(await must(U.manager.client.rpc('supplier_outstanding_paise',
+      { p_workspace_id: biz, p_supplier_id: sup }), 'outstanding after pay'), 0, 'F1 paid');
+    const c = await must(U.manager.client.rpc('consume_inventory_at_wac', { p_workspace_id: biz,
+      p_item_id: milk, p_qty_milli: 1500000, p_business_date: '2026-12-13', p_reason: 'fixture',
+      p_idempotency_key: `c-007b2-${run}` }), '007b2 consumption');
+    eq(c.cost_paise, 9750, 'F1 milk COGS');
+    await mustFail(U.cashier.client.rpc('post_goods_receipt', { p_workspace_id: biz,
+      p_supplier_id: sup, p_purchase_order_id: null, p_supplier_invoice_ref: '',
+      p_received_on: '2026-12-10',
+      p_lines: [{ item_id: milk, purchase_qty_milli: 1000, purchase_unit: 'l', unit_price_paise: 6500 }],
+      p_discount_paise: 0, p_delivery_charge_paise: 0, p_tax_treatment: 'included_in_cost',
+      p_direct_purchase_reason: 'x', p_over_receipt_override_reason: null,
+      p_idempotency_key: `gr-cash-${run}` }), 'cashier receipt', /cashiers cannot/);
+    const rec = await must(U.manager.client.from('inventory_reconciliation')
+      .select('balanced').eq('item_id', milk).single(), 'reconciliation');
+    assert(rec.balanced === true, 'inventory reconciliation balanced');
+    return 'F1 payable/pay/COGS exact; cashier+outsider isolated; reconciliation balanced';
+  });
+
+
   const passed = results.filter(r => r.ok).length;
   console.log(`\nSUMMARY ${passed}/${results.length} passed, ${results.length - passed} failed (run ${run})`);
   if (passed !== results.length) process.exitCode = 1;

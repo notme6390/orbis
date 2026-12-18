@@ -159,3 +159,14 @@ authorization; migrations 1–5 applied, then fix-forward
 approved pending PM review; preview deployments require Suhail's
 authorization (Decision 09); partial POS refunds are the next milestone
 (Decision 03).
+
+## 2026-12-18 — PM Directive 006 partial refunds implemented (local)
+Directive 005 closed; freeze lifted only for partial POS refunds & credit
+notes on `feature/pos-partial-refunds`. Decisions applied: cumulative
+round-half-up allocation from original snapshots with exact final
+remainder; default NO restock for full and partial refunds (resellable
+confirmation only); credit notes `CN-000001` workspace series with
+configurable period key; owner/admin/manager only, cashier denied in UI,
+RPC and RLS reads; finalized refund records immutable. GST compliance not
+claimed. Migration not yet applied to orbis-dev; merge/production remain
+NOT approved.

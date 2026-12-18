@@ -1,5 +1,16 @@
 # ORBIS — Project Status
 
+**PM Directive 006 implemented locally (2026-12-18):** partial POS refunds
+& credit notes on branch `feature/pos-partial-refunds` (from Directive 005
+closure `a0e3c36` / verified `f4f2de4` tree). Domain exact allocation,
+migration `20261218000100_pos_partial_refunds.sql`, POS refund UI,
+reporting. Tests **57/57**, typecheck/lint/build pass (all 3 apps);
+migration + Tests A/B/D/E verified on embedded Postgres; npm audit blocked
+locally (CI to confirm). NOT applied to orbis-dev, NOT deployed, PR #1
+unmerged, no production. Next (needs approval): apply migration to
+orbis-dev → live acceptance (36 checks) → one batched POS preview + E2E.
+See `docs/audit/PARTIAL_REFUNDS_TEST_RESULTS.md`.
+
 **PM Directive 005 Phase C PASSED (2026-12-17):** fresh disposable
 Supabase `orbis-schema-test` (`ysmspulzmnfmccfrfdnd`, Mumbai, free) —
 migrations 1–6 applied from scratch, all succeeded; schema counts match

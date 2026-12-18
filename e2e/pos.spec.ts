@@ -340,4 +340,26 @@ test.describe("Orbis POS failure paths", () => {
     await completeSale(page);
     await expect(page.getByText(/Invoice INV-0001/)).toBeVisible();
   });
+
+  test("007B.2 Stage A inventory item + goods receipt + payable", async ({ page }) => {
+    await page.goto("/");
+    await navTo(page, "Inventory");
+    await expect(page.getByRole("heading", { name: /Inventory \(007B\.2 Stage A\)/ })).toBeVisible();
+    const name = marker("Milk");
+    await page.getByLabel("Item name").fill(name);
+    await page.getByRole("button", { name: "Add item" }).click();
+    await expectNotice(page, /Inventory item added/);
+    await page.getByLabel("Item", { exact: true }).selectOption({ label: name });
+    await page.getByLabel("Supplier", { exact: true }).selectOption({ label: "Demo Dairy Supplier" });
+    await page.getByLabel("Quantity").fill("20");
+    await page.getByLabel("Purchase unit").fill("l");
+    await page.getByLabel("Price per unit (₹)").fill("65");
+    await page.getByRole("button", { name: "Post goods receipt" }).click();
+    await expectNotice(page, /Goods receipt posted/);
+    await expect(page.getByText(/20,000 ml/)).toBeVisible();
+    await expect(page.getByText(/outstanding ₹1,300/)).toBeVisible();
+    await page.getByRole("button", { name: "cashier", exact: true }).click();
+    const nav = page.getByRole("navigation", { name: "Main" });
+    await expect(nav.getByRole("button", { name: "Inventory", exact: true })).toBeHidden();
+  });
 });

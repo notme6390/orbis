@@ -9,7 +9,7 @@
  * excluded from income/expense. Corrections are reversal-only. Idempotency keys
  * make duplicate submissions post once.
  */
-import { assertPaise, percentRatio, add, type Paise } from "@orbis/money";
+import { assertPaise, percentRatio, add, parseRupees, type Paise } from "@orbis/money";
 
 export type AccountType = "cash" | "bank" | "wallet" | "savings" | "credit_card" | "loan";
 export type TxnType =
@@ -45,10 +45,18 @@ export interface WorkspaceInfo {
   id: string; type: "personal" | "business"; name: string;
   timezone: string; archivedAt: string | null;
 }
+export type RecurringFrequency = "weekly" | "monthly" | "quarterly" | "yearly";
+export const RECURRING_FREQUENCIES: RecurringFrequency[] = ["weekly", "monthly", "quarterly", "yearly"];
+export function assertRecurringFrequency(frequency: string): RecurringFrequency {
+  if (!RECURRING_FREQUENCIES.includes(frequency as RecurringFrequency)) {
+    throw new Error(`Invalid recurring frequency: ${frequency}`);
+  }
+  return frequency as RecurringFrequency;
+}
 export interface RecurringItem {
   id: string; workspaceId: string; name: string; kind: "bill" | "subscription" | "income";
   amountPaise: Paise; categoryId: string | null; accountId: string | null;
-  frequency: "monthly" | "weekly" | "yearly"; nextDueOn: string; lastPaidOn: string | null; archivedAt: string | null;
+  frequency: RecurringFrequency; nextDueOn: string; lastPaidOn: string | null; archivedAt: string | null;
 }
 export interface Debt {
   id: string; workspaceId: string; name: string; lender: string;
@@ -386,6 +394,9 @@ export function postTransaction(state: LedgerState, input: PostInput): PostResul
     if (!cat) throw new Error("Category not found in this workspace");
     const expected = input.type === "income" ? "income" : "expense";
     if (cat.kind !== expected) throw new Error(`Category kind must be ${expected}`);
+    // Archived categories reject new postings; a refund into the original
+    // expense's (since-archived) category stays allowed — checked below.
+    if (cat.archivedAt && input.type !== "refund") throw new Error("Category is archived");
   }
   // ORB-003: refund eligibility + cumulative cap.
   if (input.type !== "refund" && input.refundOfId) throw new Error("Only refunds may link to an original expense");
@@ -399,6 +410,10 @@ export function postTransaction(state: LedgerState, input: PostInput): PostResul
     if (input.occurredOn < original.occurredOn) throw new Error("Refund date cannot be before the original expense date");
     if (input.categoryId && original.categoryId && input.categoryId !== original.categoryId) {
       throw new Error("Refund category must match the original expense category");
+    }
+    if (input.categoryId && input.categoryId !== original.categoryId) {
+      const cat = state.categories.find((c) => c.id === input.categoryId);
+      if (cat?.archivedAt) throw new Error("Category is archived");
     }
     const remaining = refundableRemainingPaise(state, original.id);
     if (input.amountPaise > remaining) {
@@ -474,6 +489,17 @@ export function reverseTransaction(
   if (!original) throw new Error("Transaction not found");
   if (original.status === "reversed") throw new Error("Transaction is already reversed");
   if (original.type === "reversal") throw new Error("A reversal cannot be reversed; post a new transaction instead");
+  // Single-sided reversal would break the paired workspace / POS records:
+  // owner transfers reverse atomically in Orbis One, sales via POS refund.
+  if (original.type.startsWith("owner_")) {
+    throw new Error("Owner transfers cannot be reversed from one workspace — reverse the group in Orbis One");
+  }
+  if (original.type === "sale" || original.type === "sale_refund") {
+    throw new Error("POS sales cannot be reversed here — use the POS refund flow");
+  }
+  if (original.debtId && (original.type === "opening" || original.type === "transfer")) {
+    throw new Error("A loan opening/proceeds entry cannot be reversed while the debt record stands");
+  }
   if (input.occurredOn < original.occurredOn) throw new Error("Reversal date cannot be before the original date");
   // ORB-003: reversing an expense with active refunds would double-count.
   const activeRefunds = state.transactions.some(
@@ -524,7 +550,7 @@ export function netWorth(state: LedgerState, workspaceId: string): Paise {
   // ORB-001: debts linked to a liability account are already in account
   // balances; legacy unlinked debts must still reduce net worth.
   const unlinkedDebt = add(...state.debts
-    .filter((d) => d.workspaceId === workspaceId && !d.archivedAt && !d.accountId)
+    .filter((d) => d.workspaceId === workspaceId && !d.accountId) // archived unlinked debt is still owed until outstanding is zero
     .map((d) => assertPaise(d.outstandingPaise, "outstanding")));
   return add(accounts, -unlinkedDebt);
 }
@@ -595,7 +621,17 @@ export function categorySpending(state: LedgerState, workspaceId: string, month:
     if (t.type === "debt_payment") { if (e.amountPaise < 0) map.set(catId, (map.get(catId) ?? 0) + (t.interestPaise ?? 0)); }
     else if (t.type === "expense" || t.type === "business_expense") map.set(catId, (map.get(catId) ?? 0) - e.amountPaise);
     else if (t.type === "refund") map.set(catId, (map.get(catId) ?? 0) - e.amountPaise);
-    else if (t.type === "reversal") map.set(catId, (map.get(catId) ?? 0) - e.amountPaise);
+    else if (t.type === "reversal" && t.reversalOfId) {
+      // Classify by the ORIGINAL type (mirrors monthlyFlows): reversing
+      // income/a transfer/an owner transfer is not spending.
+      const orig = txnById.get(t.reversalOfId);
+      if (!orig) continue;
+      if (orig.type === "expense" || orig.type === "business_expense" || orig.type === "refund") {
+        map.set(catId, (map.get(catId) ?? 0) - e.amountPaise);
+      } else if (orig.type === "debt_payment" && e.amountPaise > 0) {
+        map.set(catId, (map.get(catId) ?? 0) - (orig.interestPaise ?? 0));
+      }
+    }
   }
   return [...map.entries()].map(([categoryId, spentPaise]) => ({ categoryId, spentPaise }))
     .filter((x) => x.spentPaise !== 0).sort((a, b) => b.spentPaise - a.spentPaise);
@@ -607,12 +643,30 @@ export function budgetUtilization(state: LedgerState, budget: Budget): { spentPa
   return { spentPaise: spent, percent: percentRatio(spent, budget.limitPaise) };
 }
 
-export function goalProgress(state: LedgerState, goal: Goal): { savedPaise: Paise; percent: number | null; monthlyNeededPaise: Paise | null } {
-  const saved = state.goalContributions.filter((c) => c.goalId === goal.id).reduce((s, c) => s + c.amountPaise, 0);
+export function goalProgress(
+  state: LedgerState, goal: Goal, asOf: string = todayIST(),
+): { savedPaise: Paise; percent: number | null; monthlyNeededPaise: Paise | null } {
+  assertValidDate(asOf, "as-of date");
+  // Future-dated contributions are not saved yet; contributions recorded
+  // against another workspace never count toward this goal.
+  const saved = add(...state.goalContributions
+    .filter((c) => c.goalId === goal.id && c.occurredOn <= asOf
+      && (!c.workspaceId || c.workspaceId === goal.workspaceId))
+    .map((c) => assertPaise(c.amountPaise, "contribution")));
   let monthlyNeeded: Paise | null = null;
   if (goal.deadline && saved < goal.targetPaise) {
-    const months = Math.max(1, Math.ceil((new Date(goal.deadline).getTime() - Date.now()) / (30.44 * 24 * 3600 * 1000)));
-    monthlyNeeded = Math.ceil((goal.targetPaise - saved) / months);
+    let deadlineValid = true;
+    try { assertValidDate(goal.deadline, "goal deadline"); } catch { deadlineValid = false; }
+    if (deadlineValid) {
+      if (goal.deadline <= asOf) {
+        monthlyNeeded = goal.targetPaise - saved; // due now / overdue
+      } else {
+        const [ay, am, ad] = asOf.split("-").map(Number);
+        const [dy, dm, dd] = goal.deadline.split("-").map(Number);
+        const months = Math.max(1, Math.ceil((dy - ay) * 12 + (dm - am) + (dd - ad) / 30.44));
+        monthlyNeeded = Math.ceil((goal.targetPaise - saved) / months);
+      }
+    }
   }
   return { savedPaise: saved, percent: percentRatio(saved, goal.targetPaise), monthlyNeededPaise: monthlyNeeded };
 }
@@ -639,7 +693,7 @@ export function insights(state: LedgerState, workspaceId: string, month: string)
   }
   const subs = state.recurring.filter((r) => r.workspaceId === workspaceId && !r.archivedAt && r.kind === "subscription");
   if (subs.length) {
-    const monthly = subs.reduce((s, r) => s + (r.frequency === "yearly" ? Math.round(r.amountPaise / 12) : r.frequency === "weekly" ? r.amountPaise * 4 : r.amountPaise), 0);
+    const monthly = subs.reduce((s, r) => s + monthlyEquivalentPaise(r.amountPaise, r.frequency), 0);
     out.push(`Subscriptions total about ₹${Math.round(monthly / 100).toLocaleString("en-IN")} per month across ${subs.length} item(s).`);
   }
   if (flows.incomePaise > 0) {
@@ -659,17 +713,37 @@ export function nextMonth(month: string): string {
   const d = new Date(Date.UTC(y, m, 1));
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
 }
-export function advanceDate(date: string, frequency: "monthly" | "weekly" | "yearly"): string {
+export function advanceDate(date: string, frequency: RecurringFrequency): string {
   assertValidDate(date);
+  assertRecurringFrequency(frequency);
   const d = new Date(date + "T00:00:00Z");
   if (frequency === "weekly") { d.setUTCDate(d.getUTCDate() + 7); return d.toISOString().slice(0, 10); }
-  // Clamp to month end: 31 Jan + 1 month = 28/29 Feb, never 3 Mar.
+  // Clamp to month end: 31 Jan + 1 month = 28/29 Feb, never 3 Mar;
+  // 30 Nov + 1 quarter = 28 Feb (29 Feb in a leap year).
+  const months = frequency === "monthly" ? 1 : frequency === "quarterly" ? 3 : 12;
   const day = d.getUTCDate();
-  if (frequency === "monthly") d.setUTCMonth(d.getUTCMonth() + 1, 1);
-  else d.setUTCFullYear(d.getUTCFullYear() + 1, d.getUTCMonth(), 1);
+  d.setUTCMonth(d.getUTCMonth() + months, 1);
   const lastDay = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate();
   d.setUTCDate(Math.min(day, lastDay));
   return d.toISOString().slice(0, 10);
+}
+
+/**
+ * Monthly-equivalent cost of a recurring amount, exact rational arithmetic
+ * rounded half-up to paise: weekly ×52/12, quarterly ÷3, yearly ÷12.
+ */
+export function monthlyEquivalentPaise(amountPaise: Paise, frequency: RecurringFrequency): Paise {
+  assertPaise(amountPaise, "recurring amount");
+  assertRecurringFrequency(frequency);
+  const [num, den] = frequency === "weekly" ? [52n, 12n]
+    : frequency === "quarterly" ? [1n, 3n]
+    : frequency === "yearly" ? [1n, 12n] : [1n, 1n];
+  const n = BigInt(amountPaise) * num;
+  const rounded = n >= 0n ? (2n * n + den) / (2n * den) : -((2n * -n + den) / (2n * den));
+  if (rounded > BigInt(Number.MAX_SAFE_INTEGER) || rounded < -BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new Error("Monthly equivalent exceeds safe integer paise range");
+  }
+  return Number(rounded);
 }
 
 // ---------- Debt accounting (ORB-001) ----------
@@ -690,9 +764,11 @@ export function createDebtWithLiability(
     if (rec.payloadHash !== fingerprint) throw new Error("Idempotency key reused with a different payload");
     const debt = state.debts.find((d) => d.id === rec.resultId);
     if (debt) return { state, debt, duplicate: true };
+    throw new Error("Idempotency record without debt — data integrity error");
   }
   assertWorkspaceWritable(state, input.workspaceId);
   assertValidDate(input.openedOn, "opened date");
+  if (input.dueDay === undefined || input.dueDay === null) throw new Error("dueDay is required");
   assertDueDay(input.dueDay);
   assertPaise(input.emiPaise, "EMI");
   if (input.emiPaise < 0) throw new Error("EMI cannot be negative");
@@ -701,9 +777,10 @@ export function createDebtWithLiability(
   }
   assertPaise(input.principalPaise, "principal"); assertPaise(input.outstandingPaise, "outstanding");
   if (input.principalPaise < 0 || input.outstandingPaise < 0) throw new Error("Debt amounts cannot be negative");
-  if (input.outstandingPaise > input.principalPaise && !input.proceedsPaise) {
+  if (input.outstandingPaise > input.principalPaise) {
     // Outstanding can exceed original principal only via capitalized interest;
-    // require the caller to model that explicitly rather than silently.
+    // require the caller to model that explicitly rather than silently —
+    // including on the new-borrowing/proceeds path.
     throw new Error("Outstanding cannot exceed principal");
   }
   if (!input.name.trim()) throw new Error("Debt name is required");
@@ -771,6 +848,11 @@ export function recordDebtPayment(
   const debt = state.debts.find((d) => d.id === input.debtId && d.workspaceId === input.workspaceId);
   if (!debt || debt.archivedAt) throw new Error("Debt not found in this workspace");
   if (!debt.accountId) throw new Error("Debt has no linked liability account — migrate it before recording payments");
+  const liability = state.accounts.find((a) => a.id === debt.accountId && a.workspaceId === input.workspaceId);
+  if (!liability || liability.kind !== "liability") {
+    throw new Error("Linked liability account is missing or not a liability in this workspace");
+  }
+  if (liability.archivedAt) throw new Error("Linked liability account is archived");
   const from = state.accounts.find((a) => a.id === input.fromAccountId && a.workspaceId === input.workspaceId);
   if (!from || from.kind !== "asset" || from.archivedAt) throw new Error("Payment account must be an active asset account in this workspace");
   const principalPaise = input.totalPaise - input.interestPaise;
@@ -779,7 +861,7 @@ export function recordDebtPayment(
   }
   if (input.categoryId) {
     const cat = state.categories.find((c) => c.id === input.categoryId && c.workspaceId === input.workspaceId);
-    if (!cat || cat.kind !== "expense") throw new Error("Interest category must be an expense category in this workspace");
+    if (!cat || cat.kind !== "expense" || cat.archivedAt) throw new Error("Interest category must be an active expense category in this workspace");
   }
   const next = clone(state);
   const txn: Transaction = {
@@ -877,6 +959,14 @@ export function addGoalContribution(
   assertValidDate(input.occurredOn, "contribution date");
   const goal = state.goals.find((g) => g.id === input.goalId && g.workspaceId === input.workspaceId);
   if (!goal || goal.archivedAt) throw new Error("Goal not found in this workspace");
+  // Negative contributions are withdrawals/corrections, but saved can
+  // never go below zero.
+  const savedSoFar = add(...state.goalContributions
+    .filter((c) => c.goalId === goal.id && (!c.workspaceId || c.workspaceId === goal.workspaceId))
+    .map((c) => assertPaise(c.amountPaise, "contribution")));
+  if (savedSoFar + input.amountPaise < 0) {
+    throw new Error(`Withdrawal exceeds amount saved toward this goal (${savedSoFar} paise)`);
+  }
   const next = clone(state);
   const contribution: GoalContribution = {
     id: uid("gc"), goalId: input.goalId, workspaceId: input.workspaceId,
@@ -894,6 +984,8 @@ export function createRecurringItem(
     nextDueOn: string; actorId: string },
 ): { state: LedgerState; item: RecurringItem } {
   assertWorkspaceWritable(state, input.workspaceId);
+  assertRecurringFrequency(input.frequency);
+  if (!["bill", "subscription", "income"].includes(input.kind)) throw new Error(`Invalid recurring kind: ${input.kind}`);
   assertPaise(input.amountPaise, "recurring amount");
   if (input.amountPaise <= 0) throw new Error("Recurring amount must be greater than zero");
   if (!input.name.trim()) throw new Error("Recurring item name is required");
@@ -934,18 +1026,73 @@ export function markRecurringPaid(
   if (!item.accountId) throw new Error("Set an account on this item before marking it paid");
   const key = `recurring:${item.id}:${item.nextDueOn}`;
   const type = item.kind === "income" ? "income" : "expense";
+  // Recovery: a posting for this due date already exists but the schedule
+  // never advanced (interrupted write / legacy state). A retry on a later
+  // paidOn date must advance without reposting — routing it through
+  // postTransaction would throw a payload-mismatch (occurredOn differs)
+  // and leave the item stuck overdue forever.
+  const existing = state.transactions.find(
+    (t) => t.workspaceId === input.workspaceId && t.idempotencyKey === key);
+  if (existing) {
+    const entry = state.entries.find((e) => e.transactionId === existing.id);
+    const matches = existing.type === type && existing.categoryId === item.categoryId
+      && entry?.accountId === item.accountId
+      && Math.abs(entry?.amountPaise ?? 0) === item.amountPaise;
+    if (!matches) throw new Error("Idempotency key reused with a different payload");
+    const recovered = clone(state);
+    const r = recovered.recurring.find((x) => x.id === item.id)!;
+    r.lastPaidOn = item.lastPaidOn && item.lastPaidOn > existing.occurredOn
+      ? item.lastPaidOn : existing.occurredOn;
+    r.nextDueOn = advanceDate(item.nextDueOn, item.frequency);
+    audit(recovered, input.workspaceId, input.actorId, "recurring.paid.recovered", "recurring_item", item.id, item.name);
+    return { state: recovered, duplicate: true };
+  }
   const posted = postTransaction(state, {
     workspaceId: input.workspaceId, type, accountId: item.accountId,
     categoryId: item.categoryId, amountPaise: item.amountPaise, occurredOn: input.paidOn,
     description: item.name, actorId: input.actorId, idempotencyKey: key,
   });
-  if (posted.duplicate) return { state, duplicate: true };
+  if (posted.duplicate) return { state, duplicate: true }; // unreachable: pre-checked above
   const next = clone(posted.state);
   const r = next.recurring.find((x) => x.id === item.id)!;
   r.lastPaidOn = input.paidOn;
   r.nextDueOn = advanceDate(item.nextDueOn, item.frequency);
   audit(next, input.workspaceId, input.actorId, "recurring.paid", "recurring_item", item.id, item.name);
   return { state: next, duplicate: false };
+}
+
+// ---------- CSV import rows (Money Import/Export) ----------
+export interface TransactionImportRow {
+  date: string; type: "income" | "expense"; description: string;
+  category: string; amountPaise: Paise;
+}
+/**
+ * Validate one import row: date,type,description,category,amount_rupees.
+ * Amount must be positive — a negative amount is an error, never silently
+ * flipped with Math.abs. Extra non-empty columns are rejected so a shifted
+ * (unquoted-comma) row cannot import against the wrong fields.
+ */
+export function parseTransactionImportRow(cells: string[]): TransactionImportRow {
+  const trimmed = cells.map((c) => (c ?? "").trim());
+  while (trimmed.length && trimmed[trimmed.length - 1] === "") trimmed.pop();
+  if (trimmed.length !== 5) {
+    throw new Error(`expected 5 columns (date,type,description,category,amount_rupees), got ${trimmed.length}`);
+  }
+  const [date, rawType, description, category, amount] = trimmed;
+  assertValidDate(date, "import date");
+  const type = rawType.toLowerCase();
+  if (type !== "income" && type !== "expense") throw new Error("type must be income or expense");
+  const amountPaise = parseRupees(amount);
+  if (amountPaise <= 0) throw new Error("amount must be greater than zero (use type to set direction)");
+  return { date, type, description: description || "Imported", category, amountPaise };
+}
+/**
+ * Import idempotency key. Account and category are part of the identity:
+ * the same row imported into a different account/category is a different
+ * posting, not a payload-mismatch error against the first import.
+ */
+export function transactionImportKey(accountId: string, row: TransactionImportRow): string {
+  return `import:${accountId}:${row.date}:${row.type}:${row.description}:${row.category.toLowerCase()}:${row.amountPaise}`;
 }
 
 // ---------- Legacy demo debt migration (Decision 05) ----------

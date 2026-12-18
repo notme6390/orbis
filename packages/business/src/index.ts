@@ -9,6 +9,7 @@
  * a ledger entry to the business workspace (sale) so Orbis One can consolidate.
  */
 export * from "./pdf";
+export * from "./inventory";
 import { percentOf, assertPaise, allocateProportional, mulQty, add, type Paise } from "@orbis/money";
 import {
   uid, payloadFingerprint, assertWorkspaceWritable, assertValidDate,
@@ -120,6 +121,7 @@ export interface Supplier {
   id: string; workspaceId: string; name: string; phone: string; archivedAt: string | null;
   contactPerson?: string; email?: string; address?: string; category?: string;
   notes?: string; createdBy?: string; createdAt?: string; updatedAt?: string;
+  paymentTermsDays?: number; // 007B.2 supplier terms (snapshot on receipt)
 }
 export interface StaffMember { userId: string; email: string; role: Role; joinedAt: string; }
 export interface StaffInvitation {
@@ -143,6 +145,14 @@ export interface PosState {
   refunds?: PosRefund[]; creditNotes?: CreditNote[]; nextCreditNoteSeq?: number;
   customers?: PosCustomer[]; refundReversals?: PosRefundReversal[];
   staffMembers?: StaffMember[]; staffInvitations?: StaffInvitation[];
+  // Directive 007B.2 Stage A inventory subledger (optional for legacy state).
+  inventoryItems?: import("./inventory").InventoryItem[];
+  stockMovements?: import("./inventory").StockMovement[];
+  purchaseOrders?: import("./inventory").PurchaseOrder[];
+  goodsReceipts?: import("./inventory").GoodsReceipt[];
+  supplierPayments?: import("./inventory").SupplierPayment[];
+  supplierReturns?: import("./inventory").SupplierReturn[];
+  nextPurchaseOrderSeq?: number;
 }
 
 export interface CheckoutTotals {

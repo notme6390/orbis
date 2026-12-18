@@ -98,6 +98,7 @@ export async function loadPersonalLedger(): Promise<{ workspaceId: string; state
     categoryId: (r.category_id as string | null) ?? null, accountId: (r.account_id as string | null) ?? null,
     frequency: r.frequency as LedgerState["recurring"][0]["frequency"], nextDueOn: r.next_due_on as string,
     lastPaidOn: (r.last_paid_on as string | null) ?? null, archivedAt: (r.archived_at as string | null) ?? null,
+    anchorDay: r.anchor_day != null ? Number(r.anchor_day) : undefined,
   }));
   state.debts = (debts.data ?? []).map((d: Record<string, unknown>) => ({
     accountId: (d.account_id as string | null) ?? null,

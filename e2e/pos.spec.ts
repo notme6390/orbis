@@ -148,20 +148,20 @@ test.describe("Orbis POS core", () => {
 
     await navTo(page, "Products");
     await page.getByLabel("Name", { exact: true }).fill(product);
-    await page.getByLabel("Price excl. tax (₹)").fill("99");
+    await page.getByLabel("Price (₹)").fill("99");
     await page.getByLabel("Stock qty (blank = untracked)").fill("5");
     await page.getByRole("button", { name: "Add product" }).click();
     await expectNotice(page, "Product added.");
     await expect(page.locator("tr").filter({ hasText: product })).toBeVisible();
 
-    const catCard = page.locator("section").filter({ hasText: "Categories & suppliers" });
-    await catCard.getByLabel("New category").fill(category);
-    await catCard.getByRole("button", { name: "Add", exact: true }).first().click();
+    await page.getByLabel("New category").fill(category);
+    await page.getByRole("button", { name: "Add", exact: true }).click();
     await expectNotice(page, "Category added.");
-    await catCard.getByLabel("New supplier").fill(supplier);
-    await catCard.getByRole("button", { name: "Add", exact: true }).nth(1).click();
+    await navTo(page, "Suppliers");
+    await page.getByLabel("Name", { exact: true }).fill(supplier);
+    await page.getByRole("button", { name: "Add supplier" }).click();
     await expectNotice(page, "Supplier added.");
-    await expect(catCard).toContainText(supplier);
+    await expect(page.getByText(supplier)).toBeVisible();
 
     // New product is sellable from Checkout search.
     await navTo(page, "Checkout");
@@ -335,7 +335,8 @@ test.describe("Orbis POS failure paths", () => {
     await expectNotice(page, /Product added/);
     await navTo(page, "Checkout");
     await addToCart(page, name);
-    await expect(page.getByText("₹105.00").first()).toBeVisible();
+    await expect(page.locator("dl div").filter({ hasText: "Total" }).getByText("₹105", { exact: true })).toBeVisible();
+    await expect(page.getByText("Tax", { exact: true })).toBeVisible();
     await completeSale(page);
     await expect(page.getByText(/Invoice INV-0001/)).toBeVisible();
   });

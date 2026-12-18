@@ -289,4 +289,54 @@ test.describe("Orbis POS failure paths", () => {
     await signOut(page);
     await expect(page.getByText(/Demo mode: no Supabase project is configured/)).toBeVisible();
   });
+
+  test("007B suppliers CRUD, archive, cashier has no Suppliers nav", async ({ page }) => {
+    await page.goto("/");
+    await navTo(page, "Suppliers");
+    await expect(page.getByRole("heading", { name: "Suppliers" })).toBeVisible();
+    await expect(page.getByText("Demo Dairy Supplier")).toBeVisible();
+    const name = marker("Supplier");
+    await page.getByLabel("Name", { exact: true }).fill(name);
+    await page.getByLabel("Category").fill("produce");
+    await page.getByRole("button", { name: "Add supplier" }).click();
+    await expectNotice(page, /Supplier added/);
+    await expect(page.getByText(name)).toBeVisible();
+    const row = page.locator("li").filter({ hasText: name });
+    await row.getByRole("button", { name: "Archive" }).click();
+    await expectNotice(page, /Supplier archived/);
+    await expect(page.getByText(name)).toBeHidden();
+    await page.getByRole("button", { name: "cashier", exact: true }).click();
+    const nav = page.getByRole("navigation", { name: "Main" });
+    await expect(nav.getByRole("button", { name: "Suppliers", exact: true })).toBeHidden();
+  });
+
+  test("007B staff invitation link workflow in Settings", async ({ page }) => {
+    await page.goto("/");
+    await navTo(page, "Settings & Staff");
+    await expect(page.getByRole("heading", { name: "Staff & roles" })).toBeVisible();
+    await expect(page.getByText("owner@demo.invalid")).toBeVisible();
+    await page.getByLabel("Invite email").fill("newcashier@example.com");
+    await page.getByLabel("Invite role").selectOption("cashier");
+    await page.getByRole("button", { name: "Create invitation" }).click();
+    await expectNotice(page, /Invitation created/);
+    await expect(page.getByText(/Invitation link \(shown once/)).toBeVisible();
+    await expect(page.getByText(/newcashier@example\.com \(cashier\)/)).toBeVisible();
+  });
+
+  test("007B tax-inclusive product: Rs105 incl 5% totals Rs105", async ({ page }) => {
+    await page.goto("/");
+    await navTo(page, "Products");
+    const name = marker("Inclusive");
+    await page.getByLabel("Name", { exact: true }).fill(name);
+    await page.getByLabel("Price (₹)").fill("105");
+    await page.getByLabel("Tax %").fill("5");
+    await page.getByLabel("Pricing mode").selectOption("tax_inclusive");
+    await page.getByRole("button", { name: "Add product" }).click();
+    await expectNotice(page, /Product added/);
+    await navTo(page, "Checkout");
+    await addToCart(page, name);
+    await expect(page.getByText("₹105.00").first()).toBeVisible();
+    await completeSale(page);
+    await expect(page.getByText(/Invoice INV-0001/)).toBeVisible();
+  });
 });

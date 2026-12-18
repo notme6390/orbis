@@ -392,7 +392,7 @@ test.describe("Orbis POS failure paths", () => {
     await expectNotice(page, /Wastage posted/);
     await expect(page.getByText(/Total wastage cost/)).toBeVisible();
     await expect(page.getByText("₹32.50").first()).toBeVisible();
-    await expect(page.getByText(/24,500 ml/)).toBeVisible(); // seeded 25,000 - 500
+    await expect(page.getByText(/24,500 ml/).first()).toBeVisible(); // seeded 25,000 - 500
     // ORB-018 cutover: legacy tracked products become direct inventory.
     const cutoverDialog = acceptNextDialog(page);
     await page.getByRole("button", { name: "Migrate product stock to inventory" }).click();

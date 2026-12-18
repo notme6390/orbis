@@ -65,7 +65,7 @@ if (signup.status >= 400 || !signup.data.user) {
   console.error(`Fictional signup failed: ${errDetail(signup)}`);
   process.exit(1);
 }
-if (!signup.data.session?.access_token) {
+if (!(signup.data.access_token ?? signup.data.session?.access_token)) {
   console.error(
     "Signup returned no session — email confirmation appears to be ON for this " +
       "project. The auth-e2e job needs a non-production project with confirmation " +

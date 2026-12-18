@@ -228,10 +228,43 @@ async function main() {
     ]);
     eq(settled.filter(s => s.status === 'fulfilled').length, 1, 'concurrent refund successes');
     const stockAfter = (await must(O.from('pos_products').select('stock_quantity').eq('id', scarce).single(), 'stock2')).stock_quantity;
-    eq(stockAfter, 5, 'stock restored once');
+    eq(stockAfter, 3, 'stock NOT restocked by default (Directive 006)');
     const order = await must(O.from('pos_orders').select('status,refunded_paise,total_paise').eq('id', sale.order_id).single(), 'order');
     eq(order.status, 'refunded', 'order status'); eq(order.refunded_paise, order.total_paise, 'refunded amount');
-    return `cashier: ${denied}; concurrent refunds 1/2; stock 3->5`;
+    return `cashier: ${denied}; concurrent refunds 1/2; stock stays 3 (no default restock)`;
+  });
+
+
+  await check('Directive 006 partial refunds: A/B exact, idempotent, concurrent cap, credit notes', async () => {
+    // Test A: 4 x ₹100 + 5% tax = ₹420; refunds 1/2/1 = 105/210/105.
+    const widget = (await must(O.from('pos_products').insert({ workspace_id: biz, name: 'Widget', price_paise: 10000, tax_rate_basis_points: 500, stock_quantity: 10 }).select('id').single(), 'widget')).id;
+    const saleA = await must(checkout(O, [{ product_id: widget, quantity: 4 }], `co-pa-${run}`), 'sale A');
+    eq(saleA.total_paise, 42000, 'A total');
+    const itemA = (await must(O.from('pos_order_items').select('id').eq('order_id', saleA.order_id).single(), 'item A')).id;
+    const pref = (client, qty, key, extra = {}) => client.rpc('pos_refund_partial', {
+      p_order_id: saleA.order_id, p_items: [{ order_item_id: itemA, quantity: qty, ...extra }],
+      p_reason: 'partial test', p_account_id: till, p_settlement_method: null, p_idempotency_key: key });
+    const a1 = await must(pref(U.manager.client, 1, `pa1-${run}`), 'A refund 1');
+    eq(a1.total_paise, 10500, 'A1'); assert(/^CN-\d{6}$/.test(a1.credit_note_number), 'CN format');
+    const replay = await must(pref(U.manager.client, 1, `pa1-${run}`), 'A replay');
+    eq(replay.idempotent_replay, true, 'D replay');
+    await mustFail(pref(U.manager.client, 2, `pa1-${run}`), 'E mismatch', /different payload/);
+    await mustFail(pref(U.cashier.client, 1, `pac-${run}`), 'cashier partial', /cashiers cannot refund/);
+    // Test C: concurrent refunds of remaining 3 as 2+2 — exactly one succeeds.
+    const settled = await Promise.allSettled([
+      must(pref(U.manager.client, 2, `pa2-${run}`), 'A refund 2'),
+      must(pref(U.admin.client, 2, `pa3-${run}`), 'A refund 3')]);
+    eq(settled.filter(x => x.status === 'fulfilled').length, 1, 'C concurrent successes');
+    const a4 = await must(pref(U.owner.client, 1, `pa4-${run}`, { restock_quantity: 1, condition: 'resellable' }), 'A final');
+    eq(a4.total_paise, 10500, 'A final'); eq(a4.remaining_after_paise, 0, 'A remaining');
+    await mustFail(pref(U.owner.client, 1, `pa5-${run}`), 'A over-refund', /already refunded/);
+    const stockA = (await must(O.from('pos_products').select('stock_quantity').eq('id', widget).single(), 'stock A')).stock_quantity;
+    eq(stockA, 7, 'stock 10-4+1 resellable restock only');
+    const cns = await must(O.from('credit_notes').select('credit_note_number').eq('order_id', saleA.order_id), 'credit notes');
+    eq(cns.length, 3, 'one credit note per refund');
+    const cashierRows = await must(U.cashier.client.from('pos_refunds').select('id').eq('order_id', saleA.order_id), 'cashier refund rows');
+    eq(cashierRows.length, 0, 'cashier cannot read refund records');
+    return `A 105+210+105=420, CNs=${cns.map(c => c.credit_note_number).join(',')}`;
   });
 
   await check('owner draw/contribution + consolidated fixture ₹150k/₹118k', async () => {

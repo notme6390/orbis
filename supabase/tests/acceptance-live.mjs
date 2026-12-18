@@ -3,7 +3,7 @@
 // Env: SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY (public client key).
 // Passwords/tokens are generated in-memory and never printed or committed.
 import { createClient } from '@supabase/supabase-js';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, createHash } from 'node:crypto';
 
 const URL = process.env.SUPABASE_URL;
 const KEY = process.env.SUPABASE_PUBLISHABLE_KEY;
@@ -267,6 +267,54 @@ async function main() {
     return `A 105+210+105=420, CNs=${cns.map(c => c.credit_note_number).join(',')}`;
   });
 
+  await check('Directive 007A customers + credit-note reversal', async () => {
+    const cust = (await must(U.cashier.client.from('pos_customers')
+      .insert({ workspace_id: biz, name: 'Asha Rao', phone: `+91 99999 ${run.slice(-5)}` })
+      .select('id').single(), 'cashier creates customer')).id;
+    const widget = (await must(O.from('pos_products').insert({ workspace_id: biz,
+      name: 'Widget 007A', price_paise: 10000, tax_rate_basis_points: 500,
+      stock_quantity: 10 }).select('id').single(), 'widget 007a')).id;
+    const sale = await must(checkout(O, [{ product_id: widget, quantity: 2 }], `co-007a-${run}`), 'sale 007a');
+    await must(U.cashier.client.rpc('pos_attach_customer',
+      { p_order_id: sale.order_id, p_customer_id: cust }), 'attach customer');
+    await mustFail(U.outsider.client.rpc('pos_attach_customer',
+      { p_order_id: sale.order_id, p_customer_id: cust }), 'outsider attach', /not a member/);
+    await mustFail(U.cashier.client.rpc('pos_delete_customer', { p_customer_id: cust }),
+      'cashier delete customer', /owner\/admin/);
+    const outsiderRows = await must(U.outsider.client.from('pos_customers').select('id'), 'outsider customers');
+    eq(outsiderRows.length, 0, 'customer workspace isolation');
+    const item = (await must(O.from('pos_order_items').select('id').eq('order_id', sale.order_id).single(), 'item 007a')).id;
+    const refund = await must(U.manager.client.rpc('pos_refund_partial', {
+      p_order_id: sale.order_id,
+      p_items: [{ order_item_id: item, quantity: 1, restock_quantity: 1, condition: 'resellable' }],
+      p_reason: '007a return', p_account_id: till, p_settlement_method: null,
+      p_idempotency_key: `r007a-${run}` }), 'refund 007a');
+    eq(refund.total_paise, 10500, '007a refund total');
+    await mustFail(U.cashier.client.rpc('pos_reverse_credit_note', {
+      p_refund_id: refund.refund_id, p_mode: 'payout_never_made', p_reason: 'err',
+      p_account_id: null, p_settlement_method: null, p_remove_restocked_stock: true,
+      p_idempotency_key: `rev007a-c-${run}` }), 'cashier reversal', /cashiers cannot reverse/);
+    const revArgs = { p_refund_id: refund.refund_id, p_mode: 'payout_never_made',
+      p_reason: 'cash never left', p_account_id: null, p_settlement_method: null,
+      p_remove_restocked_stock: true, p_idempotency_key: `rev007a-${run}` };
+    const rev = await must(U.manager.client.rpc('pos_reverse_credit_note', revArgs), 'reversal');
+    eq(rev.ledger_amount_paise, 10500, 'reversal ledger amount');
+    eq(rev.stock_removed_quantity, 1, 'reversal stock removed');
+    const replay = await must(U.manager.client.rpc('pos_reverse_credit_note', revArgs), 'reversal replay');
+    eq(replay.idempotent_replay, true, 'reversal replay');
+    await mustFail(U.manager.client.rpc('pos_reverse_credit_note',
+      { ...revArgs, p_mode: 'document_only', p_idempotency_key: `rev007a-2-${run}` }),
+      'double reversal', /already reversed/);
+    const order = await must(O.from('pos_orders')
+      .select('status,refunded_paise,customer_snapshot').eq('id', sale.order_id).single(), 'order 007a');
+    eq(order.status, 'completed', 'order restored after reversal');
+    eq(order.refunded_paise, 0, 'effective refunded zero');
+    eq(order.customer_snapshot.name, 'Asha Rao', 'customer snapshot');
+    const del = await must(O.rpc('pos_delete_customer', { p_customer_id: cust }), 'anonymize');
+    eq(del.anonymized, true, 'customer anonymized with history');
+    return 'customer attach/isolation/anonymize + reversal/replay/double-denied ok';
+  });
+
   await check('owner draw/contribution + consolidated fixture ₹150k/₹118k', async () => {
     const bizF = await must(rpc(O, 'create_workspace', { p_type: 'business', p_name: `One Biz ${run}`, p_idempotency_key: `ws-ob-${run}` }), 'one biz');
     const perF = await must(rpc(O, 'create_workspace', { p_type: 'personal', p_name: `One Per ${run}`, p_idempotency_key: `ws-op-${run}` }), 'one per');
@@ -419,6 +467,256 @@ async function main() {
     await mustFail(rpc(U.manager.client, 'remove_workspace_member', { p_workspace_id: biz, p_user_id: U.cashier.id }), 'manager remove member');
     return 'manager member-management denied';
   });
+
+  // ---- ORB-011/012: Supabase-mode parity gaps (007A limitations 4 & 6) ----
+  // Written against the post-fix contract; NOT run live until the parent
+  // applies the pending migration. Fictional data only, as above.
+
+  await check('ORB-011 owner-transfer reversal RPC parity: balances restored, elimination unchanged', async () => {
+    const bizW = await must(rpc(O, 'create_workspace', { p_type: 'business', p_name: `Rev Biz ${run}`, p_idempotency_key: `ws-rb-${run}` }), 'rev biz');
+    const perW = await must(rpc(O, 'create_workspace', { p_type: 'personal', p_name: `Rev Per ${run}`, p_idempotency_key: `ws-rp-${run}` }), 'rev per');
+    const bizA = await must(rpc(O, 'create_account_with_opening', { p_workspace_id: bizW, p_name: 'Biz Bank', p_account_type: 'bank', p_kind: 'asset', p_opening_balance_paise: 0, p_opened_on: '2027-01-01', p_idempotency_key: `rba-${run}` }), 'rev biz acct');
+    const perA = await must(rpc(O, 'create_account_with_opening', { p_workspace_id: perW, p_name: 'Per Bank', p_account_type: 'bank', p_kind: 'asset', p_opening_balance_paise: 500000, p_opened_on: '2027-01-01', p_idempotency_key: `rpa-${run}` }), 'rev per acct');
+    await must(rpc(O, 'post_transaction', { p_workspace_id: bizW, p_type: 'income', p_account_id: bizA, p_category_id: null, p_amount_paise: 1000000, p_occurred_on: '2027-01-05', p_description: 'Sales', p_idempotency_key: `rev-sales-${run}` }), 'rev sales');
+    await must(rpc(O, 'post_transaction', { p_workspace_id: perW, p_type: 'expense', p_account_id: perA, p_category_id: null, p_amount_paise: 100000, p_occurred_on: '2027-01-06', p_description: 'Personal spend', p_idempotency_key: `rev-spend-${run}` }), 'rev spend');
+    const flows = async () => {
+      const f = await must(rpc(O, 'consolidated_external_flows', { p_workspace_ids: [bizW, perW], p_from: '2027-01-01', p_to: '2027-03-01' }), 'rev flows');
+      const row = Array.isArray(f) ? f[0] : f;
+      return [Number(row.external_receipts_paise), Number(row.external_outflows_paise)];
+    };
+    eq((await flows()).join('/'), '1000000/100000', 'flows before draw');
+    const drawId = await must(rpc(O, 'post_owner_transfer', { p_kind: 'draw', p_source_workspace_id: bizW, p_source_account_id: bizA, p_destination_workspace_id: perW, p_destination_account_id: perA, p_amount_paise: 300000, p_occurred_on: '2027-01-10', p_idempotency_key: `rev-draw-${run}` }), 'draw');
+    eq(await balance(O, bizA), 700000, 'biz after draw'); eq(await balance(O, perA), 700000, 'per after draw');
+    eq((await flows()).join('/'), '1000000/100000', 'draw eliminated from flows');
+    const revArgs = { p_group_id: drawId, p_reason: 'posted in error', p_idempotency_key: `rev-undo-${run}`, p_occurred_on: '2027-01-12' };
+    const revId = await must(rpc(O, 'reverse_owner_transfer', revArgs), 'reverse draw');
+    eq(await balance(O, bizA), 1000000, 'biz restored'); eq(await balance(O, perA), 400000, 'per restored');
+    eq((await flows()).join('/'), '1000000/100000', 'reversal also eliminated (no fake contribution)');
+    // Parity with demo reverseOwnerTransfer: reversal keeps original kind /
+    // classification / direction — reversing a draw is not capital introduced.
+    const groups = await must(O.from('owner_transfer_groups').select('*').in('id', [drawId, revId]), 'groups');
+    const orig = groups.find(g => g.id === drawId); const rev = groups.find(g => g.id === revId);
+    eq(orig.status, 'reversed', 'original marked reversed');
+    eq(rev.kind, 'draw', 'reversal kind parity'); eq(rev.classification, 'drawings', 'reversal classification parity');
+    eq(rev.reversal_of_group_id, drawId, 'reversal links original'); eq(rev.status, 'posted', 'reversal posted');
+    eq(rev.source_workspace_id, orig.source_workspace_id, 'reversal source parity');
+    eq(rev.destination_workspace_id, orig.destination_workspace_id, 'reversal destination parity');
+    eq(Number(rev.amount_paise), 300000, 'reversal amount');
+    const origTx = await must(O.from('transactions').select('id,type,status').eq('transfer_group_id', drawId), 'orig tx');
+    eq(origTx.length, 2, 'orig tx count'); assert(origTx.every(t => t.status === 'reversed'), 'orig tx reversed');
+    const revTx = await must(O.from('transactions').select('id,type,status,reversal_of_id').eq('transfer_group_id', revId), 'rev tx');
+    eq(revTx.length, 2, 'rev tx count');
+    assert(revTx.every(t => t.type === 'reversal' && t.status === 'posted'), 'rev tx are reversal headers');
+    assert(revTx.every(t => origTx.some(o => o.id === t.reversal_of_id)), 'rev tx link originals');
+    const entrySum = async (txIds) => {
+      const rows = await must(O.from('entries').select('account_id,amount_paise').in('transaction_id', txIds), 'entries');
+      const byAcct = {};
+      for (const e of rows) byAcct[e.account_id] = (byAcct[e.account_id] ?? 0) + Number(e.amount_paise);
+      return byAcct;
+    };
+    const origEntries = await entrySum(origTx.map(t => t.id));
+    const revEntries = await entrySum(revTx.map(t => t.id));
+    for (const acct of [bizA, perA]) eq(revEntries[acct], -origEntries[acct], `entries negate for ${acct === bizA ? 'biz' : 'per'}`);
+    // Idempotent replay, payload mismatch, double reversal, reversing a reversal.
+    eq(await must(rpc(O, 'reverse_owner_transfer', revArgs), 'reversal replay'), revId, 'replay same reversal');
+    eq(await balance(O, bizA), 1000000, 'replay does not repost');
+    await mustFail(rpc(O, 'reverse_owner_transfer', { ...revArgs, p_reason: 'different' }), 'key mismatch', /different payload/);
+    await mustFail(rpc(O, 'reverse_owner_transfer', { ...revArgs, p_idempotency_key: `rev-undo2-${run}` }), 'double reversal', /already reversed/);
+    await mustFail(rpc(O, 'reverse_owner_transfer', { p_group_id: revId, p_reason: 'undo undo', p_idempotency_key: `rev-undo3-${run}`, p_occurred_on: '2027-01-13' }), 'reverse a reversal', /reversal group cannot be reversed/);
+    // Non-owner (business admin) cannot reverse; owner then can.
+    await must(rpc(O, 'set_workspace_member', { p_workspace_id: bizW, p_user_id: U.admin.id, p_role: 'admin' }), 'add admin');
+    const draw2 = await must(rpc(O, 'post_owner_transfer', { p_kind: 'draw', p_source_workspace_id: bizW, p_source_account_id: bizA, p_destination_workspace_id: perW, p_destination_account_id: perA, p_amount_paise: 50000, p_occurred_on: '2027-01-14', p_idempotency_key: `rev-draw2-${run}` }), 'draw2');
+    await mustFail(U.admin.client.rpc('reverse_owner_transfer', { p_group_id: draw2, p_reason: 'admin try', p_idempotency_key: `rev-admin-${run}`, p_occurred_on: '2027-01-15' }), 'admin reversal');
+    await must(rpc(O, 'reverse_owner_transfer', { p_group_id: draw2, p_reason: 'cleanup', p_idempotency_key: `rev-undo4-${run}`, p_occurred_on: '2027-01-15' }), 'owner reversal 2');
+    eq(await balance(O, bizA), 1000000, 'biz final'); eq(await balance(O, perA), 400000, 'per final');
+    return 'balances 1000000/400000 restored; flows 1000000/100000 throughout; kind/classification parity';
+  });
+
+  await check('ORB-012 Supabase goals + contributions create/read, validation, isolation', async () => {
+    const goal = (await must(O.from('goals').insert({ workspace_id: personal, name: `Accept Goal ${run}`, target_paise: 1200000, deadline: '2027-12-31', target_date: '2027-12-31' }).select('*').single(), 'goal insert'));
+    eq(goal.deadline, '2027-12-31', 'goal deadline'); eq(goal.target_date, '2027-12-31', 'goal target_date sync');
+    for (const [amt, on] of [[300000, '2027-01-05'], [200000, '2027-02-05'], [-50000, '2027-02-06']]) {
+      await must(O.from('goal_contributions').insert({ workspace_id: personal, goal_id: goal.id, amount_paise: amt, occurred_on: on, note: 'acceptance', created_by: U.owner.id }).select('id').single(), `contribution ${amt}`);
+    }
+    const contribs = await must(O.from('goal_contributions').select('amount_paise').eq('goal_id', goal.id), 'contributions');
+    eq(contribs.reduce((s, c) => s + Number(c.amount_paise), 0), 450000, 'saved toward goal');
+    const badTarget = await O.from('goals').insert({ workspace_id: personal, name: 'Bad', target_paise: 0 }).select('id');
+    assert(badTarget.error, 'zero-target goal unexpectedly inserted');
+    const crossWs = await O.from('goal_contributions').insert({ workspace_id: biz, goal_id: goal.id, amount_paise: 100, occurred_on: D, created_by: U.owner.id }).select('id');
+    assert(crossWs.error, 'cross-workspace contribution unexpectedly inserted');
+    eq((await must(U.outsider.client.from('goals').select('id').eq('id', goal.id), 'outsider goal')).length, 0, 'outsider goal rows');
+    eq((await must(U.outsider.client.from('goal_contributions').select('id').eq('goal_id', goal.id), 'outsider contribs')).length, 0, 'outsider contribution rows');
+    return 'goal + 3 contributions net 450000; zero-target/cross-workspace rejected; outsider blind';
+  });
+
+  await check('ORB-012 recurring create + mark paid keeps month-end anchor (31 Jan → 28 Feb → 31 Mar)', async () => {
+    const item = (await must(O.from('recurring_items').insert({ workspace_id: personal, name: `Accept Rent ${run}`, kind: 'bill', amount_paise: 25000, category_id: foodCat, account_id: pB, frequency: 'monthly', next_due_on: '2027-01-31' }).select('*').single(), 'recurring insert'));
+    const badKind = await O.from('recurring_items').insert({ workspace_id: personal, name: 'Bad', kind: 'bogus-kind', amount_paise: 100, frequency: 'monthly', next_due_on: '2027-01-31' }).select('id');
+    assert(badKind.error, 'invalid recurring kind unexpectedly inserted');
+    const b0 = await balance(O, pB);
+    // Concurrent mark-paid for the same due date: one posting, same tx id.
+    const [t1, t2] = await Promise.all([
+      must(rpc(O, 'mark_recurring_paid', { p_item_id: item.id, p_paid_on: '2027-01-31' }), 'mark paid 1'),
+      must(rpc(O, 'mark_recurring_paid', { p_item_id: item.id, p_paid_on: '2027-01-31' }), 'mark paid 1 concurrent'),
+    ]);
+    eq(t2, t1, 'concurrent mark-paid same tx');
+    let row = await must(O.from('recurring_items').select('next_due_on,last_paid_on,anchor_day').eq('id', item.id).single(), 'item after Jan');
+    eq(row.next_due_on, '2027-02-28', 'clamped to Feb end'); eq(row.last_paid_on, '2027-01-31', 'last paid Jan');
+    eq(Number(row.anchor_day), 31, 'anchor day persisted (legacy insert had none)');
+    eq(await balance(O, pB), b0 - 25000, 'charged once');
+    const tx1 = await must(O.from('transactions').select('type,occurred_on').eq('id', t1).single(), 'recurring tx');
+    eq(tx1.type, 'expense', 'bill posts expense'); eq(tx1.occurred_on, '2027-01-31', 'tx date');
+    await mustFail(U.outsider.client.rpc('mark_recurring_paid', { p_item_id: item.id, p_paid_on: '2027-02-28' }), 'outsider mark paid');
+    const t3 = await must(rpc(O, 'mark_recurring_paid', { p_item_id: item.id, p_paid_on: '2027-02-28' }), 'mark paid Feb');
+    assert(t3 !== t1, 'Feb payment is a new tx');
+    row = await must(O.from('recurring_items').select('next_due_on,last_paid_on').eq('id', item.id).single(), 'item after Feb');
+    eq(row.next_due_on, '2027-03-31', 'anchor day restored, no drift to 28 Mar');
+    eq(row.last_paid_on, '2027-02-28', 'last paid Feb');
+    eq(await balance(O, pB), b0 - 50000, 'charged twice total');
+    return 'next_due 2027-01-31 → 2027-02-28 → 2027-03-31; concurrent replay single posting';
+  });
+
+  await check('ORB-012 CSV duplicate counting via post_transaction keys (legacy + new, occurrence-aware)', async () => {
+    // Key formats: legacy pre-007A `import:{date}:{type}:{desc}:{amount}`;
+    // current transactionImportKey adds account + lower-cased category, and
+    // identical rows beyond the first carry a `#n` occurrence suffix
+    // (planTransactionImport). Counting contract: existing postings are
+    // counted per identical-row identity across BOTH key generations; the
+    // first existingCount identical rows in a file are duplicates, rows
+    // beyond that import under the next occurrence key. A legacy match is
+    // conservative (legacy keys carry no account/category).
+    const legacyRow = { date: '2026-12-15', type: 'expense', description: `CSV Legacy ${run}`, category: 'Food', amountPaise: 12345 };
+    const newRow = { date: '2026-12-16', type: 'expense', description: `CSV New ${run}`, category: 'Food', amountPaise: 23456 };
+    const legacyKey = (r) => `import:${r.date}:${r.type}:${r.description}:${r.amountPaise}`;
+    const baseKey = (accountId, r) => `import:${accountId}:${r.date}:${r.type}:${r.description}:${r.category.toLowerCase()}:${r.amountPaise}`;
+    const occKey = (accountId, r, n) => (n === 1 ? baseKey(accountId, r) : `${baseKey(accountId, r)}#${n}`);
+    const post = (accountId, r, key) => rpc(O, 'post_transaction', { p_workspace_id: personal, p_type: r.type, p_account_id: accountId, p_category_id: foodCat, p_amount_paise: r.amountPaise, p_occurred_on: r.date, p_description: r.description, p_idempotency_key: key });
+    // Pre-007A import already in the ledger under the legacy key.
+    await must(post(pA, legacyRow, legacyKey(legacyRow)), 'legacy import');
+    const a0 = await balance(O, pA); const b0 = await balance(O, pB);
+    // Mirror planTransactionImport against keys read back from Supabase
+    // (the UI plans from loaded transactions, incl. idempotency_key).
+    const importBatch = async (batch) => {
+      const existing = (await must(O.from('transactions').select('idempotency_key')
+        .eq('workspace_id', personal).like('idempotency_key', 'import:%'), 'existing import keys'))
+        .map(r => r.idempotency_key);
+      let imported = 0; let duplicates = 0; const postedKeys = [];
+      const groups = new Map();
+      for (const { accountId, row } of batch) {
+        const base = baseKey(accountId, row); const legacy = legacyKey(row);
+        let g = groups.get(base);
+        if (!g) {
+          const isMatch = (k) => k === base || k === legacy
+            || [base, legacy].some(b => k.startsWith(`${b}#`) && Number.isInteger(Number(k.slice(b.length + 1))) && Number(k.slice(b.length + 1)) >= 2);
+          g = { existingCount: existing.filter(isMatch).length, seen: 0, assigned: 0 };
+          groups.set(base, g);
+        }
+        g.seen += 1;
+        if (g.seen <= g.existingCount) { duplicates++; continue; }
+        let n = g.existingCount + g.assigned + 1;
+        while (existing.includes(occKey(accountId, row, n))) n += 1;
+        g.assigned += 1;
+        const key = occKey(accountId, row, n);
+        await must(post(accountId, row, key), 'import post');
+        existing.push(key); postedKeys.push(key); imported++;
+      }
+      return { imported, duplicates, postedKeys };
+    };
+    const batch = [
+      { accountId: pA, row: legacyRow },   // duplicate via legacy key
+      { accountId: pA, row: newRow },      // imported, plain key
+      { accountId: pA, row: newRow },      // imported, occurrence #2
+      { accountId: pB, row: newRow },      // imported: other account identity
+    ];
+    const first = await importBatch(batch);
+    eq(first.imported, 3, 'first import count'); eq(first.duplicates, 1, 'first duplicate count');
+    eq(first.postedKeys.join(','), [baseKey(pA, newRow), `${baseKey(pA, newRow)}#2`, baseKey(pB, newRow)].join(','), 'occurrence keys');
+    eq(await balance(O, pA), a0 - 2 * newRow.amountPaise, 'pA charged for both occurrences');
+    eq(await balance(O, pB), b0 - newRow.amountPaise, 'pB charged once');
+    // Full re-import imports nothing and counts every row duplicate.
+    const second = await importBatch(batch);
+    eq(second.imported, 0, 're-import count'); eq(second.duplicates, 4, 're-import duplicate count');
+    eq(await balance(O, pA), a0 - 2 * newRow.amountPaise, 'pA unchanged on re-import');
+    eq(await balance(O, pB), b0 - newRow.amountPaise, 'pB unchanged on re-import');
+    // Server idempotency underneath the counting: raw replay, no repost.
+    const replayId = await must(post(pA, newRow, baseKey(pA, newRow)), 'raw replay');
+    const stored = await must(O.from('transactions').select('id').eq('workspace_id', personal).eq('idempotency_key', baseKey(pA, newRow)).single(), 'stored plain-key tx');
+    eq(replayId, stored.id, 'replay same tx');
+    const keyRows = await must(O.from('transactions').select('idempotency_key').eq('workspace_id', personal)
+      .in('idempotency_key', [legacyKey(legacyRow), baseKey(pA, legacyRow), baseKey(pA, newRow), `${baseKey(pA, newRow)}#2`, baseKey(pB, newRow)]), 'key rows');
+    eq(keyRows.length, 4, 'legacy + plain + #2 + other-account; no legacy repost under new key');
+    return 'batch1 imported=3 duplicates=1 (legacy); re-import imported=0 duplicates=4; occurrence #2 posted once';
+  });
+
+  await check('ORB-012 EMI payment debits the chosen account only', async () => {
+    const debtId = await must(rpc(O, 'create_debt_with_liability', { p_workspace_id: personal, p_name: `Chosen EMI ${run}`, p_lender: 'Fictional Bank', p_principal_paise: 600000, p_outstanding_paise: 600000, p_interest_rate_bps: 1000, p_emi_paise: 60000, p_due_day: 5, p_idempotency_key: `emi-chosen-debt-${run}`, p_proceeds_account_id: pA, p_proceeds_paise: 600000 }), 'chosen debt');
+    const debt = await must(O.from('debts').select('account_id,outstanding_paise').eq('id', debtId).single(), 'chosen debt row');
+    const a0 = await balance(O, pA); const b0 = await balance(O, pB); // proceeds landed in pA
+    const payArgs = { p_workspace_id: personal, p_debt_id: debtId, p_from_account_id: pB, p_total_paise: 60000, p_interest_paise: 6000, p_category_id: foodCat, p_occurred_on: '2027-01-05', p_idempotency_key: `emi-chosen-${run}` };
+    const txId = await must(rpc(O, 'record_debt_payment', payArgs), 'EMI from pB');
+    eq(await must(rpc(O, 'record_debt_payment', payArgs), 'EMI replay'), txId, 'EMI replay same tx');
+    eq(await balance(O, pA), a0, 'proceeds/first account untouched');
+    eq(await balance(O, pB), b0 - 60000, 'chosen account debited total');
+    const after = await must(O.from('debts').select('outstanding_paise').eq('id', debtId).single(), 'debt after EMI');
+    eq(after.outstanding_paise, 546000, 'outstanding reduced by principal 54000');
+    eq(await balance(O, debt.account_id), -546000, 'liability balance');
+    const tx = await must(O.from('transactions').select('type,debt_id,principal_paise,interest_paise').eq('id', txId).single(), 'EMI tx');
+    eq(tx.type, 'debt_payment', 'EMI tx type'); eq(tx.debt_id, debtId, 'EMI tx debt');
+    eq(Number(tx.principal_paise), 54000, 'principal split'); eq(Number(tx.interest_paise), 6000, 'interest split');
+    const entries = await must(O.from('entries').select('account_id,amount_paise').eq('transaction_id', txId), 'EMI entries');
+    eq(Number(entries.find(e => e.account_id === pB)?.amount_paise), -60000, 'entry chosen account');
+    eq(Number(entries.find(e => e.account_id === debt.account_id)?.amount_paise), 54000, 'entry liability');
+    await mustFail(rpc(O, 'record_debt_payment', { ...payArgs, p_from_account_id: till, p_idempotency_key: `emi-xws-${run}` }), 'EMI from other workspace', /active asset account/);
+    await mustFail(rpc(O, 'record_debt_payment', { ...payArgs, p_from_account_id: debt.account_id, p_idempotency_key: `emi-liab-${run}` }), 'EMI from liability', /active asset account/);
+    eq(await balance(O, pB), b0 - 60000, 'rejected payments do not debit');
+    return 'pB -60000, pA untouched, outstanding/liability 546000, split 54000/6000';
+  });
+
+  await check('Directive 007B suppliers + staff invitations + tax-inclusive pricing', async () => {
+    // Supplier: manager writes, cashier/outsider see nothing (RLS).
+    const sup = (await must(U.manager.client.from('pos_suppliers')
+      .insert({ workspace_id: biz, name: `Dairy ${run}`, category: 'dairy', created_by: U.manager.id })
+      .select('id').single(), 'supplier insert')).id;
+    eq((await must(U.cashier.client.from('pos_suppliers').select('id').eq('workspace_id', biz), 'cashier suppliers')).length, 0, 'cashier supplier isolation');
+    eq((await must(U.outsider.client.from('pos_suppliers').select('id').eq('workspace_id', biz), 'outsider suppliers')).length, 0, 'outsider supplier isolation');
+    // Tax-inclusive checkout + partial refund exactness.
+    const inc = (await must(O.from('pos_products')
+      .insert({ workspace_id: biz, name: 'Inclusive', price_paise: 10500, tax_rate_basis_points: 500, stock_quantity: 10, pricing_mode: 'tax_inclusive' })
+      .select('id').single(), 'inclusive product')).id;
+    const sale = await must(O.rpc('pos_checkout', { p_workspace_id: biz,
+      p_items: [{ product_id: inc, quantity: 3 }], p_discount_paise: 0, p_order_type: 'takeaway',
+      p_payment_method: 'cash', p_tendered_paise: 100000, p_settlement_account_id: till,
+      p_idempotency_key: `ck-inc-${run}` }), 'inclusive checkout');
+    eq(sale.total_paise, 31500, 'inclusive total');
+    const item = (await must(O.from('pos_order_items').select('id,taxable_paise,tax_paise,pricing_mode')
+      .eq('order_id', sale.order_id).single(), 'inclusive item'));
+    eq(Number(item.taxable_paise), 30000, 'inclusive taxable'); eq(Number(item.tax_paise), 1500, 'inclusive tax');
+    const ref = await must(U.manager.client.rpc('pos_refund_partial', { p_order_id: sale.order_id,
+      p_items: [{ order_item_id: item.id, quantity: 1, restock_quantity: 0, condition: 'not_returned' }],
+      p_reason: '007B test', p_account_id: till, p_settlement_method: null,
+      p_idempotency_key: `ref-inc-${run}` }), 'inclusive refund');
+    eq(ref.total_paise, 10500, 'inclusive refund total'); eq(ref.tax_paise, 500, 'inclusive refund tax');
+    // Staff invitation: admin cannot invite admin; owner invites outsider as
+    // cashier; email-bound accept; reuse denied; revoke; last owner protected.
+    const hash = (t) => createHash('sha256').update(t).digest('hex');
+    await mustFail(U.admin.client.rpc('create_staff_invitation', { p_workspace_id: biz,
+      p_email: 'x@example.com', p_role: 'admin', p_token_hash: hash(`t0-${run}`), p_expires_in_days: 7 }),
+      'admin invites admin', /not authorized/);
+    await must(rpc(O, 'create_staff_invitation', { p_workspace_id: biz,
+      p_email: `orbis-test-${run}-outsider@example.com`, p_role: 'cashier',
+      p_token_hash: hash(`tok-${run}`), p_expires_in_days: 7 }), 'invite outsider');
+    await mustFail(U.cashier.client.rpc('accept_staff_invitation', { p_token_hash: hash(`tok-${run}`) }),
+      'wrong email accept', /different email/);
+    await must(U.outsider.client.rpc('accept_staff_invitation', { p_token_hash: hash(`tok-${run}`) }), 'accept invite');
+    eq(await must(U.outsider.client.rpc('workspace_role', { p_workspace_id: biz }), 'role after accept'), 'cashier', 'invited role');
+    await mustFail(U.outsider.client.rpc('accept_staff_invitation', { p_token_hash: hash(`tok-${run}`) }),
+      'reuse token', /already used/);
+    await must(rpc(O, 'revoke_staff_member', { p_workspace_id: biz, p_user_id: U.outsider.id }), 'revoke invitee');
+    await mustFail(rpc(O, 'revoke_staff_member', { p_workspace_id: biz, p_user_id: U.owner.id }),
+      'revoke last owner', /last owner/);
+    return `supplier ${sup.slice(0, 8)} isolated; inclusive 31500/30000/1500 refund 10500/500; invite lifecycle ok`;
+  });
+
 
   const passed = results.filter(r => r.ok).length;
   console.log(`\nSUMMARY ${passed}/${results.length} passed, ${results.length - passed} failed (run ${run})`);

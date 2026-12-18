@@ -812,7 +812,11 @@ function ImportExport({ state, ws, accounts, categories, user, apply, run, catNa
     }
     if (!SUPABASE_MODE) apply(next);
     setErrors(errs);
-    if (errs.length && imported === 0) throw new Error(`Import failed: ${errs[0]}`);
+    // A re-import that only finds duplicates (plus any invalid rows) is a
+    // completed import with a summary, not a failure — throwing here would
+    // suppress the summary alert. Only a file where nothing imported and
+    // nothing was recognised as a duplicate is a hard failure.
+    if (errs.length && imported === 0 && duplicates === 0) throw new Error(`Import failed: ${errs[0]}`);
     window.alert(`Imported ${imported} row(s)${duplicates ? `, skipped ${duplicates} duplicate(s)` : ""}${errs.length ? `, ${errs.length} error(s) listed below` : ""}.`);
   });
   return (

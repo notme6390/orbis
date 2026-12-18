@@ -1207,6 +1207,9 @@ export interface StockCountSession {
   interveningDeltaMilli?: number | null;
   /** On-hand after the variance delta was applied at approval. */
   resultingMilli?: number | null;
+  /** Stage C: when physical observation was taken + expected at that time. */
+  observedAt?: string | null; expectedMilliAtObservation?: number | null;
+  observedBy?: string | null;
 }
 function stockCounts(pos: PosState): StockCountSession[] { return (pos.stockCounts ??= []); }
 
@@ -1237,6 +1240,35 @@ export function startStockCount(pos: PosState, ledger: LedgerState, input: {
   audit(nextLedger, input.workspaceId, input.actorId, "pos.stock_count_started", "inventory_item", item.id,
     `expected ${item.onHandMilli} milli`);
   return { pos: nextPos, ledger: nextLedger, session, duplicate: false };
+}
+
+/**
+ * Stage C: record the physical observation time. Expected-at-observation
+ * is current on-hand then; variance at approval is counted minus
+ * expected-at-observation, so movements between initiation and
+ * observation are reconciled, and movements AFTER observation make the
+ * count stale (approval rejects, fresh observation required).
+ */
+export function recordStockCountObservation(pos: PosState, ledger: LedgerState, input: {
+  workspaceId: string; countId: string; countedMilli: number;
+  observedAt: string; actorId: string; role: Role;
+}) {
+  assertInventoryRole(input.role); assertWorkspaceWritable(ledger, input.workspaceId);
+  assertQtyMilli(input.countedMilli, "counted quantity", true);
+  if (Number.isNaN(Date.parse(input.observedAt))) throw new Error("observedAt must be an ISO timestamp");
+  const nextPos = clone(pos), nextLedger = clone(ledger);
+  const session = stockCounts(nextPos).find((c) => c.id === input.countId && c.workspaceId === input.workspaceId);
+  if (!session) throw new Error("Stock count not found in this workspace");
+  if (session.status !== "open") throw new Error(`Stock count is already ${session.status}`);
+  const item = findItem(nextPos, input.workspaceId, session.itemId);
+  assertPieceRule(item, input.countedMilli);
+  session.countedMilli = input.countedMilli;
+  session.observedAt = input.observedAt;
+  session.expectedMilliAtObservation = item.onHandMilli;
+  session.observedBy = input.actorId;
+  audit(nextLedger, input.workspaceId, input.actorId, "pos.stock_count_observed", "inventory_item", item.id,
+    `counted ${input.countedMilli} milli at ${input.observedAt}, expected ${item.onHandMilli} milli`);
+  return { pos: nextPos, ledger: nextLedger, session };
 }
 
 /**
@@ -1274,7 +1306,21 @@ export function approveStockCount(pos: PosState, ledger: LedgerState, input: {
   if (session.status !== "open") throw new Error(`Stock count is already ${session.status}`);
   const item = findItem(nextPos, input.workspaceId, session.itemId);
   assertPieceRule(item, input.countedMilli);
-  const delta = input.countedMilli - session.expectedMilliAtStart;
+  if (session.observedAt) {
+    if (session.countedMilli !== null && session.countedMilli !== input.countedMilli) {
+      throw new Error("Counted quantity differs from recorded observation — re-observe");
+    }
+    const after = movements(nextPos).filter((m) => m.itemId === item.id
+      && m.workspaceId === input.workspaceId && m.createdAt > session.observedAt!
+      && m.sourceId !== session.id);
+    if (after.length) {
+      throw new Error(
+        `Stale stock count for ${item.name}: ${after.length} movement(s) after observation `
+        + `${session.observedAt} — fresh count required`);
+    }
+  }
+  const baseline = session.expectedMilliAtObservation ?? session.expectedMilliAtStart;
+  const delta = input.countedMilli - baseline;
   const interveningDeltaMilli = item.onHandMilli - session.expectedMilliAtStart;
   if (item.onHandMilli + delta < 0) {
     throw new Error(

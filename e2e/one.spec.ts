@@ -22,18 +22,18 @@ test.describe("Orbis One core", () => {
     const errors = trackPageErrors(page);
     await page.goto("/");
     await expect(page.getByText("Demo mode", { exact: true })).toBeVisible();
-    await expect(page.getByText("Business cash")).toBeVisible();
-    await expect(page.getByText("Personal cash")).toBeVisible();
-    await expect(page.getByText("Combined cash")).toBeVisible();
-    await expect(page.getByText("Combined net position")).toBeVisible();
+    await expect(page.getByText("Business cash", { exact: true })).toBeVisible();
+    await expect(page.getByText("Personal cash", { exact: true })).toBeVisible();
+    await expect(page.getByText("Combined cash", { exact: true })).toBeVisible();
+    await expect(page.getByText("Combined net position", { exact: true })).toBeVisible();
     await expect(page.getByText(/External receipts \d{4}-\d{2}/)).toBeVisible();
     await expect(page.getByText(/owner draw moves cash between workspaces/)).toBeVisible();
 
     await navTo(page, "Personal");
     await expect(page.getByRole("heading", { name: /Personal workspace — accounts/ })).toBeVisible();
-    await expect(page.getByText(/Personal Bank/)).toBeVisible();
+    await expect(page.locator("li").filter({ hasText: "Personal Bank (bank)" })).toBeVisible();
     await navTo(page, "Business");
-    await expect(page.getByText(/Business Bank/)).toBeVisible();
+    await expect(page.locator("li").filter({ hasText: "Business Bank (bank)" })).toBeVisible();
     expect(errors).toEqual([]);
   });
 
@@ -81,7 +81,10 @@ test.describe("Orbis One core", () => {
     await row.getByRole("button", { name: "Reverse", exact: true }).click();
     expect(await dialog).toContain("Reversal reason");
     await expectNotice(page, "Owner transfer reversed.");
-    await expect(row).toContainText("reversed");
+    const original = page.locator("li").filter({ hasText: "₹777" })
+      .filter({ hasNotText: "reversal of earlier group" });
+    await expect(original).toHaveCount(1);
+    await expect(original).toContainText("reversed");
     // Opposite-side reversal group is also in history.
     await expect(page.getByText(/reversal of earlier group/)).toBeVisible();
   });
@@ -116,7 +119,7 @@ test.describe("Orbis One core", () => {
 
   test("staff (cashier) view hides personal data and consolidated totals", async ({ page }) => {
     await page.goto("/");
-    await expect(page.getByText("Personal cash")).toBeVisible();
+    await expect(page.getByText("Personal cash", { exact: true })).toBeVisible();
     await page.getByRole("button", { name: "cashier", exact: true }).click();
 
     await expect(page.getByText(/Staff view: personal data/)).toBeVisible();
@@ -126,8 +129,8 @@ test.describe("Orbis One core", () => {
     await expect(nav.getByRole("button", { name: "Owner Transfers" })).toBeHidden();
     await expect(nav.getByRole("button", { name: "Unified History" })).toBeHidden();
     await expect(nav.getByRole("button", { name: "Reconciliation" })).toBeHidden();
-    await expect(page.getByText("Personal cash")).toBeHidden();
-    await expect(page.getByText("Combined cash")).toBeHidden();
+    await expect(page.getByText("Personal cash", { exact: true })).toBeHidden();
+    await expect(page.getByText("Combined cash", { exact: true })).toBeHidden();
 
     await navTo(page, "Settings");
     await expect(page.getByRole("heading", { name: "Settings & privacy" })).toBeVisible();
@@ -165,7 +168,7 @@ test.describe("Orbis One failure paths", () => {
 
   test("offline banner, corrupted storage recovery, 404 and sign out", async ({ page, context }) => {
     await page.goto("/");
-    await expect(page.getByText("Combined cash")).toBeVisible();
+    await expect(page.getByText("Combined cash", { exact: true })).toBeVisible();
     await context.setOffline(true);
     await expect(page.getByText(/You are offline/)).toBeVisible();
     await context.setOffline(false);
@@ -173,7 +176,7 @@ test.describe("Orbis One failure paths", () => {
 
     await page.evaluate((key) => localStorage.setItem(key, "{not-json"), APPS.one.demoStorageKey);
     await page.reload();
-    await expect(page.getByText("Combined cash")).toBeVisible();
+    await expect(page.getByText("Combined cash", { exact: true })).toBeVisible();
 
     const response = await page.goto("/e2e-no-such-route");
     expect(response?.status()).toBe(404);

@@ -130,8 +130,17 @@ test.describe("Orbis Money core", () => {
     await searchTransactions(page, `Refund: ${desc}`);
     await expect(page.locator("li").filter({ hasText: `Refund: ${desc}` })).toContainText("₹50");
 
+    // Domain guard (ORB-003): an expense with active refunds cannot be
+    // reversed directly — reverse the refund first, then the original.
+    const refundRow = page.locator("li").filter({ hasText: `Refund: ${desc}` });
+    const refundReverseDialog = acceptNextDialog(page, "e2e refund reversal");
+    await refundRow.getByRole("button", { name: "Reverse", exact: true }).click();
+    expect(await refundReverseDialog).toContain("Reason for reversal");
+    await expectNotice(page, "Reversal posted.");
+
     await searchTransactions(page, desc);
-    const original = page.locator("li").filter({ hasText: desc }).filter({ hasNotText: "Refund:" });
+    const original = page.locator("li").filter({ hasText: desc })
+      .filter({ hasNotText: "Refund:" }).filter({ hasNotText: "Reversal:" });
     const reverseDialog = acceptNextDialog(page, "e2e reversal reason");
     await original.getByRole("button", { name: "Reverse", exact: true }).click();
     expect(await reverseDialog).toContain("Reason for reversal");
@@ -195,7 +204,7 @@ test.describe("Orbis Money core", () => {
     await page.goto("/");
     await navTo(page, "Reports");
     await expect(page.getByText(/Monthly report/)).toBeVisible();
-    await expect(page.getByRole("heading", { name: "Category breakdown" })).toBeVisible();
+    await expect(page.getByText("Category breakdown", { exact: true })).toBeVisible();
     await expect(page.getByRole("heading", { name: "Budget performance" })).toBeVisible();
 
     await navTo(page, "Settings");

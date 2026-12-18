@@ -54,3 +54,17 @@
   checkouts = unique invoice numbers; POS refund manager OK, cashier
   denied, concurrent second refund capped. Verified live 2026-12-17
   after migration 20261217000100 (30/30, run mxr2m6uk).
+
+## Directive 006 partial refunds (2026-12-18)
+- Allocation: cumulative round-half-up per original line component
+  (subtotal / allocated discount / tax) by refunded quantity; final refund
+  takes the exact remainder. Any partial sequence sums to the invoice
+  total, discount total and tax total to the paise (domain + SQL parity).
+- Test A: 10500+21000+10500 = 42000. Test B: 11813+35437 = 47250,
+  discount 1250+3750 = 5000, tax 563+1687 = 2250.
+- Ledger: one `sale_refund` transaction per refund on the refund date,
+  related to the original sale; account balance returns to pre-sale after
+  full refund (verified domain + embedded Postgres). Orbis One monthly
+  flows include each refund once; Orbis Money workspaces unaffected.
+- Reporting: daily/monthly gross on sale date, refunds negative on refund
+  date by settlement method; tax summary by rate nets refund tax.

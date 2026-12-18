@@ -1,4 +1,16 @@
-# ORBIS — Known Limitations (updated 17 December 2026)
+# ORBIS — Known Limitations (updated 18 December 2026)
+
+## Update 2026-12-18 (Directive 006)
+- Partial POS refunds + credit notes implemented on
+  `feature/pos-partial-refunds` (57/57 unit tests; migration verified on
+  embedded Postgres). NOT yet applied to orbis-dev, not deployed, PR #1
+  still unmerged. Live concurrent-refund acceptance, preview E2E,
+  screenshots and CI on the branch are pending approval.
+- Inventory policy changed: refunds (full and partial) no longer restock
+  by default; only resellable-confirmed units restock.
+- GST credit-note compliance NOT claimed. Credit-note void/reversal not
+  implemented. Customer identity not captured on orders/credit notes.
+- npm audit still blocked locally (CI gate is the authority).
 
 ## Update 2026-12-17 (supersedes stale items below)
 - SQL HAS run live: orbis-dev + fresh orbis-schema-test, acceptance 35/35 both.

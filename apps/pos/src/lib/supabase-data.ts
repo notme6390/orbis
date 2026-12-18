@@ -120,6 +120,12 @@ export async function fetchPosTables(workspaceId: string) {
     sb.from("workspace_memberships").select("user_id,role,created_at")
       .eq("workspace_id", workspaceId),
   ]);
+  // Directive 007B.2 Stage A tables: tolerate pre-migration database.
+  const [inventoryItems, goodsReceipts, supplierPayments] = await Promise.all([
+    sb.from("inventory_items").select("*").eq("workspace_id", workspaceId),
+    sb.from("goods_receipts").select("*").eq("workspace_id", workspaceId),
+    sb.from("supplier_payments").select("*").eq("workspace_id", workspaceId),
+  ]);
   return {
     products: products.data ?? [], categories: categories.data ?? [],
     orders: orders.data ?? [], orderItems: orderItems.data ?? [],
@@ -134,6 +140,9 @@ export async function fetchPosTables(workspaceId: string) {
     customers: customers.error ? [] : (customers.data ?? []),
     refundReversals: refundReversals.error ? [] : (refundReversals.data ?? []),
     suppliers: suppliers.error ? [] : (suppliers.data ?? []),
+    inventoryItems: inventoryItems.error ? [] : (inventoryItems.data ?? []),
+    goodsReceipts: goodsReceipts.error ? [] : (goodsReceipts.data ?? []),
+    supplierPayments: supplierPayments.error ? [] : (supplierPayments.data ?? []),
     invitations: invitations.error ? [] : (invitations.data ?? []),
     members: members.error ? [] : (members.data ?? []),
   };
@@ -288,4 +297,26 @@ export async function rpcRevokeStaffMember(workspaceId: string, userId: string) 
   const { error } = await sb.rpc("revoke_staff_member",
     { p_workspace_id: workspaceId, p_user_id: userId });
   if (error) throw error;
+}
+
+// Directive 007B.2 Stage A inventory/procurement RPCs.
+export async function insertInventoryItem(row: Record<string, unknown>) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { error } = await sb.from("inventory_items").insert(row); if (error) throw error;
+}
+export async function rpcPostGoodsReceipt(args: Record<string, unknown>) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("post_goods_receipt", args);
+  if (error) throw error; return data;
+}
+export async function rpcPostSupplierPayment(args: Record<string, unknown>) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("post_supplier_payment", args);
+  if (error) throw error; return data;
+}
+export async function rpcSupplierOutstanding(workspaceId: string, supplierId: string) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("supplier_outstanding_paise",
+    { p_workspace_id: workspaceId, p_supplier_id: supplierId });
+  if (error) throw error; return Number(data);
 }

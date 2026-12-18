@@ -39,10 +39,19 @@ export interface InventoryItem {
   /** Direct-stock link (Stage B checkout switch-over); null otherwise. */
   productId: string | null;
   /**
-   * True when on-hand quantity entered stock with unknown (zero) cost, e.g.
-   * cutover opening stock. COGS/consumption snapshots flag this so margins
-   * are not presented as exact. Cleared when valued stock is received.
+   * Stage B closure uncosted pool: milli-units on hand whose cost basis is
+   * unknown (entered at zero value, e.g. cutover opening / free samples).
+   * `valuePaise` is the KNOWN value of the costed portion only. A valued
+   * receipt does NOT clear the pool — it only dilutes coverage. The pool
+   * grows on zero-value in-movements and depletes PROPORTIONALLY (WAC
+   * blending, residual on final depletion) on out-movements, unless a
+   * caller supplies an exact delta (receipt-linked reversal/return,
+   * movement reversal, refund restock). Optional only so legacy/demo
+   * state without the field still loads; domain code always writes it
+   * (see uncostedQtyMilliOf for the legacy derivation).
    */
+  uncostedQtyMilli?: number;
+  /** Derived flag, maintained by postMovement: exactly `uncostedQtyMilli > 0`. */
   uncosted?: boolean;
   conversions: UnitConversion[];
   archivedAt: string | null; createdBy: string; createdAt: string; updatedAt: string;
@@ -54,6 +63,13 @@ export type StockMovementType =
 export interface StockMovement {
   id: string; workspaceId: string; itemId: string; type: StockMovementType;
   qtyMilli: number; valuePaise: Paise; // signed
+  /**
+   * Signed delta this movement applied to the item's uncosted pool
+   * (Stage B closure). Positive = zero-value quantity entered the pool;
+   * negative = pool quantity left stock. Optional only for legacy
+   * movements written before the pool existed; new movements always set it.
+   */
+  uncostedQtyMilli?: number;
   businessDate: string; reason: string; actorId: string;
   sourceType: string; sourceId: string | null;
   reversalOfId: string | null; idempotencyKey: string; createdAt: string;
@@ -229,6 +245,32 @@ export function wacCostPaise(item: Pick<InventoryItem, "onHandMilli" | "valuePai
   const q = num / den, r = num % den;
   return Number(q + (r * 2n >= den ? 1n : 0n));
 }
+/** Round-half-up(a × b / den) in exact BigInt arithmetic; inputs non-negative. */
+function proportionalMilli(a: number, b: number, den: number): number {
+  if (a === 0 || b === 0) return 0;
+  const num = BigInt(a) * BigInt(b), d = BigInt(den);
+  return Number(num / d + ((num % d) * 2n >= d ? 1n : 0n));
+}
+/**
+ * Uncosted pool of an item. Legacy state without the field derives it:
+ * a flagged item, or zero known value with stock on hand, is treated as
+ * fully uncosted (conservative — margins stay honest); otherwise 0.
+ */
+export function uncostedQtyMilliOf(
+  item: Pick<InventoryItem, "onHandMilli" | "valuePaise" | "uncosted" | "uncostedQtyMilli">,
+): number {
+  if (item.uncostedQtyMilli !== undefined) {
+    return Math.min(Math.max(0, item.uncostedQtyMilli), Math.max(0, item.onHandMilli));
+  }
+  if (item.onHandMilli <= 0) return 0;
+  return item.uncosted || item.valuePaise === 0 ? item.onHandMilli : 0;
+}
+/** Costed share of a quantity in basis points (10000 = fully costed); null when qty is 0. */
+export function costCoverageBps(qtyMilli: number, uncostedQtyMilli: number): number | null {
+  if (qtyMilli <= 0) return null;
+  const costed = Math.min(qtyMilli, Math.max(0, qtyMilli - uncostedQtyMilli));
+  return proportionalMilli(costed, 10000, qtyMilli);
+}
 function postMovement(pos: PosState, item: InventoryItem, m: Omit<StockMovement, "id" | "createdAt" | "workspaceId" | "itemId">): StockMovement {
   const nextQty = item.onHandMilli + m.qtyMilli;
   const nextValue = item.valuePaise + m.valuePaise;
@@ -236,10 +278,42 @@ function postMovement(pos: PosState, item: InventoryItem, m: Omit<StockMovement,
   if (nextValue < 0) throw new Error(`Negative inventory value is not permitted for ${item.name}`);
   if (nextQty === 0 && nextValue !== 0) throw new Error(`Zero quantity cannot retain inventory value for ${item.name}`);
   assertPieceRule(item, Math.abs(m.qtyMilli));
-  const movement: StockMovement = { ...m, id: uid("mov"), workspaceId: item.workspaceId, itemId: item.id, createdAt: now() };
+  // Uncosted-pool transition (Stage B closure). Default rules:
+  //  in  (qty > 0, value <= 0): zero-value stock joins the pool in full;
+  //  in  (qty > 0, value > 0):  valued stock NEVER clears the pool;
+  //  out (qty < 0):             pool depletes proportionally to the share
+  //                             of on-hand leaving (WAC blending; the
+  //                             final depletion takes the whole residual);
+  //  value-only (qty = 0):      pool unchanged (a value correction does
+  //                             not reclassify quantity coverage).
+  // Callers with an exact pool delta (receipt-linked reversal/return,
+  // movement reversal, refund restock, credit-note stock removal) pass
+  // uncostedQtyMilli explicitly; it is clamped so the pool always stays
+  // within [0, onHand].
+  const poolBefore = uncostedQtyMilliOf(item);
+  let poolDelta: number;
+  if (m.uncostedQtyMilli !== undefined) {
+    if (!Number.isSafeInteger(m.uncostedQtyMilli)) {
+      throw new Error("Uncosted quantity delta must be an integer milli-unit quantity");
+    }
+    poolDelta = m.uncostedQtyMilli;
+  } else if (m.qtyMilli > 0) {
+    poolDelta = m.valuePaise > 0 ? 0 : m.qtyMilli;
+  } else if (m.qtyMilli < 0) {
+    const outQty = -m.qtyMilli;
+    poolDelta = -(outQty >= item.onHandMilli
+      ? poolBefore
+      : Math.min(poolBefore, proportionalMilli(poolBefore, outQty, item.onHandMilli)));
+  } else {
+    poolDelta = 0;
+  }
+  const poolAfter = Math.min(nextQty, Math.max(0, poolBefore + poolDelta));
+  poolDelta = poolAfter - poolBefore;
+  const movement: StockMovement = { ...m, uncostedQtyMilli: poolDelta,
+    id: uid("mov"), workspaceId: item.workspaceId, itemId: item.id, createdAt: now() };
   item.onHandMilli = nextQty; item.valuePaise = nextValue; item.updatedAt = now();
-  // Valued stock arriving clears the cutover "unknown cost" flag.
-  if (m.valuePaise > 0) item.uncosted = false;
+  item.uncostedQtyMilli = poolAfter;
+  item.uncosted = poolAfter > 0;
   movements(pos).push(movement);
   return movement;
 }
@@ -272,7 +346,9 @@ export function cumulativeSharePaise(componentPaise: Paise, cumQty: number, tota
 export interface InventoryItemInput {
   workspaceId: string; name: string; sku?: string | null; kind: InventoryKind;
   baseUnit: BaseUnit; reorderLevelMilli?: number | null; parLevelMilli?: number | null;
-  allowFractionalPieces?: boolean; productId?: string | null; uncosted?: boolean;
+  allowFractionalPieces?: boolean; productId?: string | null;
+  /** @deprecated Ignored: the flag is derived from the uncosted pool (pool > 0). */
+  uncosted?: boolean;
   conversions?: UnitConversion[]; actorId: string; role: Role;
 }
 export function createInventoryItem(pos: PosState, ledger: LedgerState, input: InventoryItemInput) {
@@ -290,7 +366,10 @@ export function createInventoryItem(pos: PosState, ledger: LedgerState, input: I
     kind: input.kind, baseUnit: input.baseUnit, onHandMilli: 0, valuePaise: 0,
     reorderLevelMilli: input.reorderLevelMilli ?? null, parLevelMilli: input.parLevelMilli ?? null,
     allowFractionalPieces: !!input.allowFractionalPieces, productId: input.productId ?? null,
-    uncosted: !!input.uncosted,
+    // Pool starts empty; the flag is derived (pool > 0), so a bare
+    // `uncosted: true` input with no stock does not set it. Zero-value
+    // opening/receipt movements grow the pool and set the flag.
+    uncostedQtyMilli: 0, uncosted: false,
     conversions: input.conversions ?? [], archivedAt: null,
     createdBy: input.actorId, createdAt: now(), updatedAt: now(),
   };
@@ -400,18 +479,42 @@ export function adjustInventoryItem(pos: PosState, ledger: LedgerState, input: {
   return { pos: nextPos, ledger: nextLedger, movement, duplicate: false };
 }
 
-/** Physical count: variance = counted − expected, posted as count_variance. */
+/**
+ * Physical count (one-shot form of the stock-count session): variance =
+ * counted − expectedMilliAtStart (the snapshot taken when counting
+ * started; defaults to current on-hand for an immediate count). The
+ * variance delta is applied to CURRENT on-hand, so sales/receipts/
+ * adjustments between count start and posting are preserved rather than
+ * reclassified as shrinkage/surplus. The intervening delta
+ * (current − expected at start) is reported. If applying the variance
+ * would drive stock negative the count is stale and is rejected —
+ * recount instead of posting.
+ */
 export function postStockCount(pos: PosState, ledger: LedgerState, input: {
   workspaceId: string; itemId: string; countedQtyMilli: number;
+  expectedMilliAtStart?: number;
   addedValuePaise?: Paise; businessDate: string; reason: string;
   actorId: string; role: Role; idempotencyKey: string;
 }) {
   assertQtyMilli(input.countedQtyMilli, "counted quantity", true);
+  if (input.expectedMilliAtStart !== undefined) {
+    assertQtyMilli(input.expectedMilliAtStart, "expected quantity at count start", true);
+  }
   const item = findItem(pos, input.workspaceId, input.itemId);
-  const delta = input.countedQtyMilli - item.onHandMilli;
-  if (delta === 0) return { pos, ledger, movement: null, varianceQtyMilli: 0, duplicate: false };
-  const r = adjustInventoryItem(pos, ledger, { ...input, deltaQtyMilli: delta, kind: "count_variance" });
-  return { ...r, varianceQtyMilli: delta };
+  const expected = input.expectedMilliAtStart ?? item.onHandMilli;
+  const delta = input.countedQtyMilli - expected;
+  const interveningDeltaMilli = item.onHandMilli - expected;
+  if (item.onHandMilli + delta < 0) {
+    throw new Error(
+      `Stale stock count for ${item.name}: variance ${delta} milli applied to current `
+      + `${item.onHandMilli} milli would go negative (intervening delta ${interveningDeltaMilli} milli) — recount`);
+  }
+  if (delta === 0) {
+    return { pos, ledger, movement: null, varianceQtyMilli: 0, interveningDeltaMilli, duplicate: false };
+  }
+  const { expectedMilliAtStart: _expected, ...rest } = input;
+  const r = adjustInventoryItem(pos, ledger, { ...rest, deltaQtyMilli: delta, kind: "count_variance" });
+  return { ...r, varianceQtyMilli: delta, interveningDeltaMilli };
 }
 
 /** Value-only correction (e.g. purchase-price variance after consumption). */
@@ -454,7 +557,8 @@ export function consumeAtWac(pos: PosState, ledger: LedgerState, input: {
   const nextPos = clone(pos), nextLedger = clone(ledger);
   if (replay) {
     const m = movements(nextPos).find((x) => x.id === replay)!;
-    return { pos: nextPos, ledger: nextLedger, movement: m, costPaise: -m.valuePaise, duplicate: true };
+    return { pos: nextPos, ledger: nextLedger, movement: m, costPaise: -m.valuePaise,
+      knownCostPaise: -m.valuePaise, uncostedQtyMilli: -(m.uncostedQtyMilli ?? 0), duplicate: true };
   }
   const item = findItem(nextPos, input.workspaceId, input.itemId);
   const cost = wacCostPaise(item, input.qtyMilli);
@@ -464,7 +568,10 @@ export function consumeAtWac(pos: PosState, ledger: LedgerState, input: {
     sourceType: "consumption", sourceId: null, reversalOfId: null, idempotencyKey: input.idempotencyKey,
   });
   recordIdempotent(nextLedger, input.workspaceId, input.idempotencyKey, "consumption", payload, movement.id);
-  return { pos: nextPos, ledger: nextLedger, movement, costPaise: cost, duplicate: false };
+  // costPaise is the KNOWN cost removed; uncostedQtyMilli is the share of
+  // the quantity whose cost basis was unknown (contributes 0 known cost).
+  return { pos: nextPos, ledger: nextLedger, movement, costPaise: cost,
+    knownCostPaise: cost, uncostedQtyMilli: -(movement.uncostedQtyMilli ?? 0), duplicate: false };
 }
 
 // ---------------------------------------------------------------- purchase orders
@@ -693,10 +800,14 @@ export function reverseGoodsReceipt(pos: PosState, ledger: LedgerState, input: {
   if (!receipt) throw new Error("Goods receipt not found in this workspace");
   if (receipt.status === "reversed") throw new Error("Goods receipt is already reversed");
   // Aggregate receipt legs per item (a receipt may repeat an item).
-  const legs = new Map<string, { qtyMilli: number; valuePaise: Paise; movementId: string }>();
+  const legs = new Map<string, { qtyMilli: number; valuePaise: Paise; movementId: string; uncostedQtyMilli: number }>();
   for (const line of receipt.items) {
-    const leg = legs.get(line.itemId) ?? { qtyMilli: 0, valuePaise: 0, movementId: line.movementId };
+    const leg = legs.get(line.itemId)
+      ?? { qtyMilli: 0, valuePaise: 0, movementId: line.movementId, uncostedQtyMilli: 0 };
     leg.qtyMilli += line.receivedQtyMilli; leg.valuePaise += line.inventoryValuePaise;
+    // Zero-value receipt lines entered the uncosted pool; reversing them
+    // removes exactly that pool quantity (valued lines never touched it).
+    if (line.inventoryValuePaise === 0) leg.uncostedQtyMilli += line.receivedQtyMilli;
     legs.set(line.itemId, leg);
   }
   const resolved = [...legs.entries()].map(([itemId, leg]) => ({
@@ -717,6 +828,7 @@ export function reverseGoodsReceipt(pos: PosState, ledger: LedgerState, input: {
     if (!input.controlledCorrection || !partiallyConsumed) {
       postMovement(nextPos, item, {
         type: "receipt_reversal", qtyMilli: -leg.qtyMilli, valuePaise: -leg.valuePaise,
+        uncostedQtyMilli: -leg.uncostedQtyMilli,
         businessDate: input.businessDate, reason: input.reason.trim(), actorId: input.actorId,
         sourceType: "goods_receipt", sourceId: receipt.id, reversalOfId: leg.movementId,
         idempotencyKey: `${input.idempotencyKey}:${item.id}`,
@@ -734,6 +846,8 @@ export function reverseGoodsReceipt(pos: PosState, ledger: LedgerState, input: {
     variancePaise += leg.valuePaise - removeValue;
     postMovement(nextPos, item, {
       type: "receipt_reversal", qtyMilli: -removeQty, valuePaise: -removeValue,
+      // Pool share of the removed quantity, proportional to the leg.
+      uncostedQtyMilli: -cumulativeSharePaise(leg.uncostedQtyMilli, removeQty, leg.qtyMilli),
       businessDate: input.businessDate,
       reason: `Controlled correction: ${input.reason.trim()}`, actorId: input.actorId,
       sourceType: "goods_receipt", sourceId: receipt.id, reversalOfId: leg.movementId,
@@ -805,8 +919,16 @@ export function postSupplierReturn(pos: PosState, ledger: LedgerState, input: {
     value = cumulativeSharePaise(payableTotal, cumQty, receivedQty) - priorPayable;
     const invValue = cumulativeSharePaise(inventoryTotal, cumQty, receivedQty) - priorInventory;
     if (value < 0 || invValue < 0) throw new Error("Supplier return allocation would be negative — data integrity error");
+    // Pool leg: zero-value receipt lines joined the pool; returning them
+    // removes their cumulative-exact pool share (valued lines: none).
+    const uncostedReceivedQty = lines
+      .filter((i) => i.inventoryValuePaise === 0)
+      .reduce((sum, i) => sum + i.receivedQtyMilli, 0);
+    const uncostedReturned = cumulativeSharePaise(uncostedReceivedQty, cumQty, receivedQty)
+      - cumulativeSharePaise(uncostedReceivedQty, priorQty, receivedQty);
     const movement = postMovement(nextPos, item, {
       type: "supplier_return", qtyMilli: -input.qtyMilli, valuePaise: -invValue,
+      uncostedQtyMilli: -uncostedReturned,
       businessDate: input.returnedOn, reason: input.reason.trim(), actorId: input.actorId,
       sourceType: "supplier_return", sourceId: receipt.id, reversalOfId: null,
       idempotencyKey: input.idempotencyKey,
@@ -996,8 +1118,14 @@ export function reverseSupplierPayment(pos: PosState, ledger: LedgerState, input
 }
 
 // ---------------------------------------------------------------- Stage B: wastage
-export type WastageKind = "spoilage" | "expired" | "damaged" | "preparation_loss" | "spillage";
-export const WASTAGE_KINDS: WastageKind[] = ["spoilage", "expired", "damaged", "preparation_loss", "spillage"];
+/** Unified domain/SQL superset (Stage B closure): no kind mapping needed. */
+export type WastageKind =
+  | "spoilage" | "expired" | "damaged" | "preparation_loss"
+  | "spillage" | "staff_meal" | "comp" | "other";
+export const WASTAGE_KINDS: WastageKind[] = [
+  "spoilage", "expired", "damaged", "preparation_loss",
+  "spillage", "staff_meal", "comp", "other",
+];
 
 /**
  * Wastage at WAC (manager+; cashiers denied — it reveals cost). No ledger
@@ -1017,7 +1145,8 @@ export function postWastage(pos: PosState, ledger: LedgerState, input: {
   const nextPos = clone(pos), nextLedger = clone(ledger);
   if (replay) {
     const m = movements(nextPos).find((x) => x.id === replay)!;
-    return { pos: nextPos, ledger: nextLedger, movement: m, costPaise: -m.valuePaise, duplicate: true };
+    return { pos: nextPos, ledger: nextLedger, movement: m, costPaise: -m.valuePaise,
+      knownCostPaise: -m.valuePaise, uncostedQtyMilli: -(m.uncostedQtyMilli ?? 0), duplicate: true };
   }
   const item = findItem(nextPos, input.workspaceId, input.itemId);
   const cost = wacCostPaise(item, input.qtyMilli);
@@ -1030,14 +1159,16 @@ export function postWastage(pos: PosState, ledger: LedgerState, input: {
   recordIdempotent(nextLedger, input.workspaceId, input.idempotencyKey, "wastage", payload, movement.id);
   audit(nextLedger, input.workspaceId, input.actorId, "pos.inventory_wastage", "inventory_item", item.id,
     `${input.kind} ${input.qtyMilli} milli, ${cost} paise: ${input.reason.trim()}`);
-  return { pos: nextPos, ledger: nextLedger, movement, costPaise: cost, duplicate: false };
+  return { pos: nextPos, ledger: nextLedger, movement, costPaise: cost,
+    knownCostPaise: cost, uncostedQtyMilli: -(movement.uncostedQtyMilli ?? 0), duplicate: false };
 }
 
 /** Wastage cost by kind/item for a period — separate from sales COGS. Net of reversals. */
 export function wastageReport(pos: PosState, workspaceId: string, fromDate: string, toDate: string) {
   assertValidDate(fromDate, "report from date"); assertValidDate(toDate, "report to date");
   if (fromDate > toDate) throw new Error("Report from date is after to date");
-  const rows = new Map<string, { itemId: string; itemName: string; kind: string; qtyMilli: number; costPaise: Paise }>();
+  const rows = new Map<string, { itemId: string; itemName: string; kind: string;
+    qtyMilli: number; costPaise: Paise; knownCostPaise: Paise; uncostedQtyMilli: number }>();
   for (const m of movements(pos)) {
     if (m.workspaceId !== workspaceId || m.type !== "wastage"
         || m.businessDate < fromDate || m.businessDate > toDate) continue;
@@ -1046,9 +1177,11 @@ export function wastageReport(pos: PosState, workspaceId: string, fromDate: stri
     const row = rows.get(key) ?? {
       itemId: m.itemId,
       itemName: items(pos).find((i) => i.id === m.itemId)?.name ?? m.itemId,
-      kind, qtyMilli: 0, costPaise: 0,
+      kind, qtyMilli: 0, costPaise: 0, knownCostPaise: 0, uncostedQtyMilli: 0,
     };
     row.qtyMilli += -m.qtyMilli; row.costPaise += -m.valuePaise; // reversals net off
+    row.knownCostPaise = row.costPaise;
+    row.uncostedQtyMilli += -(m.uncostedQtyMilli ?? 0);
     rows.set(key, row);
   }
   const list = [...rows.values()].sort((a, b) => a.itemName.localeCompare(b.itemName) || a.kind.localeCompare(b.kind));
@@ -1056,6 +1189,8 @@ export function wastageReport(pos: PosState, workspaceId: string, fromDate: stri
     fromDate, toDate, rows: list,
     totalQtyMilli: list.reduce((s, r) => s + r.qtyMilli, 0),
     totalCostPaise: list.reduce((s, r) => s + r.costPaise, 0),
+    totalKnownCostPaise: list.reduce((s, r) => s + r.knownCostPaise, 0),
+    totalUncostedQtyMilli: list.reduce((s, r) => s + r.uncostedQtyMilli, 0),
   };
 }
 
@@ -1066,8 +1201,12 @@ export interface StockCountSession {
   status: "open" | "approved" | "cancelled";
   startedBy: string; createdAt: string;
   approvedBy?: string | null; approvedAt?: string | null;
-  /** counted − on-hand at APPROVAL time (movements in between count). */
+  /** counted − expectedMilliAtStart (snapshot variance, Stage B closure). */
   varianceMilli?: number | null; movementId?: string | null;
+  /** On-hand movement between count start and approval (current − expected at start). */
+  interveningDeltaMilli?: number | null;
+  /** On-hand after the variance delta was applied at approval. */
+  resultingMilli?: number | null;
 }
 function stockCounts(pos: PosState): StockCountSession[] { return (pos.stockCounts ??= []); }
 
@@ -1089,7 +1228,7 @@ export function startStockCount(pos: PosState, ledger: LedgerState, input: {
     id: uid("cnt"), workspaceId: input.workspaceId, itemId: input.itemId,
     expectedMilliAtStart: item.onHandMilli, countedMilli: null, status: "open",
     startedBy: input.actorId, createdAt: now(), approvedBy: null, approvedAt: null,
-    varianceMilli: null, movementId: null,
+    varianceMilli: null, movementId: null, interveningDeltaMilli: null, resultingMilli: null,
   };
   stockCounts(nextPos).push(session);
   if (input.idempotencyKey) {
@@ -1101,10 +1240,15 @@ export function startStockCount(pos: PosState, ledger: LedgerState, input: {
 }
 
 /**
- * Approve a count. Variance = counted − CURRENT on-hand at approval, so
- * sales/receipts between start and approval are not double-counted as
- * shrinkage. Posts one count_variance movement when delta ≠ 0 (out at
- * WAC; in at current average, or addedValuePaise into zero stock).
+ * Approve a count. Variance = counted − expectedMilliAtStart (the
+ * snapshot when counting started), and that delta is applied to CURRENT
+ * on-hand: sales/receipts/adjustments between start and approval are
+ * recorded as interveningDeltaMilli and preserved, never reclassified
+ * as shrinkage/surplus. If applying the variance would drive stock
+ * negative the count is stale — approval is rejected (session stays
+ * open) and a recount is required. Posts one count_variance movement
+ * when variance ≠ 0 (out at WAC; in at current average, or
+ * addedValuePaise into zero stock).
  */
 export function approveStockCount(pos: PosState, ledger: LedgerState, input: {
   workspaceId: string; countId: string; countedMilli: number;
@@ -1122,14 +1266,21 @@ export function approveStockCount(pos: PosState, ledger: LedgerState, input: {
     const session = stockCounts(nextPos).find((c) => c.id === replay)!;
     return { pos: nextPos, ledger: nextLedger, session,
       movement: session.movementId ? movements(nextPos).find((m) => m.id === session.movementId) ?? null : null,
-      varianceMilli: session.varianceMilli ?? 0, duplicate: true };
+      varianceMilli: session.varianceMilli ?? 0,
+      interveningDeltaMilli: session.interveningDeltaMilli ?? 0, duplicate: true };
   }
   const session = stockCounts(nextPos).find((c) => c.id === input.countId && c.workspaceId === input.workspaceId);
   if (!session) throw new Error("Stock count not found in this workspace");
   if (session.status !== "open") throw new Error(`Stock count is already ${session.status}`);
   const item = findItem(nextPos, input.workspaceId, session.itemId);
   assertPieceRule(item, input.countedMilli);
-  const delta = input.countedMilli - item.onHandMilli;
+  const delta = input.countedMilli - session.expectedMilliAtStart;
+  const interveningDeltaMilli = item.onHandMilli - session.expectedMilliAtStart;
+  if (item.onHandMilli + delta < 0) {
+    throw new Error(
+      `Stale stock count for ${item.name}: variance ${delta} milli applied to current `
+      + `${item.onHandMilli} milli would go negative (intervening delta ${interveningDeltaMilli} milli) — recount`);
+  }
   let movement: StockMovement | null = null;
   if (delta !== 0) {
     let value: Paise;
@@ -1156,10 +1307,15 @@ export function approveStockCount(pos: PosState, ledger: LedgerState, input: {
   session.countedMilli = input.countedMilli; session.status = "approved";
   session.approvedBy = input.actorId; session.approvedAt = now();
   session.varianceMilli = delta; session.movementId = movement?.id ?? null;
+  session.interveningDeltaMilli = interveningDeltaMilli;
+  session.resultingMilli = item.onHandMilli;
   recordIdempotent(nextLedger, input.workspaceId, input.idempotencyKey, "stock_count_approve", payload, session.id);
   audit(nextLedger, input.workspaceId, input.actorId, "pos.stock_count_approved", "inventory_item", item.id,
-    `counted ${input.countedMilli} milli, variance ${delta} milli: ${input.reason.trim()}`);
-  return { pos: nextPos, ledger: nextLedger, session, movement, varianceMilli: delta, duplicate: false };
+    `counted ${input.countedMilli} milli, expected at start ${session.expectedMilliAtStart} milli, `
+    + `variance ${delta} milli, intervening delta ${interveningDeltaMilli} milli, `
+    + `resulting ${item.onHandMilli} milli: ${input.reason.trim()}`);
+  return { pos: nextPos, ledger: nextLedger, session, movement, varianceMilli: delta,
+    interveningDeltaMilli, duplicate: false };
 }
 
 export function cancelStockCount(pos: PosState, ledger: LedgerState, input: {
@@ -1208,6 +1364,9 @@ export function reverseStockMovement(pos: PosState, ledger: LedgerState, input: 
   const item = findItem(nextPos, input.workspaceId, original.itemId);
   const movement = postMovement(nextPos, item, {
     type: original.type, qtyMilli: -original.qtyMilli, valuePaise: -original.valuePaise,
+    // Exact pool negation when the original recorded one (legacy: auto rules).
+    ...(original.uncostedQtyMilli !== undefined
+      ? { uncostedQtyMilli: -original.uncostedQtyMilli } : {}),
     businessDate: input.businessDate, reason: input.reason.trim(), actorId: input.actorId,
     sourceType: `reversal:${original.sourceType}`, sourceId: original.id,
     reversalOfId: original.id, idempotencyKey: input.idempotencyKey,
@@ -1233,9 +1392,10 @@ export interface CutoverReport {
  * ORB-018 cutover: move legacy PosProduct.stockQty tracking into the
  * inventory subledger exactly once. Tracked products (stockQty ≠ null,
  * archived included and marked) get/link a finished_good pcs item and an
- * opening movement qty = stockQty × 1000 at value 0 flagged `uncosted`
- * (legacy stock has no known cost — margins stay honest until valued
- * receipts arrive); then stockQty = null, costingMode = "direct".
+ * opening movement qty = stockQty × 1000 at value 0, joining the
+ * uncosted pool (legacy stock has no known cost — margins stay honest;
+ * valued receipts dilute coverage but never clear the pool); then
+ * stockQty = null, costingMode = "direct".
  * Untracked products become costingMode "untracked" (recipe/direct
  * products are left alone). Re-running posts no duplicate movements and
  * reports already-migrated products as skipped. Product ids and order
@@ -1302,14 +1462,15 @@ export function migrateProductStockToInventory(pos: PosState, ledger: LedgerStat
         id: uid("inv"), workspaceId: input.workspaceId, name: p.name, sku: p.sku || null,
         kind: "finished_good", baseUnit: "pcs", onHandMilli: 0, valuePaise: 0,
         reorderLevelMilli: null, parLevelMilli: null, allowFractionalPieces: false,
-        productId: p.id, uncosted: true, conversions: [],
+        productId: p.id, uncostedQtyMilli: 0, uncosted: false, conversions: [],
         archivedAt: p.archivedAt, createdBy: input.actorId, createdAt: now(), updatedAt: now(),
       };
       items(nextPos).push(item);
     }
     item.productId = p.id;
     if (beforeQty > 0 && !existingOpening) {
-      item.uncosted = true;
+      // Zero-value opening joins the uncosted pool via postMovement,
+      // which also derives the uncosted flag (pool > 0).
       postMovement(nextPos, item, {
         type: "opening", qtyMilli: beforeQty * 1000, valuePaise: 0,
         businessDate: input.businessDate, reason: "cutover opening (uncosted)",
@@ -1337,13 +1498,27 @@ export function migrateProductStockToInventory(pos: PosState, ledger: LedgerStat
 export function inventoryValuation(pos: PosState, workspaceId: string, role: Role) {
   assertInventoryRole(role);
   const rows = items(pos).filter((i) => i.workspaceId === workspaceId && !i.archivedAt)
-    .map((i) => ({
-      itemId: i.id, name: i.name, kind: i.kind, baseUnit: i.baseUnit,
-      onHandMilli: i.onHandMilli, valuePaise: i.valuePaise,
-      avgCostPaisePerBaseUnit: i.onHandMilli > 0
-        ? Number(BigInt(i.valuePaise) * 1000n / BigInt(i.onHandMilli)) : null,
-    }));
-  return { rows, totalValuePaise: rows.reduce((s, r) => s + r.valuePaise, 0) };
+    .map((i) => {
+      const uncostedQtyMilli = uncostedQtyMilliOf(i);
+      const costedQtyMilli = i.onHandMilli - uncostedQtyMilli;
+      return {
+        itemId: i.id, name: i.name, kind: i.kind, baseUnit: i.baseUnit,
+        onHandMilli: i.onHandMilli,
+        /** Known value of the costed portion only (uncosted qty adds 0). */
+        valuePaise: i.valuePaise, knownValuePaise: i.valuePaise,
+        uncostedQtyMilli, costedQtyMilli, uncosted: uncostedQtyMilli > 0,
+        costCoverageBps: costCoverageBps(i.onHandMilli, uncostedQtyMilli),
+        avgCostPaisePerBaseUnit: i.onHandMilli > 0
+          ? Number(BigInt(i.valuePaise) * 1000n / BigInt(i.onHandMilli)) : null,
+        avgKnownCostPaisePerCostedBaseUnit: costedQtyMilli > 0
+          ? Number(BigInt(i.valuePaise) * 1000n / BigInt(costedQtyMilli)) : null,
+      };
+    });
+  const totalKnownValuePaise = rows.reduce((s, r) => s + r.knownValuePaise, 0);
+  return { rows, totalValuePaise: totalKnownValuePaise, totalKnownValuePaise,
+    // Milli-units summed across base units — an exposure indicator only;
+    // per-row uncostedQtyMilli (with baseUnit) is authoritative.
+    totalUncostedQtyMilli: rows.reduce((s, r) => s + r.uncostedQtyMilli, 0) };
 }
 export function lowStockReport(pos: PosState, workspaceId: string, role: Role) {
   assertInventoryRole(role);
@@ -1363,12 +1538,20 @@ export function reconcileInventory(pos: PosState, workspaceId: string) {
     const ms = movements(pos).filter((m) => m.itemId === i.id && m.workspaceId === workspaceId);
     const qty = ms.reduce((s, m) => s + m.qtyMilli, 0);
     const value = ms.reduce((s, m) => s + m.valuePaise, 0);
+    const pool = uncostedQtyMilliOf(i);
+    const movementPool = ms.reduce((s, m) => s + (m.uncostedQtyMilli ?? 0), 0);
+    // Pool movement-sum check only when every movement recorded a pool
+    // delta (legacy movements predate the pool and cannot prove it).
+    const poolProvable = ms.every((m) => m.uncostedQtyMilli !== undefined);
     return {
       itemId: i.id, name: i.name, onHandMilli: i.onHandMilli, movementQtyMilli: qty,
       valuePaise: i.valuePaise, movementValuePaise: value,
+      uncostedQtyMilli: pool, movementUncostedQtyMilli: movementPool,
       balanced: qty === i.onHandMilli && value === i.valuePaise
         && i.onHandMilli >= 0 && i.valuePaise >= 0
-        && (i.onHandMilli !== 0 || i.valuePaise === 0),
+        && (i.onHandMilli !== 0 || i.valuePaise === 0)
+        && pool >= 0 && pool <= i.onHandMilli
+        && (!poolProvable || movementPool === pool),
     };
   });
   return { rows, balanced: rows.every((r) => r.balanced) };

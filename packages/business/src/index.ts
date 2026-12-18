@@ -18,7 +18,7 @@ import {
   type LedgerState, type Transaction,
 } from "@orbis/personal";
 import { planConsumption } from "./recipes";
-import { postStockMovement, wacCostPaise, cumulativeSharePaise } from "./inventory";
+import { postStockMovement, wacCostPaise, cumulativeSharePaise, costCoverageBps } from "./inventory";
 
 /**
  * Exact largest-remainder split of a movement cost across contributing
@@ -88,10 +88,27 @@ export interface OrderItemSnapshot {
    */
   costingMode?: CostingMode | "legacy";
   recipeId?: string | null; recipeVersion?: number | null;
-  cogsPaise?: Paise; uncosted?: boolean;
+  /**
+   * KNOWN COGS (Stage B closure): known inventory value consumed.
+   * Uncosted-pool quantity contributes 0, so when uncostedQtyMilli > 0
+   * this is a floor, not the exact COGS. knownCogsPaise is the same
+   * value named explicitly.
+   */
+  cogsPaise?: Paise; knownCogsPaise?: Paise;
+  /**
+   * Uncosted-pool quantity consumed (milli-units summed across
+   * ingredient base units for recipe lines — consumptionLines carry the
+   * authoritative per-item values). Legacy lines: quantity × 1000.
+   */
+  uncostedQtyMilli?: number;
+  /** Costed share in bps (10000 = fully costed); null when not applicable (untracked). */
+  costCoverageBps?: number | null;
+  uncosted?: boolean;
   consumptionLines?: {
     itemId: string; itemName: string; qtyMilli: number;
-    costPaise: Paise; movementId: string;
+    costPaise: Paise; knownCostPaise?: Paise;
+    uncostedQtyMilli?: number; costCoverageBps?: number | null;
+    movementId: string;
   }[];
 }
 export interface PosOrder {
@@ -140,6 +157,8 @@ export interface PosRefundItem {
   inventoryAdjustmentId: string | null;
   /** Stage B: COGS value restored to inventory by a resellable direct restock. */
   cogsRestoredPaise?: Paise;
+  /** Stage B closure: uncosted-pool quantity restored by a direct restock. */
+  uncostedRestoredQtyMilli?: number;
   /** Stage B: refund_restock stock movement id, when one was posted. */
   stockMovementId?: string | null;
 }
@@ -415,14 +434,17 @@ export function checkout(
     item.costingMode = linePlan.costingMode;
     item.recipeId = linePlan.recipeId;
     item.recipeVersion = linePlan.recipeVersion;
-    item.cogsPaise = 0;
+    item.cogsPaise = 0; item.knownCogsPaise = 0;
+    // Legacy tracked stock has no known cost: fully uncosted.
+    item.uncostedQtyMilli = linePlan.costingMode === "legacy" ? item.quantity * 1000 : 0;
+    item.costCoverageBps = linePlan.costingMode === "legacy" ? 0
+      : linePlan.costingMode === "untracked" ? null : 10000;
     item.uncosted = linePlan.costingMode === "legacy";
     item.consumptionLines = [];
   });
   for (const d of consumption.demand) {
     const item = (nextPos.inventoryItems ?? []).find((x) => x.id === d.item.id)!;
     const cost = wacCostPaise(item, d.qtyMilli);
-    const uncosted = !!item.uncosted || item.valuePaise === 0;
     const movement = postStockMovement(nextPos, item, {
       type: "consumption", qtyMilli: -d.qtyMilli, valuePaise: -cost,
       businessDate: input.businessDate, reason: `Sale ${invoice.invoiceNumber}`,
@@ -431,15 +453,32 @@ export function checkout(
       idempotencyKey: `${input.idempotencyKey}:consumption:${item.id}`,
     });
     const allocations = allocateCostExact(cost, d.contributions.map((c) => c.qtyMilli));
+    // Uncosted-pool quantity that left with this demand, allocated to
+    // contributing lines by the same exact largest-remainder method.
+    const poolOut = -(movement.uncostedQtyMilli ?? 0);
+    const poolAllocations = allocateCostExact(poolOut, d.contributions.map((c) => c.qtyMilli));
     d.contributions.forEach((c, ci) => {
       const orderItem = totals.items[c.lineIndex];
       orderItem.cogsPaise = (orderItem.cogsPaise ?? 0) + allocations[ci];
-      if (uncosted) orderItem.uncosted = true;
+      orderItem.knownCogsPaise = orderItem.cogsPaise;
+      orderItem.uncostedQtyMilli = (orderItem.uncostedQtyMilli ?? 0) + poolAllocations[ci];
+      orderItem.uncosted = (orderItem.uncostedQtyMilli ?? 0) > 0;
       orderItem.consumptionLines!.push({
         itemId: item.id, itemName: item.name, qtyMilli: c.qtyMilli,
-        costPaise: allocations[ci], movementId: movement.id,
+        costPaise: allocations[ci], knownCostPaise: allocations[ci],
+        uncostedQtyMilli: poolAllocations[ci],
+        costCoverageBps: costCoverageBps(c.qtyMilli, poolAllocations[ci]),
+        movementId: movement.id,
       });
     });
+  }
+  // Line coverage: quantity-weighted across its consumption lines
+  // (milli-units; per-item coverage above is authoritative for recipes).
+  for (const item of totals.items) {
+    if (item.costingMode === "direct" || item.costingMode === "recipe") {
+      const qty = (item.consumptionLines ?? []).reduce((sum, c) => sum + c.qtyMilli, 0);
+      item.costCoverageBps = costCoverageBps(qty, item.uncostedQtyMilli ?? 0);
+    }
   }
   // Ledger posting: sale income into the business account (gross total received).
   const txn: Transaction = {
@@ -554,6 +593,14 @@ export function computePartialRefund(
     }
     if (restockQty > 0 && condition !== "resellable") {
       throw new Error("Only resellable returns can be restocked");
+    }
+    // Stage B closure (SQL parity): prepared recipe items cannot be
+    // restocked — ingredients cannot be un-made. Refund with
+    // restockQuantity 0; the original COGS snapshot is preserved.
+    if (restockQty > 0 && item.costingMode === "recipe") {
+      throw new Error(
+        `Prepared (recipe) items cannot be restocked into inventory (${item.productName}) `
+        + "— refund without restock; COGS is preserved");
     }
     const key = refundItemKey(item.id, item.productId);
     const existing = agg.get(key);
@@ -699,16 +746,17 @@ export function refundPartial(
     inventoryAdjustmentId: null,
   }));
   // Restock only confirmed resellable units; record inventory movement.
-  // Stage B COGS rules: direct-costed resellable returns restore quantity
-  // AND a cumulative-exact share of the original snapshot COGS via a
+  // Stage B COGS rules: direct-costed resellable returns restore quantity,
+  // a cumulative-exact share of the original snapshot known COGS, and the
+  // matching cumulative-exact share of its uncosted-pool quantity, via a
   // refund_restock movement (cumulative restored never exceeds the
-  // original consumption). Recipe products NEVER restore ingredients —
-  // the prepared item cannot be un-made; restockedQuantity is recorded
-  // for the document but COGS is retained. Untracked: nothing.
+  // original consumption). Recipe restock is rejected earlier
+  // (computePartialRefund, SQL parity) — COGS is preserved. Untracked:
+  // nothing.
   nextPos.inventoryAdjustments = nextPos.inventoryAdjustments ?? [];
   const priorEffective = priorRefundsFor(pos, order.id);
   for (const [idx, ri] of items.entries()) {
-    ri.cogsRestoredPaise = 0; ri.stockMovementId = null;
+    ri.cogsRestoredPaise = 0; ri.uncostedRestoredQtyMilli = 0; ri.stockMovementId = null;
     if (ri.restockedQuantity <= 0) continue;
     const snapshot = calc.lines[idx].item;
     if (snapshot.costingMode === "direct" && snapshot.consumptionLines?.length) {
@@ -724,8 +772,16 @@ export function refundPartial(
       const restoredValue = cumulativeSharePaise(snapshot.cogsPaise ?? 0, cumRestocked, snapshot.quantity)
         - priorRestored;
       if (restoredValue < 0) throw new Error("Refund COGS restore would be negative — data integrity error");
+      const snapshotUncosted = snapshot.uncostedQtyMilli
+        ?? (snapshot.uncosted ? snapshot.quantity * 1000 : 0);
+      const priorUncostedRestored = priorItems
+        .reduce((sum, i) => sum + (i.uncostedRestoredQtyMilli ?? 0), 0);
+      const restoredUncosted = cumulativeSharePaise(snapshotUncosted, cumRestocked, snapshot.quantity)
+        - priorUncostedRestored;
+      if (restoredUncosted < 0) throw new Error("Refund uncosted restore would be negative — data integrity error");
       const movement = postStockMovement(nextPos, invItem, {
         type: "refund_restock", qtyMilli: ri.restockedQuantity * 1000, valuePaise: restoredValue,
+        uncostedQtyMilli: restoredUncosted,
         businessDate: input.businessDate,
         reason: `Refund ${creditNoteNumber} restock (resellable): ${input.reason.trim()}`,
         actorId: input.actorId, sourceType: "pos_refund", sourceId: refundId,
@@ -733,10 +789,12 @@ export function refundPartial(
         idempotencyKey: `${input.idempotencyKey}:restock:${ri.productId}`,
       });
       ri.cogsRestoredPaise = restoredValue;
+      ri.uncostedRestoredQtyMilli = movement.uncostedQtyMilli ?? restoredUncosted;
       ri.stockMovementId = movement.id;
       continue;
     }
-    if (snapshot.costingMode === "recipe" || snapshot.costingMode === "untracked") continue;
+    // Recipe restock never reaches here (rejected in computePartialRefund).
+    if (snapshot.costingMode === "untracked") continue;
     const p = nextPos.products.find((x) => x.id === ri.productId);
     if (p && p.stockQty !== null) {
       p.stockQty += ri.restockedQuantity;
@@ -1488,6 +1546,8 @@ export function reverseCreditNote(pos: PosState, ledger: LedgerState,
           : Math.min(invItem.valuePaise, restock.valuePaise);
         postStockMovement(nextPos, invItem, {
           type: "consumption", qtyMilli: -restock.qtyMilli, valuePaise: -removeValue,
+          ...(restock.uncostedQtyMilli !== undefined
+            ? { uncostedQtyMilli: -restock.uncostedQtyMilli } : {}),
           businessDate: input.businessDate,
           reason: `Credit note ${refund.creditNoteNumber} reversal: goods not retained`,
           actorId: input.actorId, sourceType: "credit_note_reversal", sourceId: refund.id,

@@ -15,6 +15,7 @@ import { assertPaise, type Paise } from "@orbis/money";
 import { uid, assertWorkspaceWritable, type LedgerState } from "@orbis/personal";
 import {
   assertInventoryRole, findInventoryItem, wacCostPaise,
+  uncostedQtyMilliOf, costCoverageBps,
   type BaseUnit, type InventoryItem,
 } from "./inventory";
 import type { CostingMode, PosProduct, PosState, Role } from "./index";
@@ -148,9 +149,13 @@ export function activateRecipe(pos: PosState, ledger: LedgerState, input: {
 }
 
 /**
- * Archive a recipe. Archiving the active version leaves the product in
- * recipe mode with no active recipe, so checkout fails closed until a new
- * version is activated (never silently untracked).
+ * Archive a recipe (Stage B closure). Draft/superseded versions are
+ * always archivable. Archiving the ACTIVE version is rejected while the
+ * product is still sellable in recipe mode (not archived and
+ * costingMode "recipe") — archive the product first (or activate a new
+ * version, superseding this one), so a sellable product never silently
+ * loses its recipe. Once the product is archived (or no longer
+ * recipe-costed), its active recipe may be archived.
  */
 export function archiveRecipe(pos: PosState, ledger: LedgerState, input: {
   workspaceId: string; recipeId: string; actorId: string; role: Role;
@@ -159,6 +164,15 @@ export function archiveRecipe(pos: PosState, ledger: LedgerState, input: {
   const nextPos = clone(pos), nextLedger = clone(ledger);
   const recipe = findRecipe(nextPos, input.workspaceId, input.recipeId);
   if (recipe.status === "archived") throw new Error("Recipe is already archived");
+  if (recipe.status === "active") {
+    const product = nextPos.products.find(
+      (x) => x.id === recipe.productId && x.workspaceId === input.workspaceId);
+    if (product && !product.archivedAt && product.costingMode === "recipe") {
+      throw new Error(
+        `Cannot archive the active recipe for ${product.name} while the product is sellable `
+        + "in recipe mode — archive the product first or activate a new recipe version");
+    }
+  }
   recipe.status = "archived";
   audit(nextLedger, input.workspaceId, input.actorId, "pos.recipe_archived", recipe.id, `v${recipe.version}`);
   return { pos: nextPos, ledger: nextLedger, recipe };
@@ -170,19 +184,35 @@ export function getActiveRecipe(pos: PosState, workspaceId: string, productId: s
 }
 
 export interface TheoreticalCost {
-  /** Cost of one recipe batch (yieldQtyMilli product units). */
+  /** Known cost of one recipe batch (yieldQtyMilli product units). */
   costPaise: Paise;
-  /** Round-half-up cost per single product unit. */
+  /** Same known cost, named explicitly: uncosted quantity contributes 0. */
+  knownCostPaise: Paise;
+  /** Round-half-up known cost per single product unit. */
   costPerUnitPaise: Paise;
+  knownCostPerUnitPaise: Paise;
+  /**
+   * Uncosted-pool share of the batch quantity (milli-units summed across
+   * ingredient base units — per-line values are authoritative).
+   */
+  uncostedQtyMilli: number;
+  /** Quantity-weighted costed share in bps (10000 = fully costed). */
+  costCoverageBps: number | null;
   uncosted: boolean; sufficientStock: boolean;
   lines: { itemId: string; itemName: string; qtyMilli: number;
-    costPaise: Paise; uncosted: boolean; insufficientStock: boolean }[];
+    costPaise: Paise; knownCostPaise: Paise;
+    uncostedQtyMilli: number; costCoverageBps: number | null;
+    uncosted: boolean; insufficientStock: boolean }[];
 }
 /**
- * Theoretical (standard) cost at current WAC. When stock is insufficient
- * the average is extrapolated proportionally (round-half-up
- * value × qty / onHand) so menu engineering still works; zero-stock or
- * zero-value lines are flagged uncosted rather than silently free.
+ * Theoretical (standard) cost at current WAC. costPaise is the KNOWN
+ * cost; each line also exposes its uncosted-pool share (proportional to
+ * the pool's share of on-hand, matching out-movement depletion) and
+ * coverage, so a partially uncosted ingredient is never presented as
+ * exact. When stock is insufficient the average is extrapolated
+ * proportionally (round-half-up value × qty / onHand) so menu
+ * engineering still works; zero-stock lines are fully uncosted rather
+ * than silently free.
  */
 export function theoreticalRecipeCost(pos: PosState, recipe: Recipe): TheoreticalCost {
   const lines = recipe.lines.map((l) => {
@@ -196,18 +226,34 @@ export function theoreticalRecipeCost(pos: PosState, recipe: Recipe): Theoretica
       const den = BigInt(item.onHandMilli);
       costPaise = Number(num / den + ((num % den) * 2n >= den ? 1n : 0n));
     }
-    const uncosted = !!item.uncosted || item.valuePaise === 0;
+    const pool = uncostedQtyMilliOf(item);
+    let uncostedQtyMilli: number;
+    if (item.onHandMilli === 0) uncostedQtyMilli = l.qtyMilli;
+    else if (pool === 0) uncostedQtyMilli = 0;
+    else {
+      const num = BigInt(pool) * BigInt(l.qtyMilli);
+      const den = BigInt(item.onHandMilli);
+      uncostedQtyMilli = Math.min(l.qtyMilli,
+        Number(num / den + ((num % den) * 2n >= den ? 1n : 0n)));
+    }
     return { itemId: item.id, itemName: item.name, qtyMilli: l.qtyMilli,
-      costPaise, uncosted, insufficientStock };
+      costPaise, knownCostPaise: costPaise, uncostedQtyMilli,
+      costCoverageBps: costCoverageBps(l.qtyMilli, uncostedQtyMilli),
+      uncosted: uncostedQtyMilli > 0, insufficientStock };
   });
   const costPaise = lines.reduce((s, l) => s + l.costPaise, 0);
   const perUnitNum = BigInt(costPaise) * 1000n;
   const perUnitDen = BigInt(recipe.yieldQtyMilli);
   const costPerUnitPaise = Number(perUnitNum / perUnitDen
     + ((perUnitNum % perUnitDen) * 2n >= perUnitDen ? 1n : 0n));
+  const totalQtyMilli = lines.reduce((s, l) => s + l.qtyMilli, 0);
+  const uncostedQtyMilli = lines.reduce((s, l) => s + l.uncostedQtyMilli, 0);
   return {
-    costPaise, costPerUnitPaise,
-    uncosted: lines.some((l) => l.uncosted),
+    costPaise, knownCostPaise: costPaise,
+    costPerUnitPaise, knownCostPerUnitPaise: costPerUnitPaise,
+    uncostedQtyMilli,
+    costCoverageBps: costCoverageBps(totalQtyMilli, uncostedQtyMilli),
+    uncosted: uncostedQtyMilli > 0,
     sufficientStock: lines.every((l) => !l.insufficientStock),
     lines,
   };
@@ -222,7 +268,9 @@ export function estimatedRecipeMargin(pos: PosState, recipe: Recipe, pricePaise:
   const marginBps = pricePaise === 0 ? null
     : Number((BigInt(grossProfitPaise) * 10000n) / BigInt(pricePaise));
   return { pricePaise, costPerUnitPaise: cost.costPerUnitPaise,
+    knownCostPerUnitPaise: cost.knownCostPerUnitPaise,
     grossProfitPaise, marginBps, uncosted: cost.uncosted,
+    uncostedQtyMilli: cost.uncostedQtyMilli, costCoverageBps: cost.costCoverageBps,
     sufficientStock: cost.sufficientStock };
 }
 

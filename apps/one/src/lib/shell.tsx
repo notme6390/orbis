@@ -173,7 +173,7 @@ export function Shell(props: {
     const active = props.view === v.id;
     const primary = i < 4;
     return (
-      <button key={v.id} onClick={() => go(v.id)} aria-current={active ? "page" : undefined}
+      <button key={v.id} type="button" onClick={() => go(v.id)} aria-current={active ? "page" : undefined}
         className={`${sidebar && !primary && !moreOpen ? "max-lg:hidden " : ""}flex min-h-[48px] items-center justify-center gap-1 px-2 py-2 text-[11px] font-semibold lg:min-h-[44px] lg:justify-start lg:gap-3 lg:px-3 lg:text-sm ${sidebar ? "flex-col lg:flex-row" : "whitespace-nowrap"}`}
         style={active
           ? { background: "rgba(255,255,255,.12)", color: "#fff", boxShadow: "inset 3px 0 0 var(--accent)" }

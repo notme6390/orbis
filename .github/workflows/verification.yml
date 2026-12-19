@@ -1,0 +1,97 @@
+name: Browser verification (010.31)
+
+# ORB-066: manually triggered only — no push/PR trigger, no loops.
+# Production builds in demo mode (fictional seed, Supabase env blanked),
+# Playwright Chromium screenshots/axe/touch + Lighthouse. Evidence is
+# uploaded as a short-retention artifact; nothing is committed back and
+# no Vercel deployment is triggered. See docs/audit/DIRECTIVE_010_31_BROWSER_VERIFICATION.md.
+on:
+  workflow_dispatch:
+    inputs:
+      lighthouse_runs:
+        description: "Lighthouse runs per app (median reported)"
+        type: choice
+        options: ["1", "3"]
+        default: "3"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: browser-verification
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+      - name: Install Chromium (+ system deps)
+        run: npx playwright install --with-deps chromium
+      - name: Production builds (demo mode — Supabase env blanked)
+        env:
+          NEXT_PUBLIC_SUPABASE_URL: ""
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: ""
+        run: npm run build
+      - name: Start production servers (3001/3002/3003)
+        env:
+          NEXT_PUBLIC_SUPABASE_URL: ""
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: ""
+        run: |
+          npm run start -w @orbis/money-app > /tmp/money.log 2>&1 &
+          npm run start -w @orbis/pos-app   > /tmp/pos.log   2>&1 &
+          npm run start -w @orbis/one-app   > /tmp/one.log   2>&1 &
+          for port in 3001 3002 3003; do
+            for i in $(seq 1 60); do
+              curl -sf "http://127.0.0.1:$port/" > /dev/null && break
+              sleep 2
+            done
+            curl -sf "http://127.0.0.1:$port/" > /dev/null || { echo "port $port never came up"; exit 1; }
+          done
+      - name: Screenshots + axe + touch + PWA (demo, fictional data)
+        run: node e2e/scripts/verification.mjs
+      - name: Lighthouse (local production builds, runner lab conditions)
+        if: always()
+        env:
+          RUNS: ${{ inputs.lighthouse_runs }}
+        run: |
+          mkdir -p verification-artifacts/lighthouse
+          export CHROME_PATH="$(find ~/.cache/ms-playwright -type f \( -name chrome -o -name headless_shell \) | head -1)"
+          echo "Chrome: $CHROME_PATH"
+          for app in "money 3001" "pos 3002" "one 3003"; do
+            set -- $app
+            for run in $(seq 1 "$RUNS"); do
+              npx --yes lighthouse@12 "http://127.0.0.1:$2/" \
+                --only-categories=performance,accessibility,best-practices \
+                --output=json --output-path="verification-artifacts/lighthouse/$1-run$run.json" \
+                --chrome-flags="--headless=new --no-sandbox" --quiet || \
+                echo "::warning::Lighthouse $1 run $run failed (recorded, not hidden)"
+            done
+          done
+          node e2e/scripts/lighthouse-summary.mjs || true
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Browser verification — $GITHUB_SHA"
+            cat verification-artifacts/register.md 2>/dev/null || echo "register.md missing"
+            echo
+            cat verification-artifacts/lighthouse/summary.md 2>/dev/null || echo "lighthouse summary missing"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload verification evidence (screenshots, axe, Lighthouse)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-verification-${{ github.sha }}
+          path: verification-artifacts/
+          retention-days: 14
+          if-no-files-found: warn

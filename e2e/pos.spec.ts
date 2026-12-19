@@ -349,9 +349,9 @@ test.describe("Orbis POS failure paths", () => {
     await page.getByLabel("Item name").fill(name);
     await page.getByRole("button", { name: "Add item" }).click();
     await expectNotice(page, /Inventory item added/);
-    await page.getByLabel("Item", { exact: true }).selectOption({ label: name });
+    await page.getByLabel("Item 1", { exact: true }).selectOption({ label: name });
     await page.getByLabel("Supplier", { exact: true }).selectOption({ label: "Demo Dairy Supplier" });
-    await page.getByLabel("Quantity").fill("20");
+    await page.getByLabel("Quantity", { exact: true }).fill("20");
     await page.getByLabel("Purchase unit").fill("l");
     await page.getByLabel("Price per unit (₹)").fill("65");
     await page.getByRole("button", { name: "Post goods receipt" }).click();
@@ -408,5 +408,25 @@ test.describe("Orbis POS failure paths", () => {
     await expect(nav.getByRole("button", { name: "Inventory", exact: true })).toBeHidden();
     await expect(nav.getByRole("button", { name: "Suppliers", exact: true })).toBeHidden();
     await expect(page.getByRole("columnheader", { name: "Costing" })).toBeHidden();
+  });
+
+  test("007B.2 Stage C profitability report + multi-line PO", async ({ page }) => {
+    await page.goto("/");
+    await navTo(page, "Reports");
+    await expect(page.getByRole("heading", { name: /Profitability \(Stage C\)/ })).toBeVisible();
+    await expect(page.getByText(/Fully-costed profit uses/)).toBeVisible();
+    await expect(page.getByRole("button", { name: "Export profitability CSV" })).toBeVisible();
+    await navTo(page, "Inventory");
+    await page.getByLabel("PO vendor").selectOption({ label: "Demo Dairy Supplier" });
+    await page.getByLabel("PO ingredient 1").selectOption({ label: "Milk (ml)" });
+    await page.getByLabel("PO amount").first().fill("10");
+    await page.getByLabel("PO price (₹ per PO unit)").first().fill("65");
+    await page.getByRole("button", { name: "Add PO line" }).click();
+    await page.getByLabel("PO ingredient 2").selectOption({ label: "Coffee Beans (g)" });
+    await page.getByLabel("PO amount").nth(1).fill("1");
+    await page.getByLabel("PO unit").nth(1).fill("kg");
+    await page.getByLabel("PO price (₹ per PO unit)").nth(1).fill("800");
+    await page.getByRole("button", { name: "Create purchase order" }).click();
+    await expectNotice(page, /Purchase order created/);
   });
 });

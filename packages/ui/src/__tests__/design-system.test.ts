@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { formatINR, appAccents, tokens, radius } from "../index";
+import { formatINR, appAccents, tokens, radius, nextFocusIndex, sessionFailureMessage } from "../index";
 describe("Observatory design system", () => {
   it("Indian grouping, paise, sign", () => {
     expect(formatINR(12345678)).toBe("₹1,23,456.78");
@@ -14,5 +14,19 @@ describe("Observatory design system", () => {
   it("per-app accents distinct", () => {
     expect(new Set(Object.values(appAccents)).size).toBe(3);
     expect(tokens.paper).toBeTruthy();
+  });
+});
+
+describe("Stage 6 a11y/runtime helpers (010.25)", () => {
+  it("focus trap wraps both directions", () => {
+    expect(nextFocusIndex(3, 2, false)).toBe(0);
+    expect(nextFocusIndex(3, 0, true)).toBe(2);
+    expect(nextFocusIndex(3, -1, false)).toBe(0);
+    expect(nextFocusIndex(0, -1, false)).toBe(-1);
+  });
+  it("anonymous session is silent, expired/network is explicit", () => {
+    expect(sessionFailureMessage("AuthSessionMissingError")).toBeNull();
+    expect(sessionFailureMessage(null)).toBeNull();
+    expect(sessionFailureMessage("AuthRetryableFetchError")).toMatch(/could not be verified/);
   });
 });

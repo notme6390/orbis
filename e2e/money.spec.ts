@@ -408,7 +408,7 @@ test.describe("Stage 6 mobile/a11y (010.25)", () => {
     await expect(page.getByRole("link", { name: "Skip to main content" })).toBeFocused();
     const paletteBtn = page.getByRole("button", { name: /Open navigation palette/ });
     await paletteBtn.click();
-    const dialog = page.getByRole("dialog", { name: "Go to view" });
+    const dialog = page.getByRole("dialog", { name: "Navigation palette" });
     await expect(dialog).toBeVisible();
     await expect(page.getByLabel("Go to")).toBeFocused();
     await page.keyboard.press("Shift+Tab");

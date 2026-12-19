@@ -99,7 +99,7 @@ async function axeScan(page, app, view, vp, theme) {
   const result = await page.evaluate(async () => {
     // eslint-disable-next-line no-undef
     const r = await axe.run(document, { resultTypes: ["violations", "incomplete"] });
-    const pick = (list) => list.map((v) => ({ id: v.id, impact: v.impact, help: v.help, nodes: v.nodes.length }));
+    const pick = (list) => list.map((v) => ({ id: v.id, impact: v.impact, help: v.help, nodes: v.nodes.length, nodeDetail: v.nodes.slice(0, 5).map((n) => ({ target: n.target, html: String(n.html).slice(0, 300), failureSummary: String(n.failureSummary || "").slice(0, 500) })) }));
     return { violations: pick(r.violations), incomplete: pick(r.incomplete) };
   });
   const counts = { critical: 0, serious: 0, moderate: 0, minor: 0 };

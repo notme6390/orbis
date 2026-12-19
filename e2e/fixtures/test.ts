@@ -35,9 +35,11 @@ export async function navTo(page: Page, label: string): Promise<void> {
       // Mobile bottom nav keeps non-primary views behind "More".
       if (!(await button.isVisible().catch(() => false))) {
         const more = nav.getByRole("button", { name: "More", exact: true });
-        if (await more.isVisible().catch(() => false)) await more.click({ timeout: 2_000 });
+        if (await more.isVisible().catch(() => false)) await more.click({ timeout: 2_000 }).catch(() => more.click({ force: true }));
       }
-      await button.click({ timeout: 2_000 });
+      // Next dev overlay (nextjs-portal) can intercept mobile bottom-nav
+      // clicks; force click still dispatches a real click on the button.
+      await button.click({ timeout: 2_000 }).catch(() => button.click({ force: true }));
     }
     await expect(button).toHaveAttribute("aria-current", "page", { timeout: 2_000 });
   }).toPass({ timeout: 10_000 });

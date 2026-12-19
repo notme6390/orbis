@@ -694,6 +694,7 @@ function Checkout({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
               {accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
             </select></div>
         </div>
+        <p className="mt-2 text-xs text-slate-500">Prices/tax are recalculated from product records at checkout — client totals are never trusted in Supabase mode (pos_checkout RPC).</p>
         </div>
         <div className="cart-footer">{totals && (
           <dl className="mt-4 space-y-1 border-t border-slate-200 pt-3 text-sm dark:border-slate-800">
@@ -709,7 +710,7 @@ function Checkout({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
           <button className="btn-ghost" disabled={!cart.length} onClick={hold}>Hold</button>
           <button className="btn-ghost" disabled={!cart.length} onClick={() => setCart([])}>Clear</button>
         </div>
-        </div><p className="mt-2 text-xs text-slate-500">Prices/tax are recalculated from product records at checkout — client totals are never trusted in Supabase mode (pos_checkout RPC).</p>
+        </div>
         {lastInvoice && <InvoiceView invoice={lastInvoice} />}
       </Card>
       {cart.length > 0 && totals && (
@@ -1181,7 +1182,7 @@ function Products({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
       <Card>
         <h2 className="mb-3 font-semibold">Products</h2>
         <div className="overflow-x-auto"><table className="w-full text-sm">
-          <thead><tr className="text-left text-slate-500"><th className="py-1">Name</th><th>Category</th><th>Price</th><th>Tax</th><th>Stock</th>{state.role !== "cashier" && <th>Costing</th>}<th>Available</th><th></th></tr></thead>
+          <thead><tr className="text-left text-slate-500"><th className="py-1">Name</th><th>Category</th><th>Price</th><th>Tax</th><th>Stock</th>{state.role !== "cashier" && <th>Costing</th>}<th>Available</th><th><span className="sr-only">Actions</span></th></tr></thead>
           <tbody>{state.pos.products.filter((p) => p.workspaceId === ws).map((p) => (
             <tr key={p.id} className={`border-t border-slate-100 dark:border-slate-800 ${p.archivedAt ? "opacity-50" : ""}`}>
               <td className="py-1 font-medium">{p.name}{p.archivedAt ? " (archived)" : ""}</td>

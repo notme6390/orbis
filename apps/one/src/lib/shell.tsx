@@ -249,7 +249,7 @@ export function Shell(props: {
         )}
         {palette && (
           <div className="no-print fixed inset-0 z-50 flex items-start justify-center bg-black/50 p-3 pt-[10dvh]" onClick={closePalette}>
-            <div ref={paletteRef} role="dialog" aria-modal="true" aria-label="Go to view" className="panel rise max-h-[80dvh] w-full max-w-md overflow-auto p-3" style={{ borderRadius: "var(--r-dialog)" }} onClick={(e) => e.stopPropagation()}
+            <div ref={paletteRef} role="dialog" aria-modal="true" aria-label="Navigation palette" className="panel rise max-h-[80dvh] w-full max-w-md overflow-auto p-3" style={{ borderRadius: "var(--r-dialog)" }} onClick={(e) => e.stopPropagation()}
               onKeyDown={(e) => { if (e.key !== "Tab" || !paletteRef.current) return;
                 const els = Array.from(paletteRef.current.querySelectorAll<HTMLElement>("button:not(:disabled),input")).filter((el) => el.offsetParent !== null);
                 const idx = els.indexOf(document.activeElement as HTMLElement);

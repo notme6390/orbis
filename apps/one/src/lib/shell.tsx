@@ -173,7 +173,7 @@ export function Shell(props: {
     const active = props.view === v.id;
     const primary = i < 4;
     return (
-      <button key={v.id} onClick={() => go(v.id)} aria-current={active ? "page" : undefined}
+      <button key={v.id} type="button" onClick={() => go(v.id)} aria-current={active ? "page" : undefined}
         className={`${sidebar && !primary && !moreOpen ? "max-lg:hidden " : ""}flex min-h-[48px] items-center justify-center gap-1 px-2 py-2 text-[11px] font-semibold lg:min-h-[44px] lg:justify-start lg:gap-3 lg:px-3 lg:text-sm ${sidebar ? "flex-col lg:flex-row" : "whitespace-nowrap"}`}
         style={active
           ? { background: "rgba(255,255,255,.12)", color: "#fff", boxShadow: "inset 3px 0 0 var(--accent)" }
@@ -188,10 +188,10 @@ export function Shell(props: {
       <header className={`no-print z-30 text-white ${sidebar
         ? "sticky top-0 lg:fixed lg:inset-y-0 lg:left-0 lg:flex lg:w-[264px] lg:flex-col"
         : "sticky top-0"}`} style={{ background: "var(--navy)", borderRadius: "var(--r-nav)" }}>
-        <div className={`flex items-center gap-3 px-4 py-2 lg:py-3 ${sidebar ? "lg:border-b lg:border-slate-800 lg:px-5 lg:py-5" : "mx-auto max-w-6xl"}`}>
+        <div className={`flex items-center gap-2 px-3 py-1 sm:gap-3 sm:px-4 lg:py-3 ${sidebar ? "lg:border-b lg:border-slate-800 lg:px-5 lg:py-5" : "mx-auto max-w-6xl"}`}>
           <OrbitLogo size={34} accent={props.accent} />
           <div className="min-w-0 flex-1">
-            <h1 className="font-display truncate text-lg font-semibold leading-tight">{props.appName}</h1>
+            <h1 className="font-display truncate text-base font-semibold lg:text-lg leading-tight">{props.appName}</h1>
             <p className="truncate text-xs text-slate-300 max-lg:hidden">{props.tagline}</p>
           </div>
           {!sidebar && controls(true)}
@@ -219,7 +219,7 @@ export function Shell(props: {
       <div className={sidebar ? "lg:pl-[264px]" : ""}>
         <TestEnvironmentBanner />
         {sidebar && (
-          <div className="no-print sticky top-[50px] z-20 flex items-center justify-between border-b px-4 py-0 sm:px-6 lg:top-0 lg:py-1"
+          <div className="no-print sticky top-[42px] z-20 flex items-center justify-between border-b px-4 py-0 sm:px-6 lg:top-0 lg:py-1"
             style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
             <p className="eyebrow">{currentLabel}</p>
             <div className="flex items-center gap-2" style={{ color: "var(--text)" }}>{controls(false)}</div>

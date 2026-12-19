@@ -28,7 +28,8 @@ import {
   dateInTimezone, currentMonthInTimezone, lastBusinessDates, emptyLedger,
   type LedgerState,
 } from "@orbis/personal";
-import { Card, Stat, EmptyState, BarChart } from "@orbis/ui";
+import { Card, Stat, EmptyState, BarChart, Skeleton } from "@orbis/ui";
+import { LayoutDashboard, ShoppingCart, ReceiptText, Package, Users, Truck, Boxes, Wallet, BarChart3, Settings as SettingsIcon } from "lucide-react";
 import { Shell, AuthGate, useLocalState, useFormIdempotencyKey, usePromptIdempotencyKeys, download, signOut, SUPABASE_MODE } from "@/lib/shell";
 import { demoSeed, BIZ_WS, type PosAppState } from "@/lib/seed";
 import * as db from "@/lib/supabase-data";
@@ -39,6 +40,25 @@ const VIEWS = [
   { id: "customers", label: "Customers" }, { id: "suppliers", label: "Suppliers" }, { id: "inventory", label: "Inventory" }, { id: "expenses", label: "Expenses" }, { id: "reports", label: "Reports" },
   { id: "settings", label: "Settings & Staff" },
 ];
+
+const VIEW_ICONS: Record<string, React.ReactNode> = {
+  dashboard: <LayoutDashboard size={18} />, checkout: <ShoppingCart size={18} />,
+  orders: <ReceiptText size={18} />, products: <Package size={18} />, customers: <Users size={18} />,
+  suppliers: <Truck size={18} />, inventory: <Boxes size={18} />, expenses: <Wallet size={18} />,
+  reports: <BarChart3 size={18} />, settings: <SettingsIcon size={18} />,
+};
+const VIEW_META: Record<string, { title: string; hint: string }> = {
+  dashboard: { title: "Business at a glance", hint: "Today's recorded sales, refunds, tax and stock alerts." },
+  checkout: { title: "Checkout", hint: "Tap products, confirm totals, record payment — never processed by Orbis." },
+  orders: { title: "Orders & invoices", hint: "Immutable invoices; refunds and credit notes preserve history." },
+  products: { title: "Products", hint: "Prices, tax modes and stock for the counter catalogue." },
+  customers: { title: "Customers", hint: "Optional customer records attached to invoices." },
+  suppliers: { title: "Suppliers & procurement", hint: "Purchase orders, receipts, payments, returns and ageing." },
+  inventory: { title: "Inventory", hint: "Weighted-average costing, recipes, wastage and stock counts." },
+  expenses: { title: "Expenses", hint: "Business outflows recorded against ledger accounts." },
+  reports: { title: "Reports", hint: "Profitability with incomplete-cost and N/A semantics preserved." },
+  settings: { title: "Settings & staff", hint: "Business profile, roles and permission-aware access." },
+};
 
 function downloadPdf(filename: string, bytes: Uint8Array) {
   const blob = new Blob([bytes.buffer as ArrayBuffer], { type: "application/pdf" });
@@ -467,7 +487,7 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
   };
   const apply = (next: PosAppState) => { if (!SUPABASE_MODE) setLocal(next); };
 
-  if (!hydrated || !state) return <main className="p-8 text-center text-slate-500">Loading Orbis POS…</main>;
+  if (!hydrated || !state) return <main className="mx-auto max-w-3xl p-8"><p className="eyebrow mb-3">Loading Orbis POS…</p><Skeleton label="Loading Orbis POS" rows={4} /></main>;
   const ws = workspaceId;
   const isCashier = state.role === "cashier";
   const visibleViews = isCashier
@@ -479,21 +499,34 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
 
   return (
     <Shell appName="Orbis POS" tagline="Smart Business Management" accent="#B45309" views={visibleViews} view={effectiveView} setView={setView}
-      userLabel={`${user.email} (${state.role})`} onSignOut={signOut}>
-      {error && <p className="mb-4 rounded-xl bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950 dark:text-red-200" role="alert">{error}</p>}
-      {notice && <p className="mb-4 rounded-xl bg-emerald-50 p-3 text-sm text-emerald-700 dark:bg-emerald-950 dark:text-emerald-200" role="status">{notice}</p>}
-      <div className="no-print mb-4 flex flex-wrap items-center gap-2 text-sm">
+      userLabel={`${user.email} (${state.role})`} onSignOut={signOut} layout="sidebar" icons={VIEW_ICONS}>
+      {error && <p className="mb-4 rounded-[4px] border border-red-300 bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950 dark:text-red-200" role="alert">{error}</p>}
+      {notice && <p className="mb-4 rounded-[4px] border border-emerald-300 bg-emerald-50 p-3 text-sm text-emerald-700 dark:bg-emerald-950 dark:text-emerald-200" role="status">{notice}</p>}
+      <div className="no-print mb-2 flex flex-nowrap items-center gap-2 overflow-x-auto text-xs sm:mb-4 sm:flex-wrap sm:text-sm">
         <span className="chip bg-slate-200 dark:bg-slate-800">{state.pos.profile.name}</span>
         <span>Acting role:</span>
         {(["owner", "cashier"] as const).map((r) => (
           <button key={r} disabled={SUPABASE_MODE} onClick={() => apply({ ...state, role: r })}
-            className={`chip capitalize ${state.role === r ? "bg-emerald-500 text-slate-900" : "bg-slate-200 dark:bg-slate-800"}`}>{r}</button>
+            className={`chip capitalize ${state.role === r ? "" : "bg-slate-200 dark:bg-slate-800"}`} style={state.role === r ? { background: "var(--accent)", color: "var(--accent-ink)" } : undefined}>{r}</button>
         ))}
-        <span className="text-xs text-slate-500">{SUPABASE_MODE ? "Role from workspace membership." : "Demo role switch — cashier limits apply (10% discount cap, no refunds/expenses/settings edits)."}</span>
+        <span className="hidden text-xs text-slate-500 sm:inline">{SUPABASE_MODE ? "Role from workspace membership." : "Demo role switch — cashier limits apply (10% discount cap, no refunds/expenses/settings edits)."}</span>
       </div>
 
+      <div className="mb-3">
+        <p className="eyebrow">Orbis POS · {state.pos.profile.name}</p>
+        <h2 className="font-display mt-0.5 text-[26px] font-semibold leading-tight sm:text-4xl">{VIEW_META[effectiveView]?.title}</h2>
+        <p className="muted mt-0.5 max-w-xl text-[13px] leading-snug sm:text-sm">{VIEW_META[effectiveView]?.hint}</p>
+      </div>
       {effectiveView === "dashboard" && (
         <div className="space-y-4">
+          <section className="hero-panel p-4 sm:p-6" aria-label="Today net sales">
+            <div className="relative z-10 flex flex-wrap items-end justify-between gap-3">
+              <div><p className="text-[11px] font-bold uppercase tracking-[.16em] text-amber-300">Today · net sales</p>
+              <p className="font-display mt-1 text-4xl font-semibold tabular-nums sm:text-5xl">{formatINR(today.netPaise)}</p>
+              <p className="mt-1 text-sm text-slate-300">{today.orderCount} order(s) · gross {formatINR(today.grossPaise)} · refunds {formatINR(today.refundsPaise)}</p></div>
+              <button className="btn" onClick={() => setView("checkout")}>Open checkout</button>
+            </div>
+          </section>
           <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
             <Stat label="Today's sales (net)" value={formatINR(today.netPaise)} sub={`${today.orderCount} order(s), gross ${formatINR(today.grossPaise)}`} tone="pos" />
             <Stat label="Refunds today" value={formatINR(today.refundsPaise)} sub={`${today.refundCount} refund(s)`} tone={today.refundsPaise ? "neg" : undefined} />
@@ -514,7 +547,7 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
         </div>
       )}
       {effectiveView === "checkout" && <Checkout state={state} ws={ws} user={user} apply={apply} run={run} />}
-      {effectiveView === "orders" && <Orders state={state} ws={ws} user={user} apply={apply} run={run} />}
+      {effectiveView === "orders" && <Orders key={state.role} state={state} ws={ws} user={user} apply={apply} run={run} />}
       {effectiveView === "products" && <Products state={state} ws={ws} user={user} apply={apply} run={run} />}
       {effectiveView === "customers" && <Customers state={state} ws={ws} user={user} apply={apply} run={run} />}
       {effectiveView === "inventory" && <Inventory state={state} ws={ws} user={user} apply={apply} run={run} />}
@@ -599,7 +632,7 @@ function Checkout({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
   }, "Sale recorded. Invoice issued (immutable snapshot).");
 
   return (
-    <div className="grid gap-4 lg:grid-cols-5">
+    <div className="grid items-start gap-4 lg:grid-cols-5">
       <div className="space-y-3 lg:col-span-3">
         <div className="no-print flex gap-2">
           <input aria-label="Search products" placeholder="Search products…" value={search} onChange={(e) => setSearch(e.target.value)} />
@@ -612,9 +645,9 @@ function Checkout({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
             {products.map((p) => (
               <button key={p.id} onClick={() => add(p.id)}
-                className="rounded-2xl border border-slate-200 bg-white p-3 text-left shadow-sm hover:border-emerald-400 dark:border-slate-800 dark:bg-slate-900">
-                <span className="block font-medium">{p.name}</span>
-                <span className="text-sm text-slate-500">{formatINR(p.pricePaise)} {(p.pricingMode ?? state.pos.profile.defaultPricingMode ?? "tax_exclusive") === "tax_inclusive" ? "incl." : "+"} {(p.taxBps / 100).toFixed(p.taxBps % 100 ? 2 : 0)}% tax</span>
+                className="product-tile">
+                <span className="block font-semibold leading-snug">{p.name}</span>
+                <span className="font-display mt-1 block text-xl font-semibold tabular-nums">{formatINR(p.pricePaise)}<span className="ml-1 align-middle font-sans text-xs font-normal text-slate-500"> {(p.pricingMode ?? state.pos.profile.defaultPricingMode ?? "tax_exclusive") === "tax_inclusive" ? "incl." : "+"} {(p.taxBps / 100).toFixed(p.taxBps % 100 ? 2 : 0)}% tax</span></span>
                 {p.stockQty !== null && <span className={`block text-xs ${p.stockQty <= 5 ? "font-semibold text-red-600" : "text-slate-500"}`}>Stock: {p.stockQty}</span>}
               </button>))}
           </div>)}
@@ -624,17 +657,18 @@ function Checkout({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
               <button key={h.id} className="btn-ghost" onClick={() => resume(h.id)}>Resume {h.label} ({h.lines.length} lines)</button>))}</div></Card>
         )}
       </div>
-      <Card className="lg:col-span-2">
-        <h2 className="mb-3 font-semibold">Cart</h2>
+      <Card className="cart-rail lg:col-span-2">
+        <div className="cart-scroll">
+        <h2 id="pos-cart" className="font-display mb-3 text-xl font-semibold">Cart{cart.length ? ` · ${cart.reduce((a,l)=>a+l.quantity,0)} item(s)` : ""}</h2>
         {cart.length === 0 ? <EmptyState title="Cart is empty" hint="Tap products to add them." /> : (
-          <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+          <ul className="cart-lines divide-y divide-slate-100 dark:divide-slate-800">
             {cart.map((l) => { const p = state.pos.products.find((x) => x.id === l.productId)!; return (
               <li key={l.productId} className="flex items-center justify-between py-2 text-sm">
                 <span>{p.name}<span className="block text-xs text-slate-500">{formatINR(p.pricePaise)} each</span></span>
                 <span className="flex items-center gap-1">
-                  <button className="btn-ghost px-2" aria-label={`Decrease ${p.name}`} onClick={() => setQty(l.productId, l.quantity - 1)}>−</button>
+                  <button className="btn-ghost min-w-[44px] px-2" aria-label={`Decrease ${p.name}`} onClick={() => setQty(l.productId, l.quantity - 1)}>−</button>
                   <span className="w-8 text-center font-semibold">{l.quantity}</span>
-                  <button className="btn-ghost px-2" aria-label={`Increase ${p.name}`} onClick={() => setQty(l.productId, l.quantity + 1)}>+</button>
+                  <button className="btn-ghost min-w-[44px] px-2" aria-label={`Increase ${p.name}`} onClick={() => setQty(l.productId, l.quantity + 1)}>+</button>
                 </span></li>); })}
           </ul>)}
         <div className="mt-3 grid gap-3">
@@ -660,12 +694,13 @@ function Checkout({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
               {accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
             </select></div>
         </div>
-        {totals && (
+        </div>
+        <div className="cart-footer">{totals && (
           <dl className="mt-4 space-y-1 border-t border-slate-200 pt-3 text-sm dark:border-slate-800">
             <div className="flex justify-between"><dt>Subtotal</dt><dd>{formatINR(totals.subtotalPaise)}</dd></div>
             <div className="flex justify-between"><dt>Discount</dt><dd>−{formatINR(totals.discountPaise)}</dd></div>
             <div className="flex justify-between"><dt>Tax</dt><dd>{formatINR(totals.taxPaise)}</dd></div>
-            <div className="flex justify-between text-lg font-bold"><dt>Total</dt><dd>{formatINR(totals.totalPaise)}</dd></div>
+            <div className="flex justify-between border-t pt-2 text-xl font-bold"><dt>Total payable</dt><dd>{formatINR(totals.totalPaise)}</dd></div>
             {method === "cash" && tendered && (() => { try { const ch = parseRupees(tendered) - totals.totalPaise;
               return <div className="flex justify-between"><dt>Change</dt><dd>{ch >= 0 ? formatINR(ch) : "Insufficient"}</dd></div>; } catch { return null; } })()}
           </dl>)}
@@ -674,9 +709,14 @@ function Checkout({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
           <button className="btn-ghost" disabled={!cart.length} onClick={hold}>Hold</button>
           <button className="btn-ghost" disabled={!cart.length} onClick={() => setCart([])}>Clear</button>
         </div>
-        <p className="mt-2 text-xs text-slate-500">Prices/tax are recalculated from product records at checkout — client totals are never trusted in Supabase mode (pos_checkout RPC).</p>
+        </div><p className="mt-2 text-xs text-slate-500">Prices/tax are recalculated from product records at checkout — client totals are never trusted in Supabase mode (pos_checkout RPC).</p>
         {lastInvoice && <InvoiceView invoice={lastInvoice} />}
       </Card>
+      {cart.length > 0 && totals && (
+        <a href="#pos-cart" className="no-print fixed inset-x-0 bottom-[calc(3.5rem+env(safe-area-inset-bottom))] z-30 flex min-h-[52px] items-center justify-between px-4 text-sm font-semibold text-white lg:hidden" style={{ background: "var(--accent)", color: "var(--accent-ink)", borderRadius: "var(--r-nav)" }}>
+          <span>{cart.reduce((a,l)=>a+l.quantity,0)} item(s) in cart</span>
+          <span className="tabular-nums">{formatINR(totals.totalPaise)} · View cart ↑</span>
+        </a>)}
     </div>
   );
 }
@@ -696,7 +736,7 @@ export function InvoiceView({ invoice, customerName }: { invoice: PosInvoice; cu
           invoicePdf(invoice, width === "a4" ? "a4" : width === "58" ? "receipt58" : "receipt80",
             { customerName }))}>Download PDF</button>
       </div>
-      <div className="mx-auto rounded-xl border border-dashed border-slate-300 bg-white p-4 font-mono text-sm text-slate-900"
+      <div className="mx-auto rounded-[4px] border border-dashed border-slate-300 bg-white p-4 font-mono text-sm text-slate-900"
         style={{ maxWidth: width === "58" ? 220 : width === "80" ? 300 : 560 }}>
         <p className="text-center font-bold">{s.businessName}</p>
         {s.address && <p className="text-center text-xs">{s.address}</p>}
@@ -760,7 +800,7 @@ export function CreditNoteView({ creditNote, reversed }: { creditNote: CreditNot
           download(`${creditNote.creditNoteNumber}.html`, creditNoteHtml(creditNote), "text/html")}>
           Download HTML</button>
       </div>
-      <div className="mx-auto max-w-md rounded-xl border border-dashed border-slate-300 bg-white p-4 font-mono text-sm text-slate-900">
+      <div className="mx-auto max-w-md rounded-[4px] border border-dashed border-slate-300 bg-white p-4 font-mono text-sm text-slate-900">
         <p className="text-center font-bold">{s.businessName}</p>
         {s.address && <p className="text-center text-xs">{s.address}</p>}
         {s.taxId && <p className="text-center text-xs">Tax ID: {s.taxId}</p>}
@@ -807,7 +847,13 @@ function Orders({ state, ws, user, apply, run }: Ctx & { user: { id: string } })
   const [reversalMode, setReversalMode] = useState<CreditNoteReversalMode>("document_only");
   const [reversalReason, setReversalReason] = useState("");
   const [reversalRemoveStock, setReversalRemoveStock] = useState(false);
+  // ORB-039: clear unauthorized refund/reversal UI state on permission change
+  useEffect(() => { if (state.role === "cashier") {
+    setRefundingId(null); setDraft({}); setRefundReason(""); setConfirming(false);
+    setReversingId(null); setReversalReason(""); setLastCreditNote(null);
+  } }, [state.role]);
   const submitReversal = (refundId: string) => {
+    if (state.role === "cashier") return;
     const reason = reversalReason.trim(); if (!reason) return;
     const settle = accounts[0];
     const payload = JSON.stringify([reversalMode, reason, reversalRemoveStock, settle?.id]);
@@ -860,6 +906,7 @@ function Orders({ state, ws, user, apply, run }: Ctx & { user: { id: string } })
     });
 
   const submitRefund = (order: PosOrder) => {
+    if (state.role === "cashier") return;
     const reason = refundReason.trim();
     const selections = selectionsFor(order);
     if (!reason || !selections.length || processing) return;
@@ -935,7 +982,7 @@ function Orders({ state, ws, user, apply, run }: Ctx & { user: { id: string } })
                 </span>
               </div>
               {historyOrderId === o.id && (
-                <div className="mt-2 rounded-xl bg-slate-50 p-3 dark:bg-slate-800/50">
+                <div className="mt-2 rounded-[4px] bg-slate-50 p-3 dark:bg-slate-800/50">
                   <h3 className="mb-1 font-semibold">Refund history</h3>
                   <ul className="space-y-1 text-xs">
                     {history.map((r) => {
@@ -958,7 +1005,7 @@ function Orders({ state, ws, user, apply, run }: Ctx & { user: { id: string } })
                         </span>
                         {reversal && <span className="w-full text-slate-500">
                           Reversed ({reversal.mode.replace(/_/g, " ")}) · {reversal.businessDate} · {reversal.reason}</span>}
-                        {reversingId === r.id && !reversal && (
+                        {state.role !== "cashier" && reversingId === r.id && !reversal && (
                           <form className="w-full space-y-2 rounded-lg border border-slate-200 p-2 dark:border-slate-700"
                             onSubmit={(e) => { e.preventDefault(); submitReversal(r.id); }}>
                             <label>Reversal type
@@ -988,14 +1035,14 @@ function Orders({ state, ws, user, apply, run }: Ctx & { user: { id: string } })
                     Refunded {formatINR(rem.refundedPaise)} · Remaining refundable {formatINR(rem.remainingPaise)}</p>
                 </div>
               )}
-              {refundingId === o.id && (() => {
+              {state.role !== "cashier" && refundingId === o.id && (() => {
                 const selections = selectionsFor(o);
                 let calc: ReturnType<typeof computePartialRefund> | null = null;
                 let calcError = "";
                 try { calc = selections.length ? computePartialRefund(o, priorRefundsFor(state.pos, o.id), selections) : null; }
                 catch (e) { calcError = e instanceof Error ? e.message : "Invalid refund"; }
                 return (
-                <form className="mt-2 space-y-3 rounded-xl border border-slate-200 p-3 dark:border-slate-800"
+                <form className="mt-2 space-y-3 rounded-[4px] border border-slate-200 p-3 dark:border-slate-800"
                   onSubmit={(e) => { e.preventDefault(); if (!confirming) setConfirming(true); else submitRefund(o); }}>
                   <div className="grid grid-cols-3 gap-2 text-center text-xs">
                     <div className="rounded-lg bg-slate-50 p-2 dark:bg-slate-800/50">Paid
@@ -1016,13 +1063,13 @@ function Orders({ state, ws, user, apply, run }: Ctx & { user: { id: string } })
                           <span className="block text-xs text-slate-500">
                             {formatINR(item.unitPricePaise)} + {(item.taxBps / 100)}% tax · {remainingQuantity} refundable</span></span>
                         <span className="flex items-center gap-1">
-                          <button type="button" className="btn-ghost px-2" aria-label={`Decrease refund ${item.productName}`}
+                          <button type="button" className="btn-ghost min-w-[44px] px-2" aria-label={`Decrease refund ${item.productName}`}
                             onClick={() => setLine({ quantity: Math.max(0, d.quantity - 1) })}>−</button>
                           <input aria-label={`Refund quantity ${item.productName}`} type="number" min={0}
                             max={remainingQuantity} value={d.quantity} className="w-16 text-center"
                             onChange={(e) => setLine({ quantity: Math.max(0,
                               Math.min(remainingQuantity, Number(e.target.value) || 0)) })} />
-                          <button type="button" className="btn-ghost px-2" aria-label={`Increase refund ${item.productName}`}
+                          <button type="button" className="btn-ghost min-w-[44px] px-2" aria-label={`Increase refund ${item.productName}`}
                             onClick={() => setLine({ quantity: Math.min(remainingQuantity, d.quantity + 1) })}>+</button>
                         </span>
                         <label className="flex items-center gap-1 text-xs">
@@ -1632,7 +1679,7 @@ function Customers({ state, ws, user, apply, run }: Ctx & { user: { id: string }
               </li>))}
           </ul>)}
         {selected && (
-          <div className="mt-3 rounded-xl bg-slate-50 p-3 text-sm dark:bg-slate-800/50">
+          <div className="mt-3 rounded-[4px] bg-slate-50 p-3 text-sm dark:bg-slate-800/50">
             <h3 className="font-semibold">{selected.customer.name} — history</h3>
             <p className="text-xs text-slate-500">Spent {formatINR(selected.totalSpentPaise)} ·
               Refunded {formatINR(selected.totalRefundedPaise)} · {selected.orders.length} order(s)</p>
@@ -1915,14 +1962,17 @@ function Inventory({ state, ws, user, apply, run }: Ctx & { user: { id: string }
 
   return (
     <div className="space-y-4">
+      <nav className="section-nav no-print" aria-label="Inventory sections">
+        {[["#inv-items","Items"],["#inv-recipes","Recipes"],["#inv-wastage","Wastage"],["#inv-count","Stock count"],["#inv-procurement","Procurement"],["#inv-valuation","Valuation"]].map(([h,l]) => <a key={h} href={h}>{l}</a>)}
+      </nav>
       <Card>
-        <h2 className="mb-2 font-semibold">Inventory (007B.2 Stage B)</h2>
+        <h2 id="inv-items" className="section-head mb-2 font-semibold">Inventory (007B.2 Stage B)</h2>
         <p className="mb-3 text-xs text-slate-500">Weighted-average costing. Receipts capitalise
           stock + payable; supplier payments are not operating expenses. Checkout now consumes
           direct finished goods or recipe ingredients and snapshots COGS (manager-only; never on
           invoices, never visible to cashiers). Negative inventory is rejected.
           Total value {formatINR(valuation.totalValuePaise)}.</p>
-        <div className="mb-4 rounded-xl bg-slate-50 p-3 dark:bg-slate-800/50">
+        <div className="mb-4 rounded-[4px] bg-slate-50 p-3 dark:bg-slate-800/50">
           <button className="btn" onClick={cutover}>Migrate product stock to inventory</button>
           <p className="mt-2 text-xs text-slate-500">ORB-018 cutover, exactly once per product:
             legacy tracked stock becomes a direct finished-good item at unknown (uncosted) value;
@@ -1948,7 +1998,7 @@ function Inventory({ state, ws, user, apply, run }: Ctx & { user: { id: string }
       </Card>
 
       <Card>
-        <h2 className="mb-2 font-semibold">Recipes</h2>
+        <h2 id="inv-recipes" className="section-head mb-2 font-semibold">Recipes</h2>
         <p className="mb-3 text-xs text-slate-500">Versioned bill of materials. Drafts are editable
           by creating a new version; activation supersedes the previous active version and switches
           the product to recipe costing. Theoretical cost uses current weighted-average cost;
@@ -2023,7 +2073,7 @@ function Inventory({ state, ws, user, apply, run }: Ctx & { user: { id: string }
 
       <div className="grid gap-4 lg:grid-cols-2">
         <Card>
-          <h2 className="mb-2 font-semibold">Wastage</h2>
+          <h2 id="inv-wastage" className="section-head mb-2 font-semibold">Wastage</h2>
           <div className="grid gap-3 sm:grid-cols-2">
             <div><label htmlFor="waste-ing">Wastage ingredient</label>
               <select id="waste-ing" value={waste.itemId}
@@ -2054,7 +2104,7 @@ function Inventory({ state, ws, user, apply, run }: Ctx & { user: { id: string }
             </ul>)}
         </Card>
         <Card>
-          <h2 className="mb-2 font-semibold">Stock count</h2>
+          <h2 id="inv-count" className="section-head mb-2 font-semibold">Stock count</h2>
           <p className="mb-3 text-xs text-slate-500">Starts a count and approves it in one step;
             variance is counted minus current on-hand at approval, so sales/receipts in between
             are not double-counted as shrinkage.</p>
@@ -2089,7 +2139,7 @@ function Inventory({ state, ws, user, apply, run }: Ctx & { user: { id: string }
       </div>
 
       <Card>
-        <h2 className="mb-2 font-semibold">Procurement (purchase orders, returns, ageing)</h2>
+        <h2 id="inv-procurement" className="section-head mb-2 font-semibold">Procurement (purchase orders, returns, ageing)</h2>
         <p className="mb-3 text-xs text-slate-500">Purchase orders are commitments only — stock and
           payable arrive on goods receipt. Receiving less than ordered is a partial receipt and
           leaves the PO open. Overpayment creates a supplier advance and needs explicit owner
@@ -2253,7 +2303,7 @@ function Inventory({ state, ws, user, apply, run }: Ctx & { user: { id: string }
         </div>
       </Card>
       <Card>
-        <h2 className="mb-2 font-semibold">Stock valuation{low.length ? ` · ${low.length} low` : ""}</h2>
+        <h2 id="inv-valuation" className="section-head mb-2 font-semibold">Stock valuation{low.length ? ` · ${low.length} low` : ""}</h2>
         {valuation.rows.length === 0 ? <EmptyState title="No inventory items" /> : (
           <ul className="divide-y divide-slate-100 dark:divide-slate-800">
             {valuation.rows.map((r) => (
@@ -2363,7 +2413,7 @@ function Suppliers({ state, ws, user, apply, run }: Ctx & { user: { id: string }
               </li>))}
           </ul>)}
         {selected && (
-          <div className="mt-3 rounded-xl bg-slate-50 p-3 text-sm dark:bg-slate-800/50">
+          <div className="mt-3 rounded-[4px] bg-slate-50 p-3 text-sm dark:bg-slate-800/50">
             <h3 className="font-semibold">{selected.supplier.name} — history</h3>
             <p className="text-xs text-slate-500">Recorded expenses {formatINR(selected.recordedExpensePaise)}
               · {selected.transactions.length} expense(s). Outstanding balances need 007B.2 purchase records.</p>
@@ -2467,7 +2517,7 @@ function StaffPanel({ state, ws, user, apply, run, setLocal }:
         </select>
         <button className="btn" disabled={!email.trim()} onClick={invite}>Create invitation</button>
       </div>
-      {inviteLink && <p className="mt-2 break-all rounded-xl bg-amber-50 p-3 text-xs dark:bg-amber-950">
+      {inviteLink && <p className="mt-2 break-all rounded-[4px] bg-amber-50 p-3 text-xs dark:bg-amber-950">
         Invitation link (shown once, share privately): {inviteLink}</p>}
       {invitations.length > 0 && (<>
         <h3 className="mt-4 font-semibold">Pending invitations</h3>

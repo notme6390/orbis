@@ -58,3 +58,21 @@ input[type="month"],input[type="date"]{font-variant-numeric:tabular-nums}
 .auth-card input{background:#0F2432;border-color:#334155;color:#EDF2EE}
 .auth-card input::placeholder{color:#94A3B8}
 .auth-shell{background-image:radial-gradient(600px 300px at 85% -5%,rgba(47,191,143,.14),transparent 60%)}
+
+/* Stage 3 POS (010.12): rectangular product tiles + persistent cart rail */
+.product-tile{display:block;width:100%;min-height:104px;text-align:left;padding:12px;background:var(--surface);border:1px solid var(--border);border-top:3px solid var(--accent);border-radius:var(--r-control);box-shadow:var(--shadow);color:var(--text)}
+.product-tile:hover{border-color:var(--accent)} .product-tile:active{transform:translateY(1px)}
+.cart-rail{border-top:3px solid var(--accent)}
+@media(min-width:1024px){.cart-rail{position:sticky;top:76px;height:calc(100vh - 96px);display:flex;flex-direction:column}.cart-scroll{flex:1 1 auto;min-height:0;overflow-y:auto}.cart-footer{flex:0 0 auto}}
+
+/* 010.13 counter checkout: compact sidebar range, persistent payable footer */
+.cart-lines{overflow-y:auto;max-height:38vh}
+.cart-footer{background:var(--surface);padding-top:8px;border-top:2px solid var(--accent)}
+@media(min-width:1024px) and (max-width:1279px){.product-tile{min-height:88px;padding:10px}.cart-rail{top:64px;max-height:calc(100vh - 80px)}}
+@media(max-width:639px){.product-tile{min-height:84px;padding:10px}}
+.section-head{border-left:3px solid var(--accent);padding-left:8px}
+table{display:block;overflow-x:auto;-webkit-overflow-scrolling:touch}
+@media(min-width:1024px){table{display:table}}
+
+/* 010.14 ORB-041 section sub-nav */
+.section-nav{display:flex;gap:6px;overflow-x:auto;padding:6px 0;position:sticky;top:0;background:var(--bg);z-index:10}.section-nav a{white-space:nowrap;padding:10px 12px;min-height:44px;display:inline-flex;align-items:center;border:1px solid var(--border);border-radius:var(--r-badge);font-size:12px;font-weight:600;color:var(--text)}.section-nav a:hover{border-color:var(--accent)}

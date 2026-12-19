@@ -1,5 +1,31 @@
 # ORBIS — Project Status
 
+**Directive 007B.1 implemented locally (2026-12-18), branch
+`feature/007b-business-operations`** (stacked on 007A + ORB-008..013
+commits): suppliers (demo+Supabase, cashier-denied, expense linking,
+CSV), staff invitations (hashed single-use tokens, link workflow — no
+automated email), tax-inclusive/exclusive pricing (exact paise, mixed
+cart, snapshots, partial-refund parity), audit matrix + redacted error
+logging, offline POS design + 007B.2 design (design only). Migration 10
+`20261218000400_directive_007b.sql` (954 lines) verified on embedded
+Postgres, **not applied to orbis-dev**; migration 9
+`20261218000300_orb_008_013.sql` also pending apply. Live acceptance,
+auth e2e execution, TEST-banner screenshots pending parent/browser +
+secrets. No merge/production. See
+`docs/audit/DIRECTIVE_007B1_FINAL_VERIFICATION.md`.
+
+**Directive 007A implemented locally (2026-12-18), branch
+`feature/007a-reliability`:** direct PDF (A4/58/80, selectable text,
+zero-dependency), credit-note reversal (3 accounting modes), customers,
+quarterly recurring, Money/One defect fixes, Playwright suite (56 listed,
+**not yet executed green** — browser download blocked in sandbox), TEST
+ENVIRONMENT banner. Tests **84/84**, typecheck/lint/build pass ×3.
+Migration 8 `20261218000200_directive_007a.sql` applied to orbis-dev
+2026-12-18 ("Success"); live acceptance **37/37 PASSED (run mxt6rk13)**;
+preview E2E pending. `npm audit` blocked locally (CI authority; new
+Playwright devDep to be audited on push). No merge/production.
+See `docs/audit/DIRECTIVE_007A_REPORT.md`.
+
 **Directive 006 conditionally CLOSED; Directive 007 gap analysis prepared
 (2026-12-18):** 59/59 tests, live 36/36, 7 migrations, CI #115 green on
 `feature/pos-partial-refunds` head `3c20117`, partial-refund preview E2E

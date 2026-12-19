@@ -7,7 +7,8 @@ import {
   createAccountWithOpening, currentMonthIST, todayIST, uid, prevMonth, nextMonth,
   monthlyFlows, refundableRemainingPaise, createDebtWithLiability, recordDebtPayment,
   upsertBudget, createGoal, addGoalContribution, createRecurringItem, markRecurringPaid,
-  migrateLegacyDebts,
+  migrateLegacyDebts, monthlyEquivalentPaise, parseTransactionImportRow, planTransactionImport,
+  type RecurringFrequency,
 } from "@orbis/personal";
 import { Card, Stat, EmptyState, ProgressBar, BarChart } from "@orbis/ui";
 import { Shell, AuthGate, useLocalState, useFormIdempotencyKey, usePromptIdempotencyKeys, download, signOut, SUPABASE_MODE } from "@/lib/shell";
@@ -433,9 +434,13 @@ function Goals({ state, ws, user, apply, run }: Ctx & { user: { id: string } }) 
     }, "Goal created.");
   };
   const contribute = (goalId: string) => {
-    const amt = window.prompt("Contribution amount in ₹ (earmark only — not counted as an expense):");
+    const amt = window.prompt("Contribution amount in ₹ (earmark only — not counted as an expense; negative withdraws):");
     if (!amt) return;
     void run(async () => {
+      const goal = state.goals.find((g) => g.id === goalId);
+      if (goal && goalProgress(state, goal).savedPaise + parseRupees(amt) < 0) {
+        throw new Error("Withdrawal exceeds amount saved toward this goal");
+      }
       if (SUPABASE_MODE) await db.insertRow("goal_contributions", {
         workspace_id: ws, goal_id: goalId, amount_paise: parseRupees(amt),
         occurred_on: todayIST(), created_by: user.id,
@@ -478,14 +483,16 @@ function Recurring({ state, ws, accounts, categories, user, apply, run }: Ctx & 
 }) {
   const [name, setName] = useState(""); const [amount, setAmount] = useState("");
   const [kind, setKind] = useState<"bill" | "subscription" | "income">("bill");
-  const [frequency, setFrequency] = useState<"monthly" | "weekly" | "yearly">("monthly");
+  const [frequency, setFrequency] = useState<RecurringFrequency>("monthly");
   const [due, setDue] = useState(todayIST()); const [accountId, setAccountId] = useState(""); const [categoryId, setCategoryId] = useState("");
   const items = state.recurring.filter((r) => r.workspaceId === ws && !r.archivedAt)
     .sort((a, b) => a.nextDueOn.localeCompare(b.nextDueOn));
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
     void run(async () => {
-      if (SUPABASE_MODE) await db.insertRow("recurring_items", { workspace_id: ws, name, kind, amount_paise: parseRupees(amount), category_id: categoryId || null, account_id: accountId || null, frequency, next_due_on: due });
+      if (!name.trim()) throw new Error("Recurring item name is required");
+      if (parseRupees(amount) <= 0) throw new Error("Recurring amount must be greater than zero");
+      if (SUPABASE_MODE) await db.insertRow("recurring_items", { workspace_id: ws, name: name.trim(), kind, amount_paise: parseRupees(amount), category_id: categoryId || null, account_id: accountId || null, frequency, next_due_on: due, anchor_day: Number(due.slice(8, 10)) });
       else apply(createRecurringItem(state, {
         workspaceId: ws, name, kind, amountPaise: parseRupees(amount),
         categoryId: categoryId || null, accountId: accountId || null,
@@ -515,7 +522,7 @@ function Recurring({ state, ws, accounts, categories, user, apply, run }: Ctx & 
               <li key={r.id} className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm">
                 <span><span className="chip mr-2 bg-slate-100 dark:bg-slate-800">{r.kind}</span><strong>{r.name}</strong>
                   <span className={`block text-xs ${overdue ? "font-semibold text-red-600" : "text-slate-500"}`}>Due {r.nextDueOn}{overdue ? " — overdue" : ""} · {r.frequency}{r.lastPaidOn ? ` · last paid ${r.lastPaidOn}` : ""}</span></span>
-                <span className="flex items-center gap-2"><span className="font-semibold">{formatINR(r.amountPaise)}</span>
+                <span className="flex items-center gap-2"><span className="font-semibold">{formatINR(r.amountPaise)}{r.frequency !== "monthly" && <span className="block text-xs font-normal text-slate-500">≈ {formatINR(monthlyEquivalentPaise(r.amountPaise, r.frequency))}/month</span>}</span>
                   <button className="btn-ghost" onClick={() => markPaid(r.id)}>Mark paid</button></span>
               </li>); })}
           </ul>)}
@@ -531,7 +538,7 @@ function Recurring({ state, ws, accounts, categories, user, apply, run }: Ctx & 
             </select></div>
           <div><label htmlFor="rf">Frequency</label>
             <select id="rf" value={frequency} onChange={(e) => setFrequency(e.target.value as typeof frequency)}>
-              <option value="monthly">Monthly</option><option value="weekly">Weekly</option><option value="yearly">Yearly</option>
+              <option value="monthly">Monthly</option><option value="weekly">Weekly</option><option value="quarterly">Quarterly</option><option value="yearly">Yearly</option>
             </select></div>
           <div><label htmlFor="rd">Next due</label><input id="rd" type="date" required value={due} onChange={(e) => setDue(e.target.value)} /></div>
           <div><label htmlFor="racc">Account</label>
@@ -565,6 +572,7 @@ function Debts({ state, ws, accounts, user, apply, run }: Ctx & { accounts: Ledg
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
     void run(async () => {
+      if (rate && (!Number.isFinite(Number(rate)) || Number(rate) < 0)) throw new Error("Interest rate must be a non-negative number");
       const row = { name, lender, principalPaise: parseRupees(principal), outstandingPaise: parseRupees(outstanding), interestRateBps: Math.round(Number(rate || 0) * 100), emiPaise: parseRupees(emi || "0"), dueDay: Number(dueDay) };
       // Loan proceeds (Decision 05): new borrowing credits the chosen asset
       // account and the liability equally — neither income nor expense.
@@ -733,39 +741,82 @@ function ImportExport({ state, ws, accounts, categories, user, apply, run, catNa
     }
     download("orbis-money-transactions.csv", toCsv(out), "text/csv");
   };
-  const exportJson = () => download("orbis-money-export.json", JSON.stringify({ exportedAt: new Date().toISOString(), workspaceId: ws, state }, null, 2), "application/json");
+  const exportJson = () => {
+    // Scope the dump to this workspace only — never export other workspaces
+    // that happen to share the in-memory ledger.
+    const txnIds = new Set(state.transactions.filter((t) => t.workspaceId === ws).map((t) => t.id));
+    const goalIds = new Set(state.goals.filter((g) => g.workspaceId === ws).map((g) => g.id));
+    const scoped: LedgerState = {
+      accounts: state.accounts.filter((a) => a.workspaceId === ws),
+      categories: state.categories.filter((c) => c.workspaceId === ws),
+      transactions: state.transactions.filter((t) => t.workspaceId === ws),
+      entries: state.entries.filter((e) => txnIds.has(e.transactionId)),
+      budgets: state.budgets.filter((b) => b.workspaceId === ws),
+      goals: state.goals.filter((g) => g.workspaceId === ws),
+      goalContributions: state.goalContributions.filter((c) => goalIds.has(c.goalId)),
+      recurring: state.recurring.filter((r) => r.workspaceId === ws),
+      debts: state.debts.filter((d) => d.workspaceId === ws),
+      audit: state.audit.filter((a) => a.workspaceId === ws),
+      idempotencyRecords: (state.idempotencyRecords ?? []).filter((r) => r.workspaceId === ws),
+      workspaces: (state.workspaces ?? []).filter((w) => w.id === ws),
+    };
+    download("orbis-money-export.json", JSON.stringify({ exportedAt: new Date().toISOString(), workspaceId: ws, state: scoped }, null, 2), "application/json");
+  };
   const onFile = async (f: File) => {
-    const text = await f.text();
-    const parsed = parseCsv(text);
-    setRows(parsed); setErrors([]);
+    try {
+      const text = await f.text();
+      setRows(parseCsv(text)); setErrors([]);
+    } catch (e) {
+      setRows([]);
+      setErrors([e instanceof Error ? e.message : "Could not parse CSV file"]);
+    }
   };
   // Expected columns (header row optional): date,type,description,category,amount_rupees
   const doImport = () => void run(async () => {
     if (!importAccount) throw new Error("Choose the account these rows belong to");
     const errs: string[] = []; let next = state; let imported = 0; let duplicates = 0;
     const dataRows = rows.filter((r) => !/^date$/i.test(r[0]?.trim() ?? ""));
+    // Parse every row first, then plan occurrence-aware against the keys
+    // already posted (ORB-010): identical rows in one file all import the
+    // first time, a re-import skips them as duplicates, and legacy
+    // pre-007A keys count as already imported. Planning up front gives
+    // Supabase mode real duplicate counting too (duplicates are skipped
+    // without an RPC instead of silently counted as imported).
+    const parsed: { rowNo: number; row: ReturnType<typeof parseTransactionImportRow>; rawDescription?: string }[] = [];
     for (let i = 0; i < dataRows.length; i++) {
-      const [date, type, description, category, amount] = dataRows[i].map((c) => c.trim());
       try {
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error("date must be YYYY-MM-DD");
-        if (type !== "income" && type !== "expense") throw new Error("type must be income or expense");
-        const amountPaise = Math.abs(parseRupees(amount));
-        const cat = categories.find((c) => c.name.toLowerCase() === category.toLowerCase() && c.kind === type);
-        const key = `import:${date}:${type}:${description}:${amountPaise}`;
-        const before = next.transactions.length;
+        parsed.push({ rowNo: i + 1, row: parseTransactionImportRow(dataRows[i]), rawDescription: dataRows[i][2] });
+      } catch (e) { errs.push(`Row ${i + 1}: ${e instanceof Error ? e.message : "invalid"}`); }
+    }
+    const plan = planTransactionImport(
+      state.transactions.filter((t) => t.workspaceId === ws).map((t) => t.idempotencyKey),
+      importAccount,
+      parsed.map((p) => ({ ...p.row, rawDescription: p.rawDescription })),
+    );
+    for (let i = 0; i < parsed.length; i++) {
+      const { date, type, description, category, amountPaise } = parsed[i].row;
+      const entry = plan[i];
+      if (entry.duplicate || !entry.key) { duplicates++; continue; }
+      try {
+        const cat = categories.find((c) => !c.archivedAt && c.name.toLowerCase() === category.toLowerCase() && c.kind === type);
         if (SUPABASE_MODE) {
-          await db.rpcPostTransaction({ workspaceId: ws, type, accountId: importAccount, categoryId: cat?.id ?? null, amountPaise, occurredOn: date, description: description || "Imported", idempotencyKey: key });
+          await db.rpcPostTransaction({ workspaceId: ws, type, accountId: importAccount, categoryId: cat?.id ?? null, amountPaise, occurredOn: date, description, idempotencyKey: entry.key });
           imported++;
         } else {
-          const r = postTransaction(next, { workspaceId: ws, type, accountId: importAccount, categoryId: cat?.id ?? null, amountPaise, occurredOn: date, description: description || "Imported", actorId: user.id, idempotencyKey: key });
+          const before = next.transactions.length;
+          const r = postTransaction(next, { workspaceId: ws, type, accountId: importAccount, categoryId: cat?.id ?? null, amountPaise, occurredOn: date, description, actorId: user.id, idempotencyKey: entry.key });
           next = r.state;
           if (r.duplicate || next.transactions.length === before) duplicates++; else imported++;
         }
-      } catch (e) { errs.push(`Row ${i + 1}: ${e instanceof Error ? e.message : "invalid"}`); }
+      } catch (e) { errs.push(`Row ${parsed[i].rowNo}: ${e instanceof Error ? e.message : "invalid"}`); }
     }
     if (!SUPABASE_MODE) apply(next);
     setErrors(errs);
-    if (errs.length && imported === 0) throw new Error(`Import failed: ${errs[0]}`);
+    // A re-import that only finds duplicates (plus any invalid rows) is a
+    // completed import with a summary, not a failure — throwing here would
+    // suppress the summary alert. Only a file where nothing imported and
+    // nothing was recognised as a duplicate is a hard failure.
+    if (errs.length && imported === 0 && duplicates === 0) throw new Error(`Import failed: ${errs[0]}`);
     window.alert(`Imported ${imported} row(s)${duplicates ? `, skipped ${duplicates} duplicate(s)` : ""}${errs.length ? `, ${errs.length} error(s) listed below` : ""}.`);
   });
   return (
@@ -778,7 +829,7 @@ function ImportExport({ state, ws, accounts, categories, user, apply, run, catNa
       </Card>
       <Card>
         <h2 className="mb-2 font-semibold">Import CSV</h2>
-        <p className="mb-3 text-sm text-slate-500">Columns: <code>date,type,description,category,amount_rupees</code> — date as YYYY-MM-DD, type income/expense. Duplicates (same date/type/description/amount) are detected by idempotency key and skipped.</p>
+        <p className="mb-3 text-sm text-slate-500">Columns: <code>date,type,description,category,amount_rupees</code> — date as YYYY-MM-DD, type income/expense. Duplicates already imported (including older imports) are detected and skipped; identical rows within one file each import once.</p>
         <div className="grid gap-3 sm:grid-cols-2">
           <div><label htmlFor="imp-acc">Import into account</label>
             <select id="imp-acc" value={importAccount} onChange={(e) => setImportAccount(e.target.value)}>

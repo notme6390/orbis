@@ -1,10 +1,36 @@
 "use client";
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { OrbitLogo } from "@orbis/ui";
+import { OrbitLogo, logError } from "@orbis/ui";
 import { supabaseBrowserClient, isSupabaseConfigured } from "@orbis/db";
 import { Moon, Sun, LogOut, WifiOff } from "lucide-react";
 
 export const SUPABASE_MODE = isSupabaseConfigured();
+/**
+ * TEST ENVIRONMENT indicator (Directive 007A): database-connected previews
+ * must be visibly labelled, including the sign-in screen. Detected via
+ * NEXT_PUBLIC_ORBIS_ENVIRONMENT=test|preview, or a Vercel preview hostname
+ * (any *.vercel.app host that is not a known public demo). Public demos
+ * keep clear demo-mode labelling; production (own domain, env unset)
+ * shows neither banner.
+ */
+const DEMO_HOSTS = ["orbis-money.vercel.app", "orbis-pos.vercel.app", "orbis-one-psi.vercel.app"];
+export function isTestEnvironment(): boolean {
+  const env = process.env.NEXT_PUBLIC_ORBIS_ENVIRONMENT;
+  if (env === "test" || env === "preview") return true;
+  if (env === "production" || typeof window === "undefined") return false;
+  const host = window.location.hostname;
+  return host.endsWith(".vercel.app") && !DEMO_HOSTS.includes(host);
+}
+export function TestEnvironmentBanner() {
+  const [show, setShow] = useState(false);
+  useEffect(() => { setShow(SUPABASE_MODE && isTestEnvironment()); }, []);
+  if (!show) return null;
+  return (
+    <div className="no-print bg-red-600 px-4 py-1.5 text-center text-xs font-bold tracking-wide text-white" role="note">
+      TEST ENVIRONMENT — fictional data only, not production
+    </div>
+  );
+}
 
 /**
  * Demo state persisted to localStorage with multi-tab sync (Decision 06.10):
@@ -118,6 +144,7 @@ export function Shell(props: {
   };
   return (
     <div className="min-h-screen">
+      <TestEnvironmentBanner />
       <header className="no-print sticky top-0 z-20 bg-midnight text-white shadow">
         <div className="mx-auto flex max-w-6xl items-center gap-3 px-4 py-3">
           <OrbitLogo size={34} accent={props.accent} />
@@ -209,12 +236,13 @@ export function AuthGate(props: { appName: string; children: (user: { id: string
         const { error } = await sb.auth.signInWithPassword({ email, password });
         if (error) throw error;
       }
-    } catch (err) { setMsg(err instanceof Error ? err.message : "Something went wrong"); }
+    } catch (err) { logError("action", err); setMsg(err instanceof Error ? err.message : "Something went wrong"); }
     finally { setBusy(false); }
   };
 
   return (
-    <main className="flex min-h-screen items-center justify-center bg-midnight px-4 py-10 text-white">
+    <main className="flex min-h-screen flex-col items-center justify-center bg-midnight px-4 py-10 text-white">
+      <div className="mb-4 w-full max-w-sm"><TestEnvironmentBanner /></div>
       <form onSubmit={submit} className="w-full max-w-sm rounded-3xl bg-slate-900 p-6 shadow-xl">
         <div className="mb-4 flex items-center gap-3"><OrbitLogo size={40} />
           <div><h1 className="text-xl font-bold">{props.appName}</h1><p className="text-xs text-slate-400">ORBIS — Your Financial Universe</p></div>

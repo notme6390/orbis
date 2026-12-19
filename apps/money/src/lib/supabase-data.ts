@@ -47,6 +47,8 @@ export async function loadPersonalLedger(): Promise<{ workspaceId: string; state
     type: a.account_type as LedgerState["accounts"][0]["type"],
     kind: a.kind as "asset" | "liability", currency: "INR",
     archivedAt: (a.archived_at as string | null) ?? null,
+    creditLimitPaise: a.credit_limit_paise != null ? Number(a.credit_limit_paise) : undefined,
+    dueDay: a.due_day != null ? Number(a.due_day) : undefined,
   }));
   state.categories = (categories.data ?? []).map((c: Record<string, unknown>) => ({
     id: c.id as string, workspaceId, name: c.name as string,
@@ -63,6 +65,11 @@ export async function loadPersonalLedger(): Promise<{ workspaceId: string; state
     transferGroupId: (t.transfer_group_id as string | null) ?? null,
     idempotencyKey: t.idempotency_key as string, createdBy: t.created_by as string,
     createdAt: t.created_at as string,
+    // Debt-payment split: without these, monthlyFlows/categorySpending
+    // would report zero EMI interest expense in Supabase mode.
+    debtId: (t.debt_id as string | null) ?? null,
+    principalPaise: t.principal_paise != null ? Number(t.principal_paise) : undefined,
+    interestPaise: t.interest_paise != null ? Number(t.interest_paise) : undefined,
   }));
   state.entries = (entries.data ?? []).map((e: Record<string, unknown>) => ({
     id: e.id as string, transactionId: e.transaction_id as string,
@@ -89,8 +96,9 @@ export async function loadPersonalLedger(): Promise<{ workspaceId: string; state
     id: r.id as string, workspaceId, name: r.name as string,
     kind: r.kind as "bill" | "subscription" | "income", amountPaise: Number(r.amount_paise),
     categoryId: (r.category_id as string | null) ?? null, accountId: (r.account_id as string | null) ?? null,
-    frequency: r.frequency as "monthly" | "weekly" | "yearly", nextDueOn: r.next_due_on as string,
+    frequency: r.frequency as LedgerState["recurring"][0]["frequency"], nextDueOn: r.next_due_on as string,
     lastPaidOn: (r.last_paid_on as string | null) ?? null, archivedAt: (r.archived_at as string | null) ?? null,
+    anchorDay: r.anchor_day != null ? Number(r.anchor_day) : undefined,
   }));
   state.debts = (debts.data ?? []).map((d: Record<string, unknown>) => ({
     accountId: (d.account_id as string | null) ?? null,

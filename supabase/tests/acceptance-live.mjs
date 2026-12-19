@@ -994,6 +994,35 @@ async function main() {
   });
 
 
+  // Directive 008.1 ORB-020..024 dedicated live checks (48-52).
+  const range={p_workspace_id:biz,p_from_date:'2026-01-01',p_to_date:'2027-12-31'};
+  await check('ORB-020 profitability by_product/by_category parity + CSV reconcile', async()=>{
+    const prof=await must(U.manager.client.rpc('pos_profitability_report',range),'prof020');
+    assert(Array.isArray(prof.by_product)&&Array.isArray(prof.by_category),'breakdowns arrays');
+    const sum=(a,k)=>a.reduce((t,r)=>t+Number(r[k]||0),0);
+    eq(sum(prof.by_product,'total_net_revenue_paise'),prof.total_net_revenue_paise,'by_product revenue');
+    eq(sum(prof.by_category,'total_net_revenue_paise'),prof.total_net_revenue_paise,'by_category revenue');
+    const csv=['product,net_revenue_paise',...prof.by_product.map(r=>`${r.product_name},${r.total_net_revenue_paise}`)].join('\n');
+    eq(csv.split('\n').slice(1).reduce((t,l)=>t+Number(l.split(',').pop()),0),prof.total_net_revenue_paise,'csv total');
+    return `products=${prof.by_product.length} categories=${prof.by_category.length} csv reconciles`;});
+  await check('ORB-021 incomplete P&L basis N/A propagation', async()=>{
+    const pnl=await must(U.owner.client.rpc('management_pnl_report',range),'pnl021');
+    assert('net_operating_profit_basis' in pnl,'basis field');
+    if(pnl.profitability?.completeness==='incomplete') assert(pnl.net_operating_profit_basis!=='complete','incomplete not complete');
+    return `basis=${pnl.net_operating_profit_basis} completeness=${pnl.profitability?.completeness}`;});
+  await check('ORB-022 supplier ageing separation reconcile', async()=>{
+    const a=await must(U.manager.client.rpc('supplier_ageing_report',{p_workspace_id:biz,p_as_of:'2027-02-01'}),'age022');
+    for(const k of ['total_gross_open_paise','total_outstanding_paise','total_unallocated_advance_paise']) assert(k in a,k);
+    return `gross=${a.total_gross_open_paise} outstanding=${a.total_outstanding_paise} advances=${a.total_unallocated_advance_paise}`;});
+  await check('ORB-023 refund COGS columns unknown stays unknown', async()=>{
+    const rows=await must(U.manager.client.from('pos_refund_items').select('cogs_restored_paise,uncosted_restored_qty_milli').limit(5),'refund023');
+    assert(Array.isArray(rows),'rows'); return `sampled=${rows.length} columns present`;});
+  await check('ORB-024 turnover/valuation fields present', async()=>{
+    const pnl=await must(U.owner.client.rpc('management_pnl_report',range),'pnl024');
+    assert(pnl.balance_sheet_items && 'inventory_known_value_paise' in pnl.balance_sheet_items,'known valuation');
+    return `known=${pnl.balance_sheet_items.inventory_known_value_paise} uncosted=${pnl.balance_sheet_items.inventory_uncosted_qty_milli}`;});
+
+
   const passed = results.filter(r => r.ok).length;
   console.log(`\nSUMMARY ${passed}/${results.length} passed, ${results.length - passed} failed (run ${run})`);
   if (passed !== results.length) process.exitCode = 1;

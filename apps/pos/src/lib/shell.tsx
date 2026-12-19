@@ -137,10 +137,14 @@ export function Shell(props: {
   const paletteRef = useRef<HTMLDivElement>(null);
   const paletteReturn = useRef<HTMLElement | null>(null);
   const mainRef = useRef<HTMLElement>(null);
-  const firstView = useRef(true);
+  const prevView = useRef(props.view);
   // Stage 6: SPA view change moves focus to main (SR/keyboard context).
+  // Compare values, not a first-run flag: StrictMode double-invokes effects
+  // in dev, and a flag would focus main on initial load, stealing the first
+  // Tab from the skip link.
   useEffect(() => {
-    if (firstView.current) { firstView.current = false; return; }
+    if (prevView.current === props.view) return;
+    prevView.current = props.view;
     mainRef.current?.focus({ preventScroll: true });
     window.scrollTo({ top: 0 });
   }, [props.view]);

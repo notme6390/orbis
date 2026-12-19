@@ -7,7 +7,7 @@ name: Browser verification (010.31)
 # no Vercel deployment is triggered. See docs/audit/DIRECTIVE_010_31_BROWSER_VERIFICATION.md.
 on:
   push:
-  branches:
+    branches:
     - feature/010-performance-final-polish
     paths:
     -  '.github/workflows/verification.yml'

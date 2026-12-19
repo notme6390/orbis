@@ -135,6 +135,7 @@ export function Shell(props: {
   const [palette, setPalette] = useState(false); const [paletteQ, setPaletteQ] = useState("");
   const [moreOpen, setMoreOpen] = useState(false);
   const paletteRef = useRef<HTMLDivElement>(null);
+  const paletteInputRef = useRef<HTMLInputElement>(null);
   const paletteReturn = useRef<HTMLElement | null>(null);
   const mainRef = useRef<HTMLElement>(null);
   const prevView = useRef(props.view);
@@ -148,6 +149,9 @@ export function Shell(props: {
     mainRef.current?.focus({ preventScroll: true });
     window.scrollTo({ top: 0 });
   }, [props.view]);
+  // Explicit focus on open (autoFocus alone is unreliable when the dialog
+  // mounts from a click/keyboard toggle): keyboard/SR users land in "Go to".
+  useEffect(() => { if (palette) paletteInputRef.current?.focus(); }, [palette]);
   const openPalette = () => { paletteReturn.current = document.activeElement as HTMLElement; setPalette(true); };
   const closePalette = () => { setPalette(false); paletteReturn.current?.focus?.(); };
   const sidebar = props.layout === "sidebar";
@@ -250,7 +254,7 @@ export function Shell(props: {
                 const els = Array.from(paletteRef.current.querySelectorAll<HTMLElement>("button:not(:disabled),input")).filter((el) => el.offsetParent !== null);
                 const idx = els.indexOf(document.activeElement as HTMLElement);
                 if (idx === -1 || (e.shiftKey && idx === 0) || (!e.shiftKey && idx === els.length - 1)) { e.preventDefault(); els[nextFocusIndex(els.length, idx, e.shiftKey)]?.focus(); } }}>
-              <label>Go to<input autoFocus value={paletteQ} onChange={(e) => setPaletteQ(e.target.value)} placeholder="Type a view name…" /></label>
+              <label htmlFor="palette-go-to">Go to<input id="palette-go-to" ref={paletteInputRef} value={paletteQ} onChange={(e) => setPaletteQ(e.target.value)} placeholder="Type a view name…" /></label>
               <div className="mt-2 grid gap-1">
                 {props.views.filter((v) => v.label.toLowerCase().includes(paletteQ.toLowerCase())).map((v) => (
                   <button key={v.id} className="btn-ghost justify-start" onClick={() => { go(v.id); setPalette(false); setPaletteQ(""); }}>{v.label}</button>

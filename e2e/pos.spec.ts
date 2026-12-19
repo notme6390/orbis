@@ -423,10 +423,23 @@ test.describe("Orbis POS failure paths", () => {
     await page.getByLabel("PO price (₹ per PO unit)").first().fill("65");
     await page.getByRole("button", { name: "Add PO line" }).click();
     await page.getByLabel("PO ingredient 2").selectOption({ label: "Coffee Beans (g)" });
-    await page.getByLabel("PO amount").nth(1).fill("1");
-    await page.getByLabel("PO unit").nth(1).fill("kg");
+    await page.getByLabel("PO amount", { exact: true }).nth(1).fill("1");
+    // exact: "PO unit" is a substring of the "PO price (₹ per PO unit)"
+    // label, so a loose match fills line 1's price with "kg" instead.
+    await page.getByLabel("PO unit", { exact: true }).nth(1).fill("kg");
     await page.getByLabel("PO price (₹ per PO unit)").nth(1).fill("800");
     await page.getByRole("button", { name: "Create purchase order" }).click();
-    await expectNotice(page, /Purchase order created/);
+    await expectNotice(page, /Purchase order created and sent/);
+    // The PO itself must exist and persist, not just the notice: sent
+    // status, both lines at full ordered quantity, nothing received.
+    const po = page.locator("li").filter({ hasText: "PO-000001" });
+    await expect(po).toContainText("sent");
+    await expect(po).toContainText("Demo Dairy Supplier");
+    await expect(po).toContainText(/Milk: received 0 of 10,000/);
+    await expect(po).toContainText(/Coffee Beans: received 0 of 1,000/);
+    await page.reload();
+    await navTo(page, "Inventory");
+    await expect(page.locator("li").filter({ hasText: "PO-000001" }))
+      .toContainText(/Coffee Beans: received 0 of 1,000/);
   });
 });

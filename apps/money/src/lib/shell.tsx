@@ -233,7 +233,7 @@ export function Shell(props: {
         {sidebar && (
           <div className="mt-auto hidden border-t border-slate-800 px-5 py-4 lg:block">
             <p className="truncate text-xs text-slate-300">{props.userLabel}</p>
-            <p className="mt-1 text-[11px] uppercase tracking-widest text-slate-500">ORBIS · Observatory</p>
+            <p className="mt-1 text-[11px] uppercase tracking-widest text-slate-400">ORBIS · Observatory</p>
           </div>
         )}
       </header>

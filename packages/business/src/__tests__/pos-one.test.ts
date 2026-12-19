@@ -48,7 +48,19 @@ describe("Orbis POS acceptance fixture", () => {
     expect(dailySales(r1.pos, "ws_business", "2026-12-15").grossPaise).toBe(34650);
   });
 
-  it("cashier discount cap 10%; refund owner-only and restores stock/ledger", () => {
+  it("blank tendered (null) cash checkout = exact total, zero change", () => {
+    const { pos, ledger, bizAccId, productId } = posFixture();
+    const r = checkout(pos, ledger, {
+      workspaceId: "ws_business", lines: [{ productId, quantity: 1 }], discountPaise: 2000,
+      orderType: "dine_in", paymentMethod: "cash", tenderedPaise: null,
+      businessDate: "2026-12-15", actorId: "owner", role: "owner",
+      idempotencyKey: "ck-exact", ledgerAccountId: bizAccId,
+    });
+    expect(r.pos.payments[0].tenderedPaise).toBe(34650);
+    expect(r.pos.payments[0].changePaise).toBe(0);
+  });
+
+  it("cashier discount cap 10%; refund owner-only, no restock by default (Directive 006), ledger restored", () => {
     const { pos, ledger, bizAccId, productId } = posFixture();
     expect(() => checkout(pos, ledger, {
       workspaceId: "ws_business", lines: [{ productId, quantity: 1 }], discountPaise: 10000,
@@ -62,7 +74,8 @@ describe("Orbis POS acceptance fixture", () => {
     });
     expect(() => refundOrder(r.pos, r.ledger, { orderId: r.order.id, reason: "x", actorId: "c1", role: "cashier", businessDate: "2026-12-15", ledgerAccountId: bizAccId })).toThrow();
     const refunded = refundOrder(r.pos, r.ledger, { orderId: r.order.id, reason: "Wrong order", actorId: "owner", role: "owner", businessDate: "2026-12-15", ledgerAccountId: bizAccId });
-    expect(refunded.pos.products[0].stockQty).toBe(10);
+    expect(refunded.pos.products[0].stockQty).toBe(8); // Directive 006: default no restock
+    expect(refunded.creditNote.creditNoteNumber).toBe("CN-000001");
     expect(accountBalance(refunded.ledger, bizAccId)).toBe(0);
     expect(refunded.pos.invoices[0].status).toBe("credited");
   });

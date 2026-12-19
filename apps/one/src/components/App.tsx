@@ -1,13 +1,13 @@
 "use client";
 import React, { useEffect, useState } from "react";
 import { formatINR, parseRupees, toCsv } from "@orbis/money";
-import { postOwnerTransfer, type OwnerTransferGroup } from "@orbis/business";
+import { postOwnerTransfer, reverseOwnerTransfer, consolidatedExternalFlows, reconciliationSummary, managementPnl, type OwnerTransferGroup, type Role, type PosState } from "@orbis/business";
 import {
-  accountBalance, totalBalance, netWorth, monthlyFlows, currentMonthIST, todayIST, uid,
+  accountBalance, totalBalance, netWorth, monthlyFlows, currentMonthIST, todayIST,
   prevMonth, nextMonth, emptyLedger, type LedgerState,
 } from "@orbis/personal";
 import { Card, Stat, EmptyState, BarChart } from "@orbis/ui";
-import { Shell, AuthGate, useLocalState, download, signOut, SUPABASE_MODE } from "@/lib/shell";
+import { Shell, AuthGate, useLocalState, useFormIdempotencyKey, usePromptIdempotencyKeys, download, signOut, SUPABASE_MODE } from "@/lib/shell";
 import { demoSeed, BIZ_WS, PER_WS, type OneAppState } from "@/lib/seed";
 import * as db from "@/lib/supabase-data";
 
@@ -40,6 +40,10 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
       if (!biz || !per) throw new Error("Orbis One needs both a personal and a business workspace. Create the business in Orbis POS first.");
       setBizWs(biz.workspaceId); setPerWs(per.workspaceId);
       const ledger = emptyLedger();
+      ledger.workspaces = [
+        { id: biz.workspaceId, type: "business", name: biz.name || "Business", timezone: biz.timezone, archivedAt: biz.archivedAt },
+        { id: per.workspaceId, type: "personal", name: per.name || "Personal", timezone: per.timezone, archivedAt: per.archivedAt },
+      ];
       for (const wsId of [biz.workspaceId, per.workspaceId]) {
         const t = await db.fetchWorkspaceLedger(wsId);
         ledger.accounts.push(...(t.accounts as Record<string, unknown>[]).map((a) => ({
@@ -59,9 +63,13 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
           description: x.description as string, notes: (x.notes as string) ?? "",
           status: x.status as "posted" | "reversed",
           reversalOfId: (x.reversal_of_id as string | null) ?? null,
-          refundOfId: null, transferGroupId: (x.transfer_group_id as string | null) ?? null,
+          refundOfId: (x.related_transaction_id as string | null) ?? null,
+          transferGroupId: (x.transfer_group_id as string | null) ?? null,
           idempotencyKey: x.idempotency_key as string, createdBy: x.created_by as string,
           createdAt: x.created_at as string,
+          debtId: (x.debt_id as string | null) ?? null,
+          principalPaise: x.principal_paise != null ? Number(x.principal_paise) : undefined,
+          interestPaise: x.interest_paise != null ? Number(x.interest_paise) : undefined,
         })));
         ledger.entries.push(...(t.entries as Record<string, unknown>[]).map((e) => ({
           id: e.id as string, transactionId: e.transaction_id as string,
@@ -81,7 +89,11 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
         reversalOfGroupId: (g.reversal_of_group_id as string | null) ?? null,
         idempotencyKey: g.idempotency_key as string, createdAt: g.created_at as string,
       }));
-      setRemote({ ledger, groups, role: biz.role === "cashier" ? "cashier" : "owner", businessName: biz.name || "Business" });
+      // Preserve the real role (Decision 04): only an actual owner gets the
+      // owner views; admin/manager/cashier are staff here.
+      const safeRole: Role = (["owner", "admin", "manager", "cashier"] as const)
+        .includes(biz.role as Role) ? biz.role as Role : "cashier";
+      setRemote({ ledger, groups, role: safeRole, businessName: biz.name || "Business" });
     } catch (e) { setError(e instanceof Error ? e.message : "Failed to load Orbis One data"); }
   };
   useEffect(() => { void reload(); }, []);
@@ -97,10 +109,11 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
   const isOwner = state.role === "owner";
   const bizCash = totalBalance(state.ledger, bizWs);
   const perCash = totalBalance(state.ledger, perWs);
-  const bizFlows = monthlyFlows(state.ledger, bizWs, month);
-  const perFlows = monthlyFlows(state.ledger, perWs, month);
-  const extIn = bizFlows.incomePaise + perFlows.incomePaise;
-  const extOut = bizFlows.expensePaise + perFlows.expensePaise;
+  const consolidated = consolidatedExternalFlows(state.ledger, bizWs, perWs, month);
+  const bizFlows = consolidated.business;
+  const perFlows = consolidated.personal;
+  const extIn = consolidated.incomePaise;
+  const extOut = consolidated.expensePaise;
   const views = isOwner ? VIEWS : VIEWS.filter((v) => ["business", "settings"].includes(v.id));
   const effectiveView = views.some((v) => v.id === view) ? view : "business";
 
@@ -142,6 +155,7 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
             { label: "Personal out", value: -perFlows.expensePaise, display: formatINR(perFlows.expensePaise) },
           ]} />
           <p className="mt-2 text-xs text-slate-500">Consolidated view is an analytical convenience, not a statutory statement. An owner draw moves cash between workspaces; it is neither business expense nor personal income (sole-proprietor drawings).</p></Card>
+          <ManagementPnlCard state={state} bizWs={bizWs} month={month} />
         </div>
       )}
       {effectiveView === "personal" && isOwner && (
@@ -180,18 +194,82 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
   );
 }
 
+function ManagementPnlCard({ state, bizWs, month }: { state: OneAppState; bizWs: string; month: string }) {
+  const [remote, setRemote] = useState<Record<string, unknown> | null>(null);
+  const fromDate = `${month}-01`;
+  const toDate = `${month}-31`;
+  useEffect(() => {
+    if (!SUPABASE_MODE) return;
+    let live = true;
+    db.rpcManagementPnl(bizWs, fromDate, toDate)
+      .then((r) => { if (live) setRemote(r); }).catch(() => { if (live) setRemote(null); });
+    return () => { live = false; };
+  }, [bizWs, fromDate, toDate]);
+  if (state.role !== "owner" && state.role !== "admin") return null;
+  const emptyPos: PosState = { profile: { workspaceId: bizWs, name: state.businessName, address: "",
+      phone: "", email: "", taxId: "", currency: "INR", timezone: "Asia/Kolkata",
+      receiptFooter: "", invoicePrefix: "INV-", defaultTaxBps: 0 },
+    categories: [], products: [], orders: [], payments: [], invoices: [],
+    suppliers: [], held: [], nextInvoiceSeq: 1 };
+  const demo = SUPABASE_MODE ? null : managementPnl(emptyPos, state.ledger,
+    { businessWorkspaceId: bizWs, fromDate, toDate, role: state.role });
+  const prof = (remote?.profitability ?? {}) as Record<string, unknown>;
+  const cash = (remote?.cash_flow ?? {}) as Record<string, unknown>;
+  const bal = (remote?.balance_sheet_items ?? {}) as Record<string, unknown>;
+  const rows: [string, number | null][] = SUPABASE_MODE ? [
+    ["Net revenue (ex-tax)", Number(prof.total_net_revenue_paise ?? 0)],
+    ["Known COGS", Number(prof.known_cogs_paise ?? 0)],
+    ["Fully-costed gross profit", Number(prof.fully_costed_gross_profit_paise ?? 0)],
+    ["Wastage (known)", Number(remote?.wastage_known_cost_paise ?? 0)],
+    ["Operating expenses", Number(remote?.operating_expenses_paise ?? 0)],
+    ["Net operating profit (fully-costed basis)",
+      remote?.net_operating_profit_fully_costed_basis_paise == null ? null
+        : Number(remote.net_operating_profit_fully_costed_basis_paise)],
+    ["Supplier payments (cash, not expense)", Number(cash.supplier_payments_paise ?? 0)],
+    ["Inventory known value", Number(bal.inventory_known_value_paise ?? 0)],
+    ["Supplier liabilities", Number(bal.supplier_liabilities_paise ?? 0)],
+  ] : demo ? [
+    ["Net revenue (ex-tax)", demo.netRevenuePaise],
+    ["Known COGS", demo.knownCogsPaise],
+    ["Fully-costed gross profit", demo.grossProfitFullyCostedPaise],
+    ["Wastage (known)", demo.wastageKnownCostPaise],
+    ["Operating expenses", demo.operatingExpensesPaise],
+    ["Net operating profit (fully-costed basis)", demo.netOperatingProfitFullyCostedBasisPaise],
+    ["Supplier payments (cash, not expense)", demo.cashFlow.supplierPaymentsPaise],
+    ["Inventory known value", demo.balanceSheetItems.inventoryKnownValuePaise],
+    ["Supplier liabilities", demo.balanceSheetItems.supplierLiabilitiesPaise],
+  ] : [];
+  return (
+    <Card>
+      <h2 className="mb-2 font-semibold">Management P&amp;L ({month})</h2>
+      <p className="mb-3 text-xs text-slate-500">Owner/admin only. Supplier payments settle
+        liabilities (cash flow, not expense); owner flows are not revenue/opex. Incomplete
+        cost coverage propagates — fully-costed profit only. Not statutory/GST.</p>
+      {SUPABASE_MODE && !remote
+        ? <p className="text-sm text-slate-500">Loading P&amp;L… (requires Stage C migration)</p>
+        : <><ul className="text-sm">{rows.map(([label, v]) => (
+            <li key={label} className="flex justify-between border-t border-slate-100 py-1 dark:border-slate-800">
+              <span>{label}</span><span className="font-semibold">{v === null ? "N/A" : formatINR(v)}</span></li>))}</ul>
+          <p className="mt-2 text-xs text-amber-600">{SUPABASE_MODE
+            ? String(remote?.net_operating_profit_basis ?? "")
+            : demo?.netOperatingProfitBasis ?? ""}</p></>}
+    </Card>);
+}
+
 function WorkspaceSummary({ state, ws, month, title, note, hideFlows }: {
   state: OneAppState; ws: string; month: string; title: string; note: string; hideFlows?: boolean;
 }) {
   const flows = monthlyFlows(state.ledger, ws, month);
   const accounts = state.ledger.accounts.filter((a) => a.workspaceId === ws);
+  // Decision 04: staff (admin/manager/cashier) never see owner-draw rows.
   const recent = state.ledger.transactions.filter((t) => t.workspaceId === ws)
+    .filter((t) => !hideFlows || !t.type.startsWith("owner_"))
     .sort((a, b) => b.occurredOn.localeCompare(a.occurredOn)).slice(0, 8);
   return (
     <div className="space-y-4">
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <Stat label="Cash (assets)" value={formatINR(totalBalance(state.ledger, ws))} />
-        <Stat label="Net position" value={formatINR(netWorth(state.ledger, ws))} />
+        {!hideFlows && <Stat label="Cash (assets)" value={formatINR(totalBalance(state.ledger, ws))} />}
+        {!hideFlows && <Stat label="Net position" value={formatINR(netWorth(state.ledger, ws))} />}
         {!hideFlows && <Stat label={`External in ${month}`} value={formatINR(flows.incomePaise)} tone="pos" />}
         {!hideFlows && <Stat label={`External out ${month}`} value={formatINR(flows.expensePaise)} tone="neg" />}
       </div>
@@ -199,7 +277,7 @@ function WorkspaceSummary({ state, ws, month, title, note, hideFlows }: {
         <h2 className="mb-2 font-semibold">{title} — accounts</h2>
         <ul className="text-sm">{accounts.map((a) => (
           <li key={a.id} className="flex justify-between py-1"><span>{a.name} ({a.type})</span>
-            <span className="font-semibold">{formatINR(accountBalance(state.ledger, a.id))}</span></li>))}</ul>
+            {!hideFlows && <span className="font-semibold">{formatINR(accountBalance(state.ledger, a.id))}</span>}</li>))}</ul>
         <p className="mt-2 text-xs text-slate-500">{note}</p>
       </Card>
       <Card>
@@ -225,12 +303,15 @@ function Transfers({ state, bizWs, perWs, user, apply, run }: {
   const [kind, setKind] = useState<"draw" | "contribution">("draw");
   const [amount, setAmount] = useState(""); const [date, setDate] = useState(todayIST());
   const [bizAcc, setBizAcc] = useState(""); const [perAcc, setPerAcc] = useState("");
-  const bizAccounts = state.ledger.accounts.filter((a) => a.workspaceId === bizWs && !a.archivedAt);
-  const perAccounts = state.ledger.accounts.filter((a) => a.workspaceId === perWs && !a.archivedAt);
+  const bizAccounts = state.ledger.accounts.filter((a) => a.workspaceId === bizWs && !a.archivedAt && a.kind === "asset");
+  const perAccounts = state.ledger.accounts.filter((a) => a.workspaceId === perWs && !a.archivedAt && a.kind === "asset");
+  const formKey = useFormIdempotencyKey("owner-transfer",
+    JSON.stringify([kind, amount, date, bizAcc, perAcc]));
+  const promptKey = usePromptIdempotencyKeys();
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
     void run(async () => {
-      const amountPaise = parseRupees(amount); const key = uid("owner-transfer");
+      const amountPaise = parseRupees(amount); const key = formKey;
       const b = bizAcc || bizAccounts[0]?.id; const p = perAcc || perAccounts[0]?.id;
       if (!b || !p) throw new Error("Both workspaces need an account");
       if (SUPABASE_MODE) await db.rpcOwnerTransfer({ kind, businessWorkspaceId: bizWs, personalWorkspaceId: perWs, businessAccountId: b, personalAccountId: p, amountPaise, occurredOn: date, idempotencyKey: key });
@@ -239,6 +320,7 @@ function Transfers({ state, bizWs, perWs, user, apply, run }: {
           kind, businessWorkspaceId: bizWs, personalWorkspaceId: perWs,
           businessAccountId: b, personalAccountId: p, amountPaise,
           occurredOn: date, actorId: user.id, idempotencyKey: key,
+          actorRole: state.role,
         });
         apply({ ...state, ledger: r.ledger, groups: r.groups });
       }
@@ -249,18 +331,13 @@ function Transfers({ state, bizWs, perWs, user, apply, run }: {
     const reason = window.prompt("Reversal reason (required; originals are preserved):");
     if (!reason) return;
     void run(async () => {
-      if (SUPABASE_MODE) { await db.rpcReverseOwnerTransfer(group.id, reason, uid("rev")); return; }
-      // Demo reversal: post opposite transfer linked to original group.
-      const opposite = group.kind === "draw" ? "contribution" : "draw";
-      const r = postOwnerTransfer(state.ledger, state.groups, {
-        kind: opposite, businessWorkspaceId: bizWs, personalWorkspaceId: perWs,
-        businessAccountId: group.businessAccountId, personalAccountId: group.personalAccountId,
-        amountPaise: group.amountPaise, occurredOn: todayIST(), actorId: user.id,
-        idempotencyKey: uid("rev"),
+      if (SUPABASE_MODE) { await db.rpcReverseOwnerTransfer(group.id, reason, promptKey("rev", `owner-rev:${group.id}`, reason)); return; }
+      const r = reverseOwnerTransfer(state.ledger, state.groups, {
+        groupId: group.id, occurredOn: todayIST(), reason, actorId: user.id,
+        actorRole: state.role,
+        idempotencyKey: promptKey("rev", `owner-rev:${group.id}`, reason),
       });
-      const groups = r.groups.map((g) => g.id === group.id ? { ...g, status: "reversed" as const }
-        : g.id === r.group.id ? { ...g, reversalOfGroupId: group.id } : g);
-      apply({ ...state, ledger: r.ledger, groups });
+      apply({ ...state, ledger: r.ledger, groups: r.groups });
     }, "Owner transfer reversed.");
   };
   return (
@@ -313,11 +390,17 @@ function History({ state, bizWs, perWs }: { state: OneAppState; bizWs: string; p
     .filter((t) => wsFilter === "all" || t.workspaceId === wsFilter)
     .filter((t) => !search || t.description.toLowerCase().includes(search.toLowerCase()))
     .sort((a, b) => b.occurredOn.localeCompare(a.occurredOn) || b.createdAt.localeCompare(a.createdAt));
+  const accName = (id: string) => state.ledger.accounts.find((a) => a.id === id)?.name ?? "Account";
   const exportCsv = () => {
-    const rows: (string | number)[][] = [["date", "workspace", "type", "description", "amount_paise", "status"]];
+    // One row per ledger entry: summing entries per transaction would
+    // export internal transfers / loan proceeds as 0 and an EMI payment
+    // as interest-only, hiding the actual account movements.
+    const rows: (string | number)[][] = [["date", "workspace", "type", "description", "account", "amount_paise", "amount_rupees", "status"]];
     for (const t of list) {
-      const amt = state.ledger.entries.filter((e) => e.transactionId === t.id).reduce((s, e) => s + e.amountPaise, 0);
-      rows.push([t.occurredOn, t.workspaceId === bizWs ? "business" : "personal", t.type, t.description, amt, t.status]);
+      for (const e of state.ledger.entries.filter((x) => x.transactionId === t.id)) {
+        rows.push([t.occurredOn, t.workspaceId === bizWs ? "business" : "personal", t.type, t.description,
+          accName(e.accountId), e.amountPaise, (e.amountPaise / 100).toFixed(2), t.status]);
+      }
     }
     download("orbis-one-history.csv", toCsv(rows), "text/csv");
   };
@@ -339,7 +422,8 @@ function History({ state, bizWs, perWs }: { state: OneAppState; bizWs: string; p
                 {t.workspaceId === bizWs ? "Business" : "Personal"}</span>
                 <span className="chip mr-2 bg-slate-100 dark:bg-slate-800">{t.type}</span>{t.description}
                 <span className="block text-xs text-slate-500">{t.occurredOn}{t.status === "reversed" ? " · reversed" : ""}</span></span>
-              <span className="font-semibold">{formatINR(state.ledger.entries.filter((e) => e.transactionId === t.id).reduce((s, e) => s + e.amountPaise, 0), { sign: true })}</span>
+              <span className="font-semibold">{state.ledger.entries.filter((e) => e.transactionId === t.id)
+                .map((e) => `${accName(e.accountId)} ${formatINR(e.amountPaise, { sign: true })}`).join(" · ")}</span>
             </li>))}
         </ul>)}
       <p className="mt-2 text-xs text-slate-500">Export contains only workspaces you may access. Staff exports contain zero personal rows.</p>
@@ -348,46 +432,45 @@ function History({ state, bizWs, perWs }: { state: OneAppState; bizWs: string; p
 }
 
 function Reconcile({ state, bizWs, perWs, month }: { state: OneAppState; bizWs: string; perWs: string; month: string }) {
-  const check = (ws: string) => {
-    const opening = state.ledger.transactions.filter((t) => t.workspaceId === ws && t.type === "opening")
-      .reduce((s, t) => s + state.ledger.entries.filter((e) => e.transactionId === t.id).reduce((x, e) => x + e.amountPaise, 0), 0);
-    const flows = monthlyFlows(state.ledger, ws, month);
-    const ownerNet = state.ledger.transactions
-      .filter((t) => t.workspaceId === ws && t.type.startsWith("owner_") && t.occurredOn.startsWith(month))
-      .reduce((s, t) => s + state.ledger.entries.filter((e) => e.transactionId === t.id).reduce((x, e) => x + e.amountPaise, 0), 0);
-    const closing = totalBalance(state.ledger, ws) + state.ledger.accounts
-      .filter((a) => a.workspaceId === ws && a.kind === "liability")
-      .reduce((s, a) => s + accountBalance(state.ledger, a.id), 0);
-    return { opening, flows, ownerNet, closing };
-  };
-  const biz = check(bizWs); const per = check(perWs);
+  void month;
+  // All-time identity per workspace (see reconciliationSummary): monthly
+  // flows against an all-time closing balance cannot reconcile.
+  const biz = reconciliationSummary(state.ledger, bizWs);
+  const per = reconciliationSummary(state.ledger, perWs);
   const orphanGroups = state.groups.filter((g) => g.status === "posted"
     && state.ledger.transactions.filter((t) => t.transferGroupId === g.id).length !== 2);
   const rows = [
-    { label: "Business", ...biz }, { label: "Personal", ...per },
+    { label: "Business", r: biz }, { label: "Personal", r: per },
   ];
+  const consolidatedOwnerNet = biz.ownerNetPaise + per.ownerNetPaise;
   return (
     <div className="space-y-4">
       <Card>
-        <h2 className="mb-2 font-semibold">Reconciliation — {month}</h2>
-        <p className="mb-3 text-sm text-slate-500">Identity: opening + external receipts − external outflows ± owner transfers = closing (all-time opening shown; monthly flows for {month}). Consolidated, the owner-transfer term cancels to zero — that cancellation is the elimination check.</p>
+        <h2 className="mb-2 font-semibold">Reconciliation (all-time)</h2>
+        <p className="mb-3 text-sm text-slate-500">Identity per workspace: opening + external receipts − external outflows ± owner transfers − unlinked-debt outstanding = closing net position. Consolidated, the owner-transfer term cancels to zero — that cancellation is the elimination check.</p>
         <div className="overflow-x-auto"><table className="w-full text-sm">
-          <thead><tr className="text-left text-slate-500"><th className="py-1">Workspace</th><th>Opening (all-time)</th><th>External in</th><th>External out</th><th>Owner transfers net</th><th>Closing net position</th></tr></thead>
-          <tbody>{rows.map((r) => (
-            <tr key={r.label} className="border-t border-slate-100 dark:border-slate-800">
-              <td className="py-1 font-medium">{r.label}</td><td>{formatINR(r.opening)}</td>
-              <td>{formatINR(r.flows.incomePaise)}</td><td>{formatINR(r.flows.expensePaise)}</td>
-              <td>{formatINR(r.ownerNet, { sign: true })}</td><td className="font-semibold">{formatINR(r.closing)}</td></tr>))}
+          <thead><tr className="text-left text-slate-500"><th className="py-1">Workspace</th><th>Opening</th><th>External in</th><th>External out</th><th>Owner transfers net</th><th>Unlinked debt</th><th>Closing net position</th><th>Balanced</th></tr></thead>
+          <tbody>{rows.map(({ label, r }) => (
+            <tr key={label} className="border-t border-slate-100 dark:border-slate-800">
+              <td className="py-1 font-medium">{label}</td><td>{formatINR(r.openingPaise)}</td>
+              <td>{formatINR(r.externalInPaise)}</td><td>{formatINR(r.externalOutPaise)}</td>
+              <td>{formatINR(r.ownerNetPaise, { sign: true })}</td><td>{formatINR(r.unlinkedDebtPaise)}</td>
+              <td className="font-semibold">{formatINR(r.closingNetWorthPaise)}</td>
+              <td>{r.balanced ? "✓" : "⚠"}</td></tr>))}
             <tr className="border-t-2 border-slate-300 font-semibold dark:border-slate-700">
-              <td className="py-1">Consolidated</td><td>{formatINR(biz.opening + per.opening)}</td>
-              <td>{formatINR(biz.flows.incomePaise + per.flows.incomePaise)}</td>
-              <td>{formatINR(biz.flows.expensePaise + per.flows.expensePaise)}</td>
-              <td>{formatINR(biz.ownerNet + per.ownerNet, { sign: true })}</td>
-              <td>{formatINR(biz.closing + per.closing)}</td></tr>
+              <td className="py-1">Consolidated</td><td>{formatINR(biz.openingPaise + per.openingPaise)}</td>
+              <td>{formatINR(biz.externalInPaise + per.externalInPaise)}</td>
+              <td>{formatINR(biz.externalOutPaise + per.externalOutPaise)}</td>
+              <td>{formatINR(consolidatedOwnerNet, { sign: true })}</td>
+              <td>{formatINR(biz.unlinkedDebtPaise + per.unlinkedDebtPaise)}</td>
+              <td>{formatINR(biz.closingNetWorthPaise + per.closingNetWorthPaise)}</td>
+              <td>{biz.balanced && per.balanced ? "✓" : "⚠"}</td></tr>
           </tbody></table></div>
-        <p className="mt-2 text-sm">{biz.ownerNet + per.ownerNet === 0
-          ? "✓ Owner transfers eliminate in consolidation for this month."
-          : "⚠ Owner-transfer net is non-zero — check for a half-posted or cross-month transfer."}</p>
+        <p className="mt-2 text-sm">{consolidatedOwnerNet === 0
+          ? "✓ Owner transfers eliminate in consolidation."
+          : "⚠ Owner-transfer net is non-zero — check for a half-posted transfer."}</p>
+        {(!biz.balanced || !per.balanced) && (
+          <p className="mt-1 text-sm text-red-600">⚠ A workspace does not reconcile — investigate before relying on these totals; never auto-fixed.</p>)}
       </Card>
       <Card>
         <h2 className="mb-2 font-semibold">Link integrity</h2>

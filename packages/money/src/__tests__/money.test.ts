@@ -31,3 +31,16 @@ describe("money arithmetic", () => {
     expect(parseCsv(csv)).toEqual([["a", "b,c"], ["'=x", 'q"q']]);
   });
 });
+
+describe("ORB-006 money bounds", () => {
+  it("percentOf rejects fractional amount and unsafe result", async () => {
+    const { percentOf: po, allocateProportional, mulQty, parseRupees: pr } = await import("../index");
+    expect(() => po(101.5, 500)).toThrow();
+    expect(() => po(Number.MAX_SAFE_INTEGER, 20000)).toThrow(/safe integer/);
+    expect(() => mulQty(Number.MAX_SAFE_INTEGER, 2)).toThrow(/safe integer/);
+    expect(() => pr("90071992547409.92")).toThrow(/too large/);
+    expect(allocateProportional(5, [4, 52, 8, 56])).toEqual([0, 2, 0, 3]);
+    expect(allocateProportional(0, [0, 0])).toEqual([0, 0]);
+    expect(() => allocateProportional(10, [5])).toThrow(/exceeds/);
+  });
+});

@@ -4,11 +4,14 @@ import { formatINR, parseRupees, formatPercent, toCsv, parseCsv } from "@orbis/m
 import {
   type LedgerState, type AccountType, accountBalance, dashboardMetrics, categorySpending,
   budgetUtilization, goalProgress, insights, postTransaction, postTransfer, reverseTransaction,
-  createAccountWithOpening, currentMonthIST, todayIST, uid, advanceDate, prevMonth, nextMonth,
-  monthlyFlows,
+  createAccountWithOpening, currentMonthIST, todayIST, uid, prevMonth, nextMonth,
+  monthlyFlows, refundableRemainingPaise, createDebtWithLiability, recordDebtPayment,
+  upsertBudget, createGoal, addGoalContribution, createRecurringItem, markRecurringPaid,
+  migrateLegacyDebts, monthlyEquivalentPaise, parseTransactionImportRow, planTransactionImport,
+  type RecurringFrequency,
 } from "@orbis/personal";
 import { Card, Stat, EmptyState, ProgressBar, BarChart } from "@orbis/ui";
-import { Shell, AuthGate, useLocalState, download, signOut, SUPABASE_MODE } from "@/lib/shell";
+import { Shell, AuthGate, useLocalState, useFormIdempotencyKey, usePromptIdempotencyKeys, download, signOut, SUPABASE_MODE } from "@/lib/shell";
 import { demoSeed, WORKSPACE_ID } from "@/lib/seed";
 import * as db from "@/lib/supabase-data";
 
@@ -57,7 +60,7 @@ function MoneyApp({ user }: { user: { id: string; email: string } }) {
   const metrics = dashboardMetrics(state, ws, month);
   const accounts = state.accounts.filter((a) => a.workspaceId === ws);
   const categories = state.categories.filter((c) => c.workspaceId === ws);
-  const catName = (id: string | null) => categories.find((c) => c.id === id)?.name ?? "—";
+  const catName = (id: string | null) => id === "__uncategorised__" ? "Uncategorised" : categories.find((c) => c.id === id)?.name ?? "—";
   const accName = (id: string) => accounts.find((a) => a.id === id)?.name ?? "Account";
 
   return (
@@ -87,7 +90,7 @@ function MoneyApp({ user }: { user: { id: string; email: string } }) {
       {view === "budgets" && (
         <Budgets state={state} ws={ws} month={month} categories={categories} catName={catName} apply={apply} run={run} />
       )}
-      {view === "goals" && <Goals state={state} ws={ws} apply={apply} run={run} />}
+      {view === "goals" && <Goals state={state} ws={ws} user={user} apply={apply} run={run} />}
       {view === "recurring" && (
         <Recurring state={state} ws={ws} accounts={accounts} categories={categories} user={user} apply={apply} run={run} />
       )}
@@ -186,10 +189,13 @@ function Transactions({ state, ws, month, accounts, categories, catName, accName
   const [detail, setDetail] = useState<string | null>(null);
   const activeAccounts = accounts.filter((a) => !a.archivedAt);
   const cats = categories.filter((c) => !c.archivedAt && c.kind === (type === "income" ? "income" : "expense"));
+  const formKey = useFormIdempotencyKey("idem",
+    JSON.stringify([type, amount, desc, date, accountId, toAccountId, categoryId]));
+  const promptKey = usePromptIdempotencyKeys();
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
-    const key = uid("idem");
+    const key = formKey;
     void run(async () => {
       const amountPaise = parseRupees(amount);
       if (type === "transfer") {
@@ -206,10 +212,12 @@ function Transactions({ state, ws, month, accounts, categories, catName, accName
   const refund = (txnId: string) => {
     const original = state.transactions.find((t) => t.id === txnId); if (!original) return;
     const entry = state.entries.find((e) => e.transactionId === txnId); if (!entry) return;
-    const amt = window.prompt("Refund amount in ₹ (reduces expenses in the refund month):", String(Math.abs(entry.amountPaise) / 100));
+    const remaining = refundableRemainingPaise(state, txnId);
+    if (remaining <= 0) { window.alert("This expense is already fully refunded."); return; }
+    const amt = window.prompt(`Refund amount in ₹ (max ${remaining / 100} remaining; reduces expenses in the refund month):`, String(remaining / 100));
     if (!amt) return;
     void run(async () => {
-      const amountPaise = parseRupees(amt); const key = uid("idem");
+      const amountPaise = parseRupees(amt); const key = promptKey("idem", `refund:${txnId}`, amt);
       if (SUPABASE_MODE) await db.rpcPostTransaction({ workspaceId: ws, type: "refund", accountId: entry.accountId, categoryId: original.categoryId, amountPaise, occurredOn: todayIST(), description: `Refund: ${original.description}`, idempotencyKey: key, refundOfId: txnId });
       else apply(postTransaction(state, { workspaceId: ws, type: "refund", accountId: entry.accountId, categoryId: original.categoryId, amountPaise, occurredOn: todayIST(), description: `Refund: ${original.description}`, refundOfId: txnId, actorId: user.id, idempotencyKey: key }).state);
     }, "Refund recorded.");
@@ -218,7 +226,7 @@ function Transactions({ state, ws, month, accounts, categories, catName, accName
     const reason = window.prompt("Reason for reversal (original stays in history):");
     if (!reason) return;
     void run(async () => {
-      const key = uid("idem");
+      const key = promptKey("idem", `reverse:${txnId}`, reason);
       if (SUPABASE_MODE) await db.rpcReverseTransaction({ workspaceId: ws, transactionId: txnId, reason, idempotencyKey: key });
       else apply(reverseTransaction(state, { workspaceId: ws, transactionId: txnId, occurredOn: todayIST(), reason, actorId: user.id, idempotencyKey: key }).state);
     }, "Reversal posted.");
@@ -309,8 +317,10 @@ function Transactions({ state, ws, month, accounts, categories, catName, accName
 function Accounts({ state, ws, accounts, user, apply, run }: Ctx & { accounts: LedgerState["accounts"]; user: { id: string } }) {
   const [name, setName] = useState(""); const [type, setType] = useState<AccountType>("bank");
   const [opening, setOpening] = useState("0"); const [limit, setLimit] = useState(""); const [dueDay, setDueDay] = useState("");
+  const formKey = useFormIdempotencyKey("idem",
+    JSON.stringify([name, type, opening, limit, dueDay]));
   const submit = (e: React.FormEvent) => {
-    e.preventDefault(); const key = uid("idem");
+    e.preventDefault(); const key = formKey;
     void run(async () => {
       const openingPaise = parseRupees(opening || "0");
       if (SUPABASE_MODE) await db.rpcCreateAccount({ workspaceId: ws, name, type, openingPaise, idempotencyKey: key });
@@ -367,14 +377,12 @@ function Budgets({ state, ws, month, categories, catName, apply, run }: Ctx & {
     void run(async () => {
       const limitPaise = parseRupees(limit);
       if (limitPaise <= 0) throw new Error("Budget limit must be greater than zero");
-      if (SUPABASE_MODE) await db.insertRow("budgets", { workspace_id: ws, category_id: categoryId, month: `${month}-01`, limit_paise: limitPaise });
-      else {
-        const next = JSON.parse(JSON.stringify(state)) as LedgerState;
-        const existing = next.budgets.find((b) => b.workspaceId === ws && b.categoryId === categoryId && b.month === month);
-        if (existing) existing.limitPaise = limitPaise;
-        else next.budgets.push({ id: uid("bud"), workspaceId: ws, categoryId, month, limitPaise });
-        apply(next);
-      }
+      if (SUPABASE_MODE) await db.upsertRow("budgets",
+        { workspace_id: ws, category_id: categoryId, month: `${month}-01`, limit_paise: limitPaise },
+        "workspace_id,category_id,month");
+      else apply(upsertBudget(state, {
+        workspaceId: ws, categoryId, month, limitPaise, actorId: "demo-user",
+      }).state);
       setLimit("");
     }, "Budget saved. No rollover — each month stands alone.");
   };
@@ -408,25 +416,39 @@ function Budgets({ state, ws, month, categories, catName, apply, run }: Ctx & {
   );
 }
 
-function Goals({ state, ws, apply, run }: Ctx) {
+function Goals({ state, ws, user, apply, run }: Ctx & { user: { id: string } }) {
   const [name, setName] = useState(""); const [target, setTarget] = useState(""); const [deadline, setDeadline] = useState("");
   const goals = state.goals.filter((g) => g.workspaceId === ws && !g.archivedAt);
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
     void run(async () => {
-      if (SUPABASE_MODE) await db.insertRow("goals", { workspace_id: ws, name, target_paise: parseRupees(target), deadline: deadline || null });
-      else { const next = JSON.parse(JSON.stringify(state)) as LedgerState;
-        next.goals.push({ id: uid("goal"), workspaceId: ws, name, targetPaise: parseRupees(target), deadline: deadline || null, archivedAt: null }); apply(next); }
+      if (SUPABASE_MODE) {
+        const targetPaise = parseRupees(target);
+        if (targetPaise <= 0) throw new Error("Goal target must be greater than zero");
+        await db.insertRow("goals", { workspace_id: ws, name, target_paise: targetPaise, deadline: deadline || null, target_date: deadline || null });
+      } else apply(createGoal(state, {
+        workspaceId: ws, name, targetPaise: parseRupees(target),
+        deadline: deadline || null, actorId: user.id,
+      }).state);
       setName(""); setTarget("");
     }, "Goal created.");
   };
   const contribute = (goalId: string) => {
-    const amt = window.prompt("Contribution amount in ₹ (earmark only — not counted as an expense):");
+    const amt = window.prompt("Contribution amount in ₹ (earmark only — not counted as an expense; negative withdraws):");
     if (!amt) return;
     void run(async () => {
-      if (SUPABASE_MODE) await db.insertRow("goal_contributions", { goal_id: goalId, amount_paise: parseRupees(amt), occurred_on: todayIST() });
-      else { const next = JSON.parse(JSON.stringify(state)) as LedgerState;
-        next.goalContributions.push({ id: uid("gc"), goalId, amountPaise: parseRupees(amt), occurredOn: todayIST(), note: "" }); apply(next); }
+      const goal = state.goals.find((g) => g.id === goalId);
+      if (goal && goalProgress(state, goal).savedPaise + parseRupees(amt) < 0) {
+        throw new Error("Withdrawal exceeds amount saved toward this goal");
+      }
+      if (SUPABASE_MODE) await db.insertRow("goal_contributions", {
+        workspace_id: ws, goal_id: goalId, amount_paise: parseRupees(amt),
+        occurred_on: todayIST(), created_by: user.id,
+      });
+      else apply(addGoalContribution(state, {
+        workspaceId: ws, goalId, amountPaise: parseRupees(amt),
+        occurredOn: todayIST(), actorId: user.id,
+      }).state);
     }, "Contribution recorded.");
   };
   return (
@@ -461,16 +483,21 @@ function Recurring({ state, ws, accounts, categories, user, apply, run }: Ctx & 
 }) {
   const [name, setName] = useState(""); const [amount, setAmount] = useState("");
   const [kind, setKind] = useState<"bill" | "subscription" | "income">("bill");
-  const [frequency, setFrequency] = useState<"monthly" | "weekly" | "yearly">("monthly");
+  const [frequency, setFrequency] = useState<RecurringFrequency>("monthly");
   const [due, setDue] = useState(todayIST()); const [accountId, setAccountId] = useState(""); const [categoryId, setCategoryId] = useState("");
   const items = state.recurring.filter((r) => r.workspaceId === ws && !r.archivedAt)
     .sort((a, b) => a.nextDueOn.localeCompare(b.nextDueOn));
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
     void run(async () => {
-      if (SUPABASE_MODE) await db.insertRow("recurring_items", { workspace_id: ws, name, kind, amount_paise: parseRupees(amount), category_id: categoryId || null, account_id: accountId || null, frequency, next_due_on: due });
-      else { const next = JSON.parse(JSON.stringify(state)) as LedgerState;
-        next.recurring.push({ id: uid("rec"), workspaceId: ws, name, kind, amountPaise: parseRupees(amount), categoryId: categoryId || null, accountId: accountId || null, frequency, nextDueOn: due, lastPaidOn: null, archivedAt: null }); apply(next); }
+      if (!name.trim()) throw new Error("Recurring item name is required");
+      if (parseRupees(amount) <= 0) throw new Error("Recurring amount must be greater than zero");
+      if (SUPABASE_MODE) await db.insertRow("recurring_items", { workspace_id: ws, name: name.trim(), kind, amount_paise: parseRupees(amount), category_id: categoryId || null, account_id: accountId || null, frequency, next_due_on: due, anchor_day: Number(due.slice(8, 10)) });
+      else apply(createRecurringItem(state, {
+        workspaceId: ws, name, kind, amountPaise: parseRupees(amount),
+        categoryId: categoryId || null, accountId: accountId || null,
+        frequency, nextDueOn: due, actorId: user.id,
+      }).state);
       setName(""); setAmount("");
     }, "Recurring item saved. Reminders are in-app only — no push notifications are claimed.");
   };
@@ -478,18 +505,11 @@ function Recurring({ state, ws, accounts, categories, user, apply, run }: Ctx & 
     const item = items.find((r) => r.id === id); if (!item) return;
     if (!item.accountId) { window.alert("Set an account on this item first (recreate it with an account)."); return; }
     void run(async () => {
-      const key = `recurring:${item.id}:${item.nextDueOn}`; // idempotent per due date
-      const type = item.kind === "income" ? "income" : "expense";
-      if (SUPABASE_MODE) {
-        await db.rpcPostTransaction({ workspaceId: ws, type, accountId: item.accountId!, categoryId: item.categoryId, amountPaise: item.amountPaise, occurredOn: todayIST(), description: item.name, idempotencyKey: key });
-        await db.updateRow("recurring_items", item.id, { last_paid_on: todayIST(), next_due_on: advanceDate(item.nextDueOn, item.frequency) });
-      } else {
-        let next = postTransaction(state, { workspaceId: ws, type, accountId: item.accountId!, categoryId: item.categoryId, amountPaise: item.amountPaise, occurredOn: todayIST(), description: item.name, actorId: user.id, idempotencyKey: key }).state;
-        next = JSON.parse(JSON.stringify(next)) as LedgerState;
-        const r = next.recurring.find((x) => x.id === item.id);
-        if (r) { r.lastPaidOn = todayIST(); r.nextDueOn = advanceDate(item.nextDueOn, item.frequency); }
-        apply(next);
-      }
+      // Atomic in both modes: posting + schedule advance together or not at all.
+      if (SUPABASE_MODE) await db.rpcMarkRecurringPaid({ itemId: item.id, paidOn: todayIST() });
+      else apply(markRecurringPaid(state, {
+        workspaceId: ws, itemId: item.id, paidOn: todayIST(), actorId: user.id,
+      }).state);
     }, "Marked paid and transaction recorded (once per due date).");
   };
   return (
@@ -502,7 +522,7 @@ function Recurring({ state, ws, accounts, categories, user, apply, run }: Ctx & 
               <li key={r.id} className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm">
                 <span><span className="chip mr-2 bg-slate-100 dark:bg-slate-800">{r.kind}</span><strong>{r.name}</strong>
                   <span className={`block text-xs ${overdue ? "font-semibold text-red-600" : "text-slate-500"}`}>Due {r.nextDueOn}{overdue ? " — overdue" : ""} · {r.frequency}{r.lastPaidOn ? ` · last paid ${r.lastPaidOn}` : ""}</span></span>
-                <span className="flex items-center gap-2"><span className="font-semibold">{formatINR(r.amountPaise)}</span>
+                <span className="flex items-center gap-2"><span className="font-semibold">{formatINR(r.amountPaise)}{r.frequency !== "monthly" && <span className="block text-xs font-normal text-slate-500">≈ {formatINR(monthlyEquivalentPaise(r.amountPaise, r.frequency))}/month</span>}</span>
                   <button className="btn-ghost" onClick={() => markPaid(r.id)}>Mark paid</button></span>
               </li>); })}
           </ul>)}
@@ -518,7 +538,7 @@ function Recurring({ state, ws, accounts, categories, user, apply, run }: Ctx & 
             </select></div>
           <div><label htmlFor="rf">Frequency</label>
             <select id="rf" value={frequency} onChange={(e) => setFrequency(e.target.value as typeof frequency)}>
-              <option value="monthly">Monthly</option><option value="weekly">Weekly</option><option value="yearly">Yearly</option>
+              <option value="monthly">Monthly</option><option value="weekly">Weekly</option><option value="quarterly">Quarterly</option><option value="yearly">Yearly</option>
             </select></div>
           <div><label htmlFor="rd">Next due</label><input id="rd" type="date" required value={due} onChange={(e) => setDue(e.target.value)} /></div>
           <div><label htmlFor="racc">Account</label>
@@ -542,16 +562,28 @@ function Debts({ state, ws, accounts, user, apply, run }: Ctx & { accounts: Ledg
   const [name, setName] = useState(""); const [lender, setLender] = useState("");
   const [principal, setPrincipal] = useState(""); const [outstanding, setOutstanding] = useState("");
   const [rate, setRate] = useState(""); const [emi, setEmi] = useState(""); const [dueDay, setDueDay] = useState("5");
+  const [isNewLoan, setIsNewLoan] = useState(false); const [proceedsAccountId, setProceedsAccountId] = useState("");
   const debts = state.debts.filter((d) => d.workspaceId === ws && !d.archivedAt);
+  const legacyDebts = debts.filter((d) => !d.accountId);
+  const assetAccounts = accounts.filter((a) => a.kind === "asset" && !a.archivedAt);
+  const formKey = useFormIdempotencyKey("idem",
+    JSON.stringify([name, lender, principal, outstanding, rate, emi, dueDay, isNewLoan, proceedsAccountId]));
+  const promptKey = usePromptIdempotencyKeys();
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
     void run(async () => {
+      if (rate && (!Number.isFinite(Number(rate)) || Number(rate) < 0)) throw new Error("Interest rate must be a non-negative number");
       const row = { name, lender, principalPaise: parseRupees(principal), outstandingPaise: parseRupees(outstanding), interestRateBps: Math.round(Number(rate || 0) * 100), emiPaise: parseRupees(emi || "0"), dueDay: Number(dueDay) };
-      if (SUPABASE_MODE) await db.insertRow("debts", { workspace_id: ws, name: row.name, lender: row.lender, principal_paise: row.principalPaise, outstanding_paise: row.outstandingPaise, interest_rate_bps: row.interestRateBps, emi_paise: row.emiPaise, due_day: row.dueDay });
-      else { const next = JSON.parse(JSON.stringify(state)) as LedgerState;
-        next.debts.push({ id: uid("debt"), workspaceId: ws, ...row, archivedAt: null }); apply(next); }
+      // Loan proceeds (Decision 05): new borrowing credits the chosen asset
+      // account and the liability equally — neither income nor expense.
+      const proceeds = isNewLoan
+        ? { proceedsAccountId: proceedsAccountId || assetAccounts[0]?.id || null, proceedsPaise: row.outstandingPaise }
+        : { proceedsAccountId: null, proceedsPaise: 0 };
+      if (isNewLoan && !proceeds.proceedsAccountId) throw new Error("Choose the account that received the loan proceeds");
+      if (SUPABASE_MODE) await db.rpcCreateDebt({ workspaceId: ws, ...row, ...proceeds, idempotencyKey: formKey });
+      else apply(createDebtWithLiability(state, { workspaceId: ws, ...row, ...proceeds, openedOn: todayIST(), actorId: user.id, idempotencyKey: formKey }).state);
       setName(""); setPrincipal(""); setOutstanding("");
-    }, "Debt recorded (informational tracking only).");
+    }, "Debt recorded as a liability — net worth now includes it.");
   };
   const repay = (debtId: string) => {
     const debt = debts.find((d) => d.id === debtId); if (!debt) return;
@@ -563,36 +595,49 @@ function Debts({ state, ws, accounts, user, apply, run }: Ctx & { accounts: Ledg
     if (interest === null) return;
     void run(async () => {
       const totalPaise = parseRupees(total); const interestPaise = parseRupees(interest || "0");
-      if (interestPaise > totalPaise) throw new Error("Interest cannot exceed payment");
-      const principalPaise = totalPaise - interestPaise;
-      let next = state;
       const cat = state.categories.find((c) => c.workspaceId === ws && c.name === "Other Expense");
-      if (interestPaise > 0) {
-        if (SUPABASE_MODE) await db.rpcPostTransaction({ workspaceId: ws, type: "expense", accountId: asset.id, categoryId: cat?.id ?? null, amountPaise: interestPaise, occurredOn: todayIST(), description: `Interest: ${debt.name}`, idempotencyKey: uid("idem") });
-        else next = postTransaction(next, { workspaceId: ws, type: "expense", accountId: asset.id, categoryId: cat?.id ?? null, amountPaise: interestPaise, occurredOn: todayIST(), description: `Interest: ${debt.name}`, actorId: user.id, idempotencyKey: uid("idem") }).state;
+      if (SUPABASE_MODE) {
+        await db.rpcRecordDebtPayment({ workspaceId: ws, debtId, fromAccountId: asset.id, totalPaise, interestPaise, categoryId: cat?.id ?? null, occurredOn: todayIST(), idempotencyKey: promptKey("idem", `emi:${debtId}`, `${total}:${interest}`) });
+      } else {
+        apply(recordDebtPayment(state, { workspaceId: ws, debtId, fromAccountId: asset.id, totalPaise, interestPaise, categoryId: cat?.id ?? null, occurredOn: todayIST(), actorId: user.id, idempotencyKey: promptKey("idem", `emi:${debtId}`, `${total}:${interest}`) }).state);
       }
-      if (principalPaise > 0) {
-        // Principal repayment reduces cash and outstanding; recorded as transfer-like
-        // expense-free entry via reversal-safe path: use expense category only for interest.
-        // Here principal is an expense-free balance reduction tracked on the debt record,
-        // with a matching cash outflow recorded as a transfer to a liability placeholder
-        // is avoided — instead we record it transparently in notes via an expense of 0 guard.
-        if (SUPABASE_MODE) await db.updateRow("debts", debtId, { outstanding_paise: Math.max(0, debt.outstandingPaise - principalPaise) });
-        else { next = JSON.parse(JSON.stringify(next)) as LedgerState;
-          const d = next.debts.find((x) => x.id === debtId); if (d) d.outstandingPaise = Math.max(0, d.outstandingPaise - principalPaise); }
-      }
-      if (!SUPABASE_MODE) apply(next);
-    }, "Repayment recorded. Note: principal portion updates outstanding; record the cash outflow as a transfer/expense per your accounting preference — see Reports note.");
+    }, "Repayment recorded: cash out, outstanding reduced by principal, interest expensed.");
   };
+  const migrateLegacy = () => void run(async () => {
+    if (SUPABASE_MODE) throw new Error("Legacy debt migration runs via the migrate_legacy_debts RPC after live verification.");
+    const { state: next, report } = migrateLegacyDebts(state, {
+      workspaceId: ws, actorId: user.id, migratedOn: todayIST(),
+    });
+    // Backup/export first: original records + manual-correction list.
+    download("orbis-legacy-debt-migration-report.json",
+      JSON.stringify({ exportedAt: new Date().toISOString(), ...report }, null, 2),
+      "application/json");
+    apply(next);
+    window.alert(
+      `Migrated ${report.migratedDebtIds.length} legacy debt(s); ` +
+      `${report.manualCorrection.length} need manual correction (see downloaded report). ` +
+      `Net worth unchanged.`);
+  }, "Legacy debts migrated.");
   return (
     <div className="space-y-4">
+      {!SUPABASE_MODE && legacyDebts.length > 0 && (
+        <Card>
+          <h2 className="mb-1 font-semibold">Legacy debts need migration</h2>
+          <p className="mb-3 text-sm text-slate-500">
+            {legacyDebts.length} debt(s) predate linked liability accounts. Migration links each
+            to a loan account with an excluded opening entry — balances and net worth stay
+            exactly the same, originals are preserved, and a backup report downloads first.
+          </p>
+          <button className="btn" onClick={migrateLegacy}>Download backup & migrate legacy debts</button>
+        </Card>
+      )}
       <div className="grid gap-3 sm:grid-cols-2">
         {debts.map((d) => (
           <Card key={d.id}>
             <h3 className="font-semibold">{d.name}</h3>
             <p className="text-sm text-slate-500">{d.lender} · {(d.interestRateBps / 100).toFixed(2)}% p.a. · EMI {formatINR(d.emiPaise)} · due day {d.dueDay}</p>
             <p className="mt-1 text-2xl font-bold text-red-600">{formatINR(d.outstandingPaise)}</p>
-            <p className="text-xs text-slate-500">outstanding of {formatINR(d.principalPaise)} principal. Informational only — not a lender statement.</p>
+            <p className="text-xs text-slate-500">outstanding of {formatINR(d.principalPaise)} principal. Included in net worth. Not a lender statement.</p>
             <button className="btn-ghost mt-3" onClick={() => repay(d.id)}>Record EMI payment</button>
           </Card>))}
         {debts.length === 0 && <EmptyState title="No debts tracked" hint="Loans and EMIs appear here. Credit cards live in Accounts." />}
@@ -607,6 +652,22 @@ function Debts({ state, ws, accounts, user, apply, run }: Ctx & { accounts: Ledg
           <div><label htmlFor="dr">Interest rate % p.a.</label><input id="dr" inputMode="decimal" value={rate} onChange={(e) => setRate(e.target.value)} /></div>
           <div><label htmlFor="de">EMI (₹)</label><input id="de" inputMode="decimal" value={emi} onChange={(e) => setEmi(e.target.value)} /></div>
           <div><label htmlFor="dd">Due day</label><input id="dd" type="number" min={1} max={31} value={dueDay} onChange={(e) => setDueDay(e.target.value)} /></div>
+          <div>
+            <label htmlFor="dnew">Loan type</label>
+            <select id="dnew" value={isNewLoan ? "new" : "existing"} onChange={(e) => setIsNewLoan(e.target.value === "new")}>
+              <option value="existing">Pre-existing debt (already owed)</option>
+              <option value="new">New borrowing — proceeds received now</option>
+            </select>
+          </div>
+          {isNewLoan && (
+            <div><label htmlFor="dproc">Proceeds received into</label>
+              <select id="dproc" value={proceedsAccountId} onChange={(e) => setProceedsAccountId(e.target.value)}>
+                <option value="">Default: {assetAccounts[0]?.name ?? "none"}</option>
+                {assetAccounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+              </select>
+              <p className="mt-1 text-xs text-slate-500">Proceeds must equal the outstanding amount. Cash and liability rise together — not income.</p>
+            </div>
+          )}
           <div className="flex items-end"><button className="btn w-full justify-center">Save debt</button></div>
         </form>
       </Card>
@@ -680,39 +741,82 @@ function ImportExport({ state, ws, accounts, categories, user, apply, run, catNa
     }
     download("orbis-money-transactions.csv", toCsv(out), "text/csv");
   };
-  const exportJson = () => download("orbis-money-export.json", JSON.stringify({ exportedAt: new Date().toISOString(), workspaceId: ws, state }, null, 2), "application/json");
+  const exportJson = () => {
+    // Scope the dump to this workspace only — never export other workspaces
+    // that happen to share the in-memory ledger.
+    const txnIds = new Set(state.transactions.filter((t) => t.workspaceId === ws).map((t) => t.id));
+    const goalIds = new Set(state.goals.filter((g) => g.workspaceId === ws).map((g) => g.id));
+    const scoped: LedgerState = {
+      accounts: state.accounts.filter((a) => a.workspaceId === ws),
+      categories: state.categories.filter((c) => c.workspaceId === ws),
+      transactions: state.transactions.filter((t) => t.workspaceId === ws),
+      entries: state.entries.filter((e) => txnIds.has(e.transactionId)),
+      budgets: state.budgets.filter((b) => b.workspaceId === ws),
+      goals: state.goals.filter((g) => g.workspaceId === ws),
+      goalContributions: state.goalContributions.filter((c) => goalIds.has(c.goalId)),
+      recurring: state.recurring.filter((r) => r.workspaceId === ws),
+      debts: state.debts.filter((d) => d.workspaceId === ws),
+      audit: state.audit.filter((a) => a.workspaceId === ws),
+      idempotencyRecords: (state.idempotencyRecords ?? []).filter((r) => r.workspaceId === ws),
+      workspaces: (state.workspaces ?? []).filter((w) => w.id === ws),
+    };
+    download("orbis-money-export.json", JSON.stringify({ exportedAt: new Date().toISOString(), workspaceId: ws, state: scoped }, null, 2), "application/json");
+  };
   const onFile = async (f: File) => {
-    const text = await f.text();
-    const parsed = parseCsv(text);
-    setRows(parsed); setErrors([]);
+    try {
+      const text = await f.text();
+      setRows(parseCsv(text)); setErrors([]);
+    } catch (e) {
+      setRows([]);
+      setErrors([e instanceof Error ? e.message : "Could not parse CSV file"]);
+    }
   };
   // Expected columns (header row optional): date,type,description,category,amount_rupees
   const doImport = () => void run(async () => {
     if (!importAccount) throw new Error("Choose the account these rows belong to");
     const errs: string[] = []; let next = state; let imported = 0; let duplicates = 0;
     const dataRows = rows.filter((r) => !/^date$/i.test(r[0]?.trim() ?? ""));
+    // Parse every row first, then plan occurrence-aware against the keys
+    // already posted (ORB-010): identical rows in one file all import the
+    // first time, a re-import skips them as duplicates, and legacy
+    // pre-007A keys count as already imported. Planning up front gives
+    // Supabase mode real duplicate counting too (duplicates are skipped
+    // without an RPC instead of silently counted as imported).
+    const parsed: { rowNo: number; row: ReturnType<typeof parseTransactionImportRow>; rawDescription?: string }[] = [];
     for (let i = 0; i < dataRows.length; i++) {
-      const [date, type, description, category, amount] = dataRows[i].map((c) => c.trim());
       try {
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error("date must be YYYY-MM-DD");
-        if (type !== "income" && type !== "expense") throw new Error("type must be income or expense");
-        const amountPaise = Math.abs(parseRupees(amount));
-        const cat = categories.find((c) => c.name.toLowerCase() === category.toLowerCase() && c.kind === type);
-        const key = `import:${date}:${type}:${description}:${amountPaise}`;
-        const before = next.transactions.length;
+        parsed.push({ rowNo: i + 1, row: parseTransactionImportRow(dataRows[i]), rawDescription: dataRows[i][2] });
+      } catch (e) { errs.push(`Row ${i + 1}: ${e instanceof Error ? e.message : "invalid"}`); }
+    }
+    const plan = planTransactionImport(
+      state.transactions.filter((t) => t.workspaceId === ws).map((t) => t.idempotencyKey),
+      importAccount,
+      parsed.map((p) => ({ ...p.row, rawDescription: p.rawDescription })),
+    );
+    for (let i = 0; i < parsed.length; i++) {
+      const { date, type, description, category, amountPaise } = parsed[i].row;
+      const entry = plan[i];
+      if (entry.duplicate || !entry.key) { duplicates++; continue; }
+      try {
+        const cat = categories.find((c) => !c.archivedAt && c.name.toLowerCase() === category.toLowerCase() && c.kind === type);
         if (SUPABASE_MODE) {
-          await db.rpcPostTransaction({ workspaceId: ws, type, accountId: importAccount, categoryId: cat?.id ?? null, amountPaise, occurredOn: date, description: description || "Imported", idempotencyKey: key });
+          await db.rpcPostTransaction({ workspaceId: ws, type, accountId: importAccount, categoryId: cat?.id ?? null, amountPaise, occurredOn: date, description, idempotencyKey: entry.key });
           imported++;
         } else {
-          const r = postTransaction(next, { workspaceId: ws, type, accountId: importAccount, categoryId: cat?.id ?? null, amountPaise, occurredOn: date, description: description || "Imported", actorId: user.id, idempotencyKey: key });
+          const before = next.transactions.length;
+          const r = postTransaction(next, { workspaceId: ws, type, accountId: importAccount, categoryId: cat?.id ?? null, amountPaise, occurredOn: date, description, actorId: user.id, idempotencyKey: entry.key });
           next = r.state;
           if (r.duplicate || next.transactions.length === before) duplicates++; else imported++;
         }
-      } catch (e) { errs.push(`Row ${i + 1}: ${e instanceof Error ? e.message : "invalid"}`); }
+      } catch (e) { errs.push(`Row ${parsed[i].rowNo}: ${e instanceof Error ? e.message : "invalid"}`); }
     }
     if (!SUPABASE_MODE) apply(next);
     setErrors(errs);
-    if (errs.length && imported === 0) throw new Error(`Import failed: ${errs[0]}`);
+    // A re-import that only finds duplicates (plus any invalid rows) is a
+    // completed import with a summary, not a failure — throwing here would
+    // suppress the summary alert. Only a file where nothing imported and
+    // nothing was recognised as a duplicate is a hard failure.
+    if (errs.length && imported === 0 && duplicates === 0) throw new Error(`Import failed: ${errs[0]}`);
     window.alert(`Imported ${imported} row(s)${duplicates ? `, skipped ${duplicates} duplicate(s)` : ""}${errs.length ? `, ${errs.length} error(s) listed below` : ""}.`);
   });
   return (
@@ -725,7 +829,7 @@ function ImportExport({ state, ws, accounts, categories, user, apply, run, catNa
       </Card>
       <Card>
         <h2 className="mb-2 font-semibold">Import CSV</h2>
-        <p className="mb-3 text-sm text-slate-500">Columns: <code>date,type,description,category,amount_rupees</code> — date as YYYY-MM-DD, type income/expense. Duplicates (same date/type/description/amount) are detected by idempotency key and skipped.</p>
+        <p className="mb-3 text-sm text-slate-500">Columns: <code>date,type,description,category,amount_rupees</code> — date as YYYY-MM-DD, type income/expense. Duplicates already imported (including older imports) are detected and skipped; identical rows within one file each import once.</p>
         <div className="grid gap-3 sm:grid-cols-2">
           <div><label htmlFor="imp-acc">Import into account</label>
             <select id="imp-acc" value={importAccount} onChange={(e) => setImportAccount(e.target.value)}>

@@ -9,13 +9,13 @@
  * excluded from income/expense. Corrections are reversal-only. Idempotency keys
  * make duplicate submissions post once.
  */
-import { assertPaise, percentRatio, type Paise } from "@orbis/money";
+import { assertPaise, percentRatio, add, parseRupees, type Paise } from "@orbis/money";
 
-export type AccountType = "cash" | "bank" | "wallet" | "savings" | "credit_card";
+export type AccountType = "cash" | "bank" | "wallet" | "savings" | "credit_card" | "loan";
 export type TxnType =
   | "opening" | "income" | "expense" | "transfer" | "refund" | "reversal"
   | "owner_draw_out" | "owner_draw_in" | "owner_contribution_out" | "owner_contribution_in"
-  | "sale" | "business_expense";
+  | "sale" | "business_expense" | "debt_payment" | "sale_refund" | "supplier_payment";
 
 export interface FinancialAccount {
   id: string; workspaceId: string; name: string; type: AccountType;
@@ -29,45 +29,163 @@ export interface Transaction {
   description: string; notes: string; status: "posted" | "reversed";
   reversalOfId: string | null; refundOfId: string | null; transferGroupId: string | null;
   idempotencyKey: string; createdBy: string; createdAt: string;
+  /** Canonical payload fingerprint for idempotency (ORB-005); optional for legacy rows. */
+  payloadHash?: string;
+  /** Debt payment split (ORB-001): interest is the only expense portion. */
+  debtId?: string | null; principalPaise?: Paise; interestPaise?: Paise;
 }
 export interface Entry { id: string; transactionId: string; accountId: string; amountPaise: Paise; }
 export interface Budget { id: string; workspaceId: string; categoryId: string; month: string; limitPaise: Paise; }
 export interface Goal { id: string; workspaceId: string; name: string; targetPaise: Paise; deadline: string | null; archivedAt: string | null; }
-export interface GoalContribution { id: string; goalId: string; amountPaise: Paise; occurredOn: string; note: string; }
+export interface GoalContribution { id: string; goalId: string; workspaceId?: string; amountPaise: Paise; occurredOn: string; note: string; }
+/** Workspace registry (Decision 06): archived workspaces reject all writes.
+ * Optional for legacy demo state; unknown workspaces stay writable for
+ * backward compatibility, known-archived ones never do. */
+export interface WorkspaceInfo {
+  id: string; type: "personal" | "business"; name: string;
+  timezone: string; archivedAt: string | null;
+}
+export type RecurringFrequency = "weekly" | "monthly" | "quarterly" | "yearly";
+export const RECURRING_FREQUENCIES: RecurringFrequency[] = ["weekly", "monthly", "quarterly", "yearly"];
+export function assertRecurringFrequency(frequency: string): RecurringFrequency {
+  if (!RECURRING_FREQUENCIES.includes(frequency as RecurringFrequency)) {
+    throw new Error(`Invalid recurring frequency: ${frequency}`);
+  }
+  return frequency as RecurringFrequency;
+}
 export interface RecurringItem {
   id: string; workspaceId: string; name: string; kind: "bill" | "subscription" | "income";
   amountPaise: Paise; categoryId: string | null; accountId: string | null;
-  frequency: "monthly" | "weekly" | "yearly"; nextDueOn: string; lastPaidOn: string | null; archivedAt: string | null;
+  frequency: RecurringFrequency; nextDueOn: string; lastPaidOn: string | null; archivedAt: string | null;
+  /** Intended day-of-month (ORB-009). Optional for legacy items: when absent,
+   * the day of nextDueOn is the anchor. Preserved across clamped months so
+   * 31 Jan -> 28 Feb -> 31 Mar instead of drifting to the 28th forever. */
+  anchorDay?: number;
 }
 export interface Debt {
   id: string; workspaceId: string; name: string; lender: string;
+  /** Linked liability account (ORB-001). Legacy debts without one are subtracted in netWorth. */
+  accountId?: string | null;
   principalPaise: Paise; outstandingPaise: Paise; interestRateBps: number;
   emiPaise: Paise; dueDay: number; archivedAt: string | null;
 }
 export interface AuditRecord { id: string; workspaceId: string; actorId: string; action: string; entityType: string; entityId: string; detail: string; createdAt: string; }
 
+export interface IdempotencyRecord {
+  workspaceId: string; key: string; operation: string; payloadHash: string; resultId: string;
+}
 export interface LedgerState {
   accounts: FinancialAccount[]; categories: Category[]; transactions: Transaction[];
   entries: Entry[]; budgets: Budget[]; goals: Goal[]; goalContributions: GoalContribution[];
   recurring: RecurringItem[]; debts: Debt[]; audit: AuditRecord[];
+  /** Covers operations with no transaction row (e.g. zero-opening account) — ORB-005. */
+  idempotencyRecords?: IdempotencyRecord[];
+  workspaces?: WorkspaceInfo[];
 }
 export const emptyLedger = (): LedgerState => ({
   accounts: [], categories: [], transactions: [], entries: [], budgets: [],
-  goals: [], goalContributions: [], recurring: [], debts: [], audit: [],
+  goals: [], goalContributions: [], recurring: [], debts: [], audit: [], idempotencyRecords: [], workspaces: [],
 });
 
 let counter = 0;
 export const uid = (prefix = "id"): string =>
   `${prefix}_${Date.now().toString(36)}${(counter++).toString(36)}${Math.random().toString(36).slice(2, 8)}`;
-export const todayIST = (): string =>
-  new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
+/** Default business timezone (Decision 06.9); configurable per workspace. */
+export const DEFAULT_TIMEZONE = "Asia/Kolkata";
+export function assertTimezone(timezone: string): string {
+  try { new Intl.DateTimeFormat("en-CA", { timeZone: timezone }); }
+  catch { throw new Error(`Invalid timezone: ${timezone}`); }
+  return timezone;
+}
+/** Business date (YYYY-MM-DD) of an instant in the given timezone. */
+export function dateInTimezone(timezone: string = DEFAULT_TIMEZONE, at: Date = new Date()): string {
+  assertTimezone(timezone);
+  // formatToParts: en-CA ordering/separators vary by runtime, YYYY-MM-DD must not.
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit",
+  }).formatToParts(at);
+  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+  return `${get("year")}-${get("month")}-${get("day")}`;
+}
+export const todayInTimezone = dateInTimezone;
+export const todayIST = (): string => dateInTimezone(DEFAULT_TIMEZONE);
 export const monthOf = (date: string): string => date.slice(0, 7);
-export const currentMonthIST = (): string => monthOf(todayIST());
+export const currentMonthInTimezone = (timezone: string = DEFAULT_TIMEZONE): string =>
+  monthOf(dateInTimezone(timezone));
+export const currentMonthIST = (): string => currentMonthInTimezone(DEFAULT_TIMEZONE);
+/** Last `count` business dates ending today in `timezone`, oldest first. */
+export function lastBusinessDates(count: number, timezone: string = DEFAULT_TIMEZONE, at: Date = new Date()): string[] {
+  if (!Number.isSafeInteger(count) || count <= 0) throw new Error("count must be a positive integer");
+  // Calendar arithmetic on the timezone-local date: subtracting fixed 24h
+  // spans duplicates/skips a date across DST transitions, splitting or
+  // merging daily report buckets.
+  const [y, m, d] = dateInTimezone(timezone, at).split("-").map(Number);
+  const out: string[] = [];
+  for (let i = count - 1; i >= 0; i--) {
+    out.push(new Date(Date.UTC(y, m - 1, d - i)).toISOString().slice(0, 10));
+  }
+  return out;
+}
+export function assertValidDate(date: string, label = "date"): string {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error(`${label} must be YYYY-MM-DD`);
+  const d = new Date(date + "T00:00:00Z");
+  if (Number.isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== date) {
+    throw new Error(`${label} is not a real calendar date: ${date}`);
+  }
+  return date;
+}
+export function assertValidMonth(month: string): string {
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw new Error("month must be YYYY-MM");
+  return month;
+}
+function assertDueDay(dueDay: number | undefined): void {
+  if (dueDay !== undefined && (!Number.isSafeInteger(dueDay) || dueDay < 1 || dueDay > 31)) {
+    throw new Error("dueDay must be an integer between 1 and 31");
+  }
+}
 
 function audit(state: LedgerState, workspaceId: string, actorId: string, action: string, entityType: string, entityId: string, detail: string) {
   state.audit.push({ id: uid("aud"), workspaceId, actorId, action, entityType, entityId, detail, createdAt: new Date().toISOString() });
 }
 function clone(state: LedgerState): LedgerState { return JSON.parse(JSON.stringify(state)) as LedgerState; }
+
+/** Reject writes to a known-archived workspace (Decision 06.1). */
+export function assertWorkspaceWritable(state: LedgerState, workspaceId: string): void {
+  const ws = (state.workspaces ?? []).find((w) => w.id === workspaceId);
+  if (ws?.archivedAt) throw new Error("Workspace is archived and read-only");
+}
+export function workspaceTimezone(state: LedgerState, workspaceId: string): string {
+  return (state.workspaces ?? []).find((w) => w.id === workspaceId)?.timezone ?? DEFAULT_TIMEZONE;
+}
+/**
+ * Idempotent workspace creation (Decision 06.4): same key + same payload
+ * replays the original workspace; same key + different payload throws.
+ * The key is scoped to the actor, mirroring the SQL registry.
+ */
+export function createWorkspace(
+  state: LedgerState,
+  input: { type: "personal" | "business"; name: string; timezone?: string; actorId: string; idempotencyKey: string },
+): { state: LedgerState; workspace: WorkspaceInfo; duplicate: boolean } {
+  const timezone = assertTimezone(input.timezone ?? DEFAULT_TIMEZONE);
+  const name = input.name.trim();
+  if (!name) throw new Error("Workspace name is required");
+  if (input.type !== "personal" && input.type !== "business") throw new Error("Invalid workspace type");
+  const fingerprint = payloadFingerprint("create_workspace", { type: input.type, name, timezone, actorId: input.actorId });
+  const rec = (state.idempotencyRecords ?? []).find(
+    (r) => r.key === input.idempotencyKey && r.operation === "create_workspace");
+  if (rec) {
+    if (rec.payloadHash !== fingerprint) throw new Error("Idempotency key reused with a different payload");
+    const workspace = (state.workspaces ?? []).find((w) => w.id === rec.resultId);
+    if (workspace) return { state, workspace, duplicate: true };
+    throw new Error("Idempotency record without workspace — data integrity error");
+  }
+  const next = clone(state);
+  const workspace: WorkspaceInfo = { id: uid("ws"), type: input.type, name, timezone, archivedAt: null };
+  next.workspaces = [...(next.workspaces ?? []), workspace];
+  recordIdempotency(next, workspace.id, input.idempotencyKey, fingerprint, workspace.id);
+  audit(next, workspace.id, input.actorId, "workspace.created", "workspace", workspace.id, name);
+  return { state: next, workspace, duplicate: false };
+}
 
 export interface PostResult { state: LedgerState; transaction: Transaction; duplicate: boolean; }
 
@@ -75,22 +193,153 @@ function findByIdempotency(state: LedgerState, workspaceId: string, key: string)
   return state.transactions.find((t) => t.workspaceId === workspaceId && t.idempotencyKey === key);
 }
 
+/** Deterministic canonical fingerprint of an operation payload (ORB-005). */
+export function payloadFingerprint(operation: string, payload: Record<string, unknown>): string {
+  const canon = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(canon);
+    if (v && typeof v === "object") {
+      return Object.fromEntries(Object.entries(v as Record<string, unknown>)
+        .filter(([, x]) => x !== undefined).sort(([a], [b]) => a.localeCompare(b))
+        .map(([k, x]) => [k, canon(x)]));
+    }
+    return v;
+  };
+  return `${operation}:${JSON.stringify(canon(payload))}`;
+}
+
+/**
+ * Idempotency gate (ORB-005): same key + same payload = replay; same key +
+ * different payload/operation = hard error, never a silent unrelated result.
+ * Returns the prior transaction when this is an exact replay, else null.
+ */
+function checkIdempotency(state: LedgerState, workspaceId: string, key: string, fingerprint: string): Transaction | null {
+  const rec = (state.idempotencyRecords ?? []).find((r) => r.workspaceId === workspaceId && r.key === key);
+  if (rec) {
+    if (rec.payloadHash !== fingerprint) throw new Error("Idempotency key reused with a different payload");
+    return state.transactions.find((t) => t.id === rec.resultId) ?? null;
+  }
+  const dup = findByIdempotency(state, workspaceId, key);
+  if (dup) {
+    // Decision 06.6: legacy rows without a fingerprint are verified against a
+    // reconstructed fingerprint; unverifiable legacy keys fail closed rather
+    // than silently replaying an unrelated result.
+    const recorded = dup.payloadHash ?? reconstructFingerprint(state, dup);
+    if (!recorded) {
+      throw new Error("Legacy idempotency key cannot be verified — manual review required before replay");
+    }
+    if (recorded !== fingerprint) {
+      throw new Error("Idempotency key reused with a different payload");
+    }
+    return dup;
+  }
+  return null;
+}
+function recordIdempotency(state: LedgerState, workspaceId: string, key: string, fingerprint: string, resultId: string) {
+  state.idempotencyRecords = state.idempotencyRecords ?? [];
+  state.idempotencyRecords.push({ workspaceId, key, operation: fingerprint.split(":")[0], payloadHash: fingerprint, resultId });
+}
+
+/**
+ * Reconstruct the canonical fingerprint of a legacy transaction from its
+ * stored fields + entries (Decision 06.6). Returns null when the original
+ * payload cannot be determined exactly (opening/sale/owner types, missing
+ * entries) — those keys must fail closed, never guess.
+ */
+export function reconstructFingerprint(state: LedgerState, txn: Transaction): string | null {
+  const entries = state.entries.filter((e) => e.transactionId === txn.id);
+  if (txn.type === "income" || txn.type === "expense" || txn.type === "refund") {
+    if (entries.length !== 1) return null;
+    return payloadFingerprint("post_transaction", {
+      workspaceId: txn.workspaceId, type: txn.type, accountId: entries[0].accountId,
+      categoryId: txn.categoryId, amountPaise: Math.abs(entries[0].amountPaise),
+      occurredOn: txn.occurredOn, description: txn.description.trim(),
+      notes: txn.notes || undefined, refundOfId: txn.refundOfId ?? undefined,
+      actorId: txn.createdBy,
+    });
+  }
+  if (txn.type === "transfer" && entries.length === 2) {
+    const from = entries.find((e) => e.amountPaise < 0);
+    const to = entries.find((e) => e.amountPaise > 0);
+    if (!from || !to) return null;
+    return payloadFingerprint("post_transfer", {
+      workspaceId: txn.workspaceId, fromAccountId: from.accountId, toAccountId: to.accountId,
+      amountPaise: to.amountPaise, occurredOn: txn.occurredOn,
+      description: txn.description.trim(), actorId: txn.createdBy,
+    });
+  }
+  if (txn.type === "reversal" && txn.reversalOfId) {
+    return payloadFingerprint("reverse_transaction", {
+      workspaceId: txn.workspaceId, transactionId: txn.reversalOfId,
+      occurredOn: txn.occurredOn, reason: txn.notes, actorId: txn.createdBy,
+    });
+  }
+  if (txn.type === "debt_payment" && txn.debtId && txn.interestPaise !== undefined) {
+    const from = entries.find((e) => e.amountPaise < 0);
+    if (!from) return null;
+    return payloadFingerprint("debt_payment", {
+      workspaceId: txn.workspaceId, debtId: txn.debtId, fromAccountId: from.accountId,
+      totalPaise: -from.amountPaise, interestPaise: txn.interestPaise,
+      categoryId: txn.categoryId, occurredOn: txn.occurredOn, actorId: txn.createdBy,
+    });
+  }
+  return null;
+}
+
+/**
+ * Backfill fingerprints onto legacy transactions where exactly
+ * reconstructable (Decision 06.6). Idempotent; originals otherwise untouched.
+ * Returns the ids that still need manual review.
+ */
+export function backfillLegacyFingerprints(
+  state: LedgerState, actorId = "system",
+): { state: LedgerState; backfilled: string[]; manualReview: string[] } {
+  const next = clone(state);
+  const backfilled: string[] = []; const manualReview: string[] = [];
+  for (const txn of next.transactions) {
+    if (txn.payloadHash) continue;
+    const fp = reconstructFingerprint(next, txn);
+    if (fp) { txn.payloadHash = fp; backfilled.push(txn.id); }
+    else manualReview.push(txn.id);
+  }
+  if (backfilled.length) {
+    audit(next, next.transactions[0]?.workspaceId ?? "", actorId,
+      "idempotency.backfill", "transaction", backfilled[0],
+      `${backfilled.length} legacy fingerprint(s) backfilled; ${manualReview.length} need manual review`);
+  }
+  return { state: next, backfilled, manualReview };
+}
+
 /** Create an account plus its excluded opening entry, atomically (one state transition). */
 export function createAccountWithOpening(
   state: LedgerState,
   input: { workspaceId: string; name: string; type: AccountType; openingPaise: Paise; openingOn: string; actorId: string; idempotencyKey: string; creditLimitPaise?: Paise; dueDay?: number },
 ): { state: LedgerState; account: FinancialAccount; duplicate: boolean } {
-  const existing = findByIdempotency(state, input.workspaceId, input.idempotencyKey);
+  const fingerprint = payloadFingerprint("create_account", { ...input, idempotencyKey: undefined, name: input.name.trim() });
+  const rec = (state.idempotencyRecords ?? []).find((r) => r.workspaceId === input.workspaceId && r.key === input.idempotencyKey);
+  if (rec) {
+    if (rec.payloadHash !== fingerprint) throw new Error("Idempotency key reused with a different payload");
+    const account = state.accounts.find((a) => a.id === rec.resultId);
+    if (account) return { state, account, duplicate: true };
+  }
+  const existing = checkIdempotency(state, input.workspaceId, input.idempotencyKey, fingerprint);
   if (existing) {
     const entry = state.entries.find((e) => e.transactionId === existing.id);
     const account = state.accounts.find((a) => a.id === entry?.accountId);
     if (account) return { state, account, duplicate: true };
+    throw new Error("Idempotency key reused with a different payload");
   }
+  assertWorkspaceWritable(state, input.workspaceId);
   assertPaise(input.openingPaise, "opening balance");
+  assertValidDate(input.openingOn, "opening date");
+  assertDueDay(input.dueDay);
+  if (input.creditLimitPaise !== undefined) {
+    assertPaise(input.creditLimitPaise, "credit limit");
+    if (input.creditLimitPaise < 0) throw new Error("Credit limit cannot be negative");
+  }
   const next = clone(state);
   const account: FinancialAccount = {
     id: uid("acc"), workspaceId: input.workspaceId, name: input.name.trim(),
-    type: input.type, kind: input.type === "credit_card" ? "liability" : "asset",
+    type: input.type, kind: input.type === "credit_card" || input.type === "loan" ? "liability" : "asset",
     currency: "INR", archivedAt: null,
     creditLimitPaise: input.creditLimitPaise, dueDay: input.dueDay,
   };
@@ -104,10 +353,12 @@ export function createAccountWithOpening(
       occurredOn: input.openingOn, description: `Opening balance — ${account.name}`, notes: "",
       status: "posted", reversalOfId: null, refundOfId: null, transferGroupId: null,
       idempotencyKey: input.idempotencyKey, createdBy: input.actorId, createdAt: new Date().toISOString(),
+      payloadHash: fingerprint,
     };
     next.transactions.push(txn);
     next.entries.push({ id: uid("ent"), transactionId: txn.id, accountId: account.id, amountPaise: signed });
   }
+  recordIdempotency(next, input.workspaceId, input.idempotencyKey, fingerprint, account.id);
   audit(next, input.workspaceId, input.actorId, "account.create", "account", account.id, account.name);
   return { state: next, account, duplicate: false };
 }
@@ -118,10 +369,26 @@ export interface PostInput {
   occurredOn: string; description: string; notes?: string;
   refundOfId?: string | null; actorId: string; idempotencyKey: string;
 }
+/** Remaining refundable amount for an expense: original minus posted refunds (ORB-003). */
+export function refundableRemainingPaise(state: LedgerState, expenseId: string): Paise {
+  const original = state.transactions.find((t) => t.id === expenseId);
+  if (!original) throw new Error("Original expense not found");
+  const originalPaise = -state.entries.filter((e) => e.transactionId === expenseId)
+    .reduce((s, e) => s + e.amountPaise, 0);
+  const refunded = state.transactions
+    .filter((t) => t.type === "refund" && t.refundOfId === expenseId && t.status === "posted")
+    .reduce((s, t) => s + state.entries.filter((e) => e.transactionId === t.id)
+      .reduce((x, e) => x + e.amountPaise, 0), 0);
+  return Math.max(0, originalPaise - refunded);
+}
+
 export function postTransaction(state: LedgerState, input: PostInput): PostResult {
-  const dup = findByIdempotency(state, input.workspaceId, input.idempotencyKey);
+  const fingerprint = payloadFingerprint("post_transaction", { ...input, idempotencyKey: undefined, description: input.description.trim() });
+  const dup = checkIdempotency(state, input.workspaceId, input.idempotencyKey, fingerprint);
   if (dup) return { state, transaction: dup, duplicate: true };
+  assertWorkspaceWritable(state, input.workspaceId);
   assertPaise(input.amountPaise);
+  assertValidDate(input.occurredOn);
   if (input.amountPaise <= 0) throw new Error("Amount must be greater than zero");
   const account = state.accounts.find((a) => a.id === input.accountId && a.workspaceId === input.workspaceId);
   if (!account) throw new Error("Account not found in this workspace");
@@ -131,8 +398,32 @@ export function postTransaction(state: LedgerState, input: PostInput): PostResul
     if (!cat) throw new Error("Category not found in this workspace");
     const expected = input.type === "income" ? "income" : "expense";
     if (cat.kind !== expected) throw new Error(`Category kind must be ${expected}`);
+    // Archived categories reject new postings; a refund into the original
+    // expense's (since-archived) category stays allowed — checked below.
+    if (cat.archivedAt && input.type !== "refund") throw new Error("Category is archived");
   }
-  if (input.type === "refund" && !input.refundOfId) throw new Error("Refund must link to the original expense");
+  // ORB-003: refund eligibility + cumulative cap.
+  if (input.type !== "refund" && input.refundOfId) throw new Error("Only refunds may link to an original expense");
+  if (input.type === "refund") {
+    if (!input.refundOfId) throw new Error("Refund must link to the original expense");
+    const original = state.transactions.find((t) => t.id === input.refundOfId);
+    if (!original) throw new Error("Original expense not found");
+    if (original.workspaceId !== input.workspaceId) throw new Error("Original expense is in another workspace");
+    if (original.type !== "expense" && original.type !== "business_expense") throw new Error("Refunds must link to an expense");
+    if (original.status !== "posted") throw new Error("Original expense is not posted (reversed expenses cannot be refunded)");
+    if (input.occurredOn < original.occurredOn) throw new Error("Refund date cannot be before the original expense date");
+    if (input.categoryId && original.categoryId && input.categoryId !== original.categoryId) {
+      throw new Error("Refund category must match the original expense category");
+    }
+    if (input.categoryId && input.categoryId !== original.categoryId) {
+      const cat = state.categories.find((c) => c.id === input.categoryId);
+      if (cat?.archivedAt) throw new Error("Category is archived");
+    }
+    const remaining = refundableRemainingPaise(state, original.id);
+    if (input.amountPaise > remaining) {
+      throw new Error(`Refund exceeds refundable amount remaining (${remaining} paise)`);
+    }
+  }
   const next = clone(state);
   const txn: Transaction = {
     id: uid("txn"), workspaceId: input.workspaceId, type: input.type,
@@ -140,13 +431,14 @@ export function postTransaction(state: LedgerState, input: PostInput): PostResul
     description: input.description.trim() || input.type, notes: input.notes ?? "",
     status: "posted", reversalOfId: null, refundOfId: input.refundOfId ?? null,
     transferGroupId: null, idempotencyKey: input.idempotencyKey,
-    createdBy: input.actorId, createdAt: new Date().toISOString(),
+    createdBy: input.actorId, createdAt: new Date().toISOString(), payloadHash: fingerprint,
   };
   // Expense on asset: balance down. Expense on credit card: owed up (more negative).
   // Income/refund: balance up (on a card, a refund reduces amount owed).
   const signed = input.type === "expense" ? -input.amountPaise : input.amountPaise;
   next.transactions.push(txn);
   next.entries.push({ id: uid("ent"), transactionId: txn.id, accountId: input.accountId, amountPaise: signed });
+  recordIdempotency(next, input.workspaceId, input.idempotencyKey, fingerprint, txn.id);
   audit(next, input.workspaceId, input.actorId, `transaction.${input.type}`, "transaction", txn.id, txn.description);
   return { state: next, transaction: txn, duplicate: false };
 }
@@ -155,9 +447,12 @@ export function postTransfer(
   state: LedgerState,
   input: { workspaceId: string; fromAccountId: string; toAccountId: string; amountPaise: Paise; occurredOn: string; description: string; actorId: string; idempotencyKey: string },
 ): PostResult {
-  const dup = findByIdempotency(state, input.workspaceId, input.idempotencyKey);
+  const fingerprint = payloadFingerprint("post_transfer", { ...input, idempotencyKey: undefined, description: input.description.trim() });
+  const dup = checkIdempotency(state, input.workspaceId, input.idempotencyKey, fingerprint);
   if (dup) return { state, transaction: dup, duplicate: true };
+  assertWorkspaceWritable(state, input.workspaceId);
   assertPaise(input.amountPaise);
+  assertValidDate(input.occurredOn);
   if (input.amountPaise <= 0) throw new Error("Transfer amount must be greater than zero");
   if (input.fromAccountId === input.toAccountId) throw new Error("Choose two different accounts");
   for (const id of [input.fromAccountId, input.toAccountId]) {
@@ -172,8 +467,10 @@ export function postTransfer(
     notes: "Recorded movement between your accounts — this does not move bank funds.",
     status: "posted", reversalOfId: null, refundOfId: null, transferGroupId: null,
     idempotencyKey: input.idempotencyKey, createdBy: input.actorId, createdAt: new Date().toISOString(),
+    payloadHash: fingerprint,
   };
   next.transactions.push(txn);
+  recordIdempotency(next, input.workspaceId, input.idempotencyKey, fingerprint, txn.id);
   next.entries.push(
     { id: uid("ent"), transactionId: txn.id, accountId: input.fromAccountId, amountPaise: -input.amountPaise },
     { id: uid("ent"), transactionId: txn.id, accountId: input.toAccountId, amountPaise: input.amountPaise },
@@ -187,12 +484,31 @@ export function reverseTransaction(
   state: LedgerState,
   input: { workspaceId: string; transactionId: string; occurredOn: string; reason: string; actorId: string; idempotencyKey: string },
 ): PostResult {
-  const dup = findByIdempotency(state, input.workspaceId, input.idempotencyKey);
+  const fingerprint = payloadFingerprint("reverse_transaction", { ...input, idempotencyKey: undefined });
+  const dup = checkIdempotency(state, input.workspaceId, input.idempotencyKey, fingerprint);
   if (dup) return { state, transaction: dup, duplicate: true };
+  assertWorkspaceWritable(state, input.workspaceId);
+  assertValidDate(input.occurredOn, "reversal date");
   const original = state.transactions.find((t) => t.id === input.transactionId && t.workspaceId === input.workspaceId);
   if (!original) throw new Error("Transaction not found");
   if (original.status === "reversed") throw new Error("Transaction is already reversed");
   if (original.type === "reversal") throw new Error("A reversal cannot be reversed; post a new transaction instead");
+  // Single-sided reversal would break the paired workspace / POS records:
+  // owner transfers reverse atomically in Orbis One, sales via POS refund.
+  if (original.type.startsWith("owner_")) {
+    throw new Error("Owner transfers cannot be reversed from one workspace — reverse the group in Orbis One");
+  }
+  if (original.type === "sale" || original.type === "sale_refund") {
+    throw new Error("POS sales cannot be reversed here — use the POS refund flow");
+  }
+  if (original.debtId && (original.type === "opening" || original.type === "transfer")) {
+    throw new Error("A loan opening/proceeds entry cannot be reversed while the debt record stands");
+  }
+  if (input.occurredOn < original.occurredOn) throw new Error("Reversal date cannot be before the original date");
+  // ORB-003: reversing an expense with active refunds would double-count.
+  const activeRefunds = state.transactions.some(
+    (t) => t.type === "refund" && t.refundOfId === original.id && t.status === "posted");
+  if (activeRefunds) throw new Error("Reverse the refund(s) first — this expense has active refunds");
   const next = clone(state);
   const reversal: Transaction = {
     id: uid("txn"), workspaceId: input.workspaceId, type: "reversal",
@@ -200,7 +516,9 @@ export function reverseTransaction(
     description: `Reversal: ${original.description}`, notes: input.reason,
     status: "posted", reversalOfId: original.id, refundOfId: null,
     transferGroupId: original.transferGroupId, idempotencyKey: input.idempotencyKey,
-    createdBy: input.actorId, createdAt: new Date().toISOString(),
+    createdBy: input.actorId, createdAt: new Date().toISOString(), payloadHash: fingerprint,
+    debtId: original.debtId ?? null,
+    principalPaise: original.principalPaise, interestPaise: original.interestPaise,
   };
   next.transactions.push(reversal);
   for (const e of state.entries.filter((x) => x.transactionId === original.id)) {
@@ -208,23 +526,37 @@ export function reverseTransaction(
   }
   const orig = next.transactions.find((t) => t.id === original.id);
   if (orig) orig.status = "reversed";
+  // ORB-001: reversing a debt payment restores outstanding principal.
+  if (original.type === "debt_payment" && original.debtId && original.principalPaise) {
+    const d = next.debts.find((x) => x.id === original.debtId);
+    if (d) d.outstandingPaise += original.principalPaise;
+  }
+  recordIdempotency(next, input.workspaceId, input.idempotencyKey, fingerprint, reversal.id);
   audit(next, input.workspaceId, input.actorId, "transaction.reverse", "transaction", original.id, input.reason);
   return { state: next, transaction: reversal, duplicate: false };
 }
 
 // ---------- Derived values ----------
 export function accountBalance(state: LedgerState, accountId: string): Paise {
-  return state.entries.filter((e) => e.accountId === accountId).reduce((s, e) => s + e.amountPaise, 0);
+  // BigInt-checked sum (Decision 06.11): overflow throws, never wraps silently.
+  return add(...state.entries.filter((e) => e.accountId === accountId).map((e) => e.amountPaise));
 }
 export function workspaceAccounts(state: LedgerState, workspaceId: string): FinancialAccount[] {
   return state.accounts.filter((a) => a.workspaceId === workspaceId);
 }
 export function totalBalance(state: LedgerState, workspaceId: string): Paise {
-  return workspaceAccounts(state, workspaceId).filter((a) => a.kind === "asset")
-    .reduce((s, a) => s + accountBalance(state, a.id), 0);
+  return add(...workspaceAccounts(state, workspaceId).filter((a) => a.kind === "asset")
+    .map((a) => accountBalance(state, a.id)));
 }
 export function netWorth(state: LedgerState, workspaceId: string): Paise {
-  return workspaceAccounts(state, workspaceId).reduce((s, a) => s + accountBalance(state, a.id), 0);
+  const accounts = add(...workspaceAccounts(state, workspaceId)
+    .map((a) => accountBalance(state, a.id)));
+  // ORB-001: debts linked to a liability account are already in account
+  // balances; legacy unlinked debts must still reduce net worth.
+  const unlinkedDebt = add(...state.debts
+    .filter((d) => d.workspaceId === workspaceId && !d.accountId) // archived unlinked debt is still owed until outstanding is zero
+    .map((d) => assertPaise(d.outstandingPaise, "outstanding")));
+  return add(accounts, -unlinkedDebt);
 }
 
 const EXTERNAL_IN: TxnType[] = ["income", "sale"];
@@ -245,14 +577,25 @@ export function monthlyFlows(state: LedgerState, workspaceId: string, month: str
     if (EXTERNAL_IN.includes(t.type)) income += e.amountPaise;
     else if (EXTERNAL_OUT.includes(t.type)) expense += -e.amountPaise;
     else if (t.type === "refund") expense -= e.amountPaise;
+    else if (t.type === "sale_refund") income += e.amountPaise; // negative entry on refund date (ORB-007)
+    else if (t.type === "supplier_payment") expense += -e.amountPaise; // 007B.2: external cash outflow once; NOT operating expense (categorySpending excludes it)
+    else if (t.type === "debt_payment") {
+      // Only the interest portion is an expense (ORB-001); count it once,
+      // on the payment-account entry (negative), not the liability entry.
+      if (e.amountPaise < 0) expense += t.interestPaise ?? 0;
+    }
     else if (t.type === "reversal" && t.reversalOfId) {
       const orig = txnById.get(t.reversalOfId);
       if (!orig) continue;
       if (EXTERNAL_IN.includes(orig.type)) income += e.amountPaise; // negative entry reduces income
       else if (EXTERNAL_OUT.includes(orig.type)) expense += -e.amountPaise; // positive entry reduces expense
       else if (orig.type === "refund") expense -= e.amountPaise;
+      else if (orig.type === "sale_refund") income += e.amountPaise;
+      else if (orig.type === "supplier_payment") expense += -e.amountPaise;
+      else if (orig.type === "debt_payment" && e.amountPaise > 0) expense -= orig.interestPaise ?? 0;
     }
   }
+  assertPaise(income, "monthly income"); assertPaise(expense, "monthly expenses");
   return { incomePaise: income, expensePaise: expense };
 }
 
@@ -273,15 +616,28 @@ export function dashboardMetrics(state: LedgerState, workspaceId: string, month:
   };
 }
 
+export const UNCATEGORISED = "__uncategorised__";
 export function categorySpending(state: LedgerState, workspaceId: string, month: string): { categoryId: string; spentPaise: Paise }[] {
   const map = new Map<string, number>();
   const txnById = new Map(state.transactions.map((t) => [t.id, t]));
   for (const e of state.entries) {
     const t = txnById.get(e.transactionId);
-    if (!t || t.workspaceId !== workspaceId || monthOf(t.occurredOn) !== month || !t.categoryId) continue;
-    if (t.type === "expense" || t.type === "business_expense") map.set(t.categoryId, (map.get(t.categoryId) ?? 0) - e.amountPaise);
-    else if (t.type === "refund") map.set(t.categoryId, (map.get(t.categoryId) ?? 0) - e.amountPaise);
-    else if (t.type === "reversal") map.set(t.categoryId, (map.get(t.categoryId) ?? 0) - e.amountPaise);
+    if (!t || t.workspaceId !== workspaceId || monthOf(t.occurredOn) !== month) continue;
+    const catId = t.categoryId ?? UNCATEGORISED;
+    if (t.type === "debt_payment") { if (e.amountPaise < 0) map.set(catId, (map.get(catId) ?? 0) + (t.interestPaise ?? 0)); }
+    else if (t.type === "expense" || t.type === "business_expense") map.set(catId, (map.get(catId) ?? 0) - e.amountPaise);
+    else if (t.type === "refund") map.set(catId, (map.get(catId) ?? 0) - e.amountPaise);
+    else if (t.type === "reversal" && t.reversalOfId) {
+      // Classify by the ORIGINAL type (mirrors monthlyFlows): reversing
+      // income/a transfer/an owner transfer is not spending.
+      const orig = txnById.get(t.reversalOfId);
+      if (!orig) continue;
+      if (orig.type === "expense" || orig.type === "business_expense" || orig.type === "refund") {
+        map.set(catId, (map.get(catId) ?? 0) - e.amountPaise);
+      } else if (orig.type === "debt_payment" && e.amountPaise > 0) {
+        map.set(catId, (map.get(catId) ?? 0) - (orig.interestPaise ?? 0));
+      }
+    }
   }
   return [...map.entries()].map(([categoryId, spentPaise]) => ({ categoryId, spentPaise }))
     .filter((x) => x.spentPaise !== 0).sort((a, b) => b.spentPaise - a.spentPaise);
@@ -293,12 +649,30 @@ export function budgetUtilization(state: LedgerState, budget: Budget): { spentPa
   return { spentPaise: spent, percent: percentRatio(spent, budget.limitPaise) };
 }
 
-export function goalProgress(state: LedgerState, goal: Goal): { savedPaise: Paise; percent: number | null; monthlyNeededPaise: Paise | null } {
-  const saved = state.goalContributions.filter((c) => c.goalId === goal.id).reduce((s, c) => s + c.amountPaise, 0);
+export function goalProgress(
+  state: LedgerState, goal: Goal, asOf: string = todayIST(),
+): { savedPaise: Paise; percent: number | null; monthlyNeededPaise: Paise | null } {
+  assertValidDate(asOf, "as-of date");
+  // Future-dated contributions are not saved yet; contributions recorded
+  // against another workspace never count toward this goal.
+  const saved = add(...state.goalContributions
+    .filter((c) => c.goalId === goal.id && c.occurredOn <= asOf
+      && (!c.workspaceId || c.workspaceId === goal.workspaceId))
+    .map((c) => assertPaise(c.amountPaise, "contribution")));
   let monthlyNeeded: Paise | null = null;
   if (goal.deadline && saved < goal.targetPaise) {
-    const months = Math.max(1, Math.ceil((new Date(goal.deadline).getTime() - Date.now()) / (30.44 * 24 * 3600 * 1000)));
-    monthlyNeeded = Math.ceil((goal.targetPaise - saved) / months);
+    let deadlineValid = true;
+    try { assertValidDate(goal.deadline, "goal deadline"); } catch { deadlineValid = false; }
+    if (deadlineValid) {
+      if (goal.deadline <= asOf) {
+        monthlyNeeded = goal.targetPaise - saved; // due now / overdue
+      } else {
+        const [ay, am, ad] = asOf.split("-").map(Number);
+        const [dy, dm, dd] = goal.deadline.split("-").map(Number);
+        const months = Math.max(1, Math.ceil((dy - ay) * 12 + (dm - am) + (dd - ad) / 30.44));
+        monthlyNeeded = Math.ceil((goal.targetPaise - saved) / months);
+      }
+    }
   }
   return { savedPaise: saved, percent: percentRatio(saved, goal.targetPaise), monthlyNeededPaise: monthlyNeeded };
 }
@@ -310,7 +684,7 @@ export function insights(state: LedgerState, workspaceId: string, month: string)
   const prev = prevMonth(month);
   const prevFlows = monthlyFlows(state, workspaceId, prev);
   const spending = categorySpending(state, workspaceId, month);
-  const catName = (id: string) => state.categories.find((c) => c.id === id)?.name ?? "Category";
+  const catName = (id: string) => id === UNCATEGORISED ? "Uncategorised" : state.categories.find((c) => c.id === id)?.name ?? "Category";
   if (spending.length && flows.expensePaise > 0) {
     const top = spending[0];
     out.push(`Top spending category this month: ${catName(top.categoryId)} at ${Math.round((top.spentPaise / flows.expensePaise) * 100)}% of expenses.`);
@@ -325,7 +699,7 @@ export function insights(state: LedgerState, workspaceId: string, month: string)
   }
   const subs = state.recurring.filter((r) => r.workspaceId === workspaceId && !r.archivedAt && r.kind === "subscription");
   if (subs.length) {
-    const monthly = subs.reduce((s, r) => s + (r.frequency === "yearly" ? Math.round(r.amountPaise / 12) : r.frequency === "weekly" ? r.amountPaise * 4 : r.amountPaise), 0);
+    const monthly = subs.reduce((s, r) => s + monthlyEquivalentPaise(r.amountPaise, r.frequency), 0);
     out.push(`Subscriptions total about ₹${Math.round(monthly / 100).toLocaleString("en-IN")} per month across ${subs.length} item(s).`);
   }
   if (flows.incomePaise > 0) {
@@ -345,12 +719,184 @@ export function nextMonth(month: string): string {
   const d = new Date(Date.UTC(y, m, 1));
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
 }
-export function advanceDate(date: string, frequency: "monthly" | "weekly" | "yearly"): string {
+export function advanceDate(date: string, frequency: RecurringFrequency, anchorDay?: number): string {
+  assertValidDate(date);
+  assertRecurringFrequency(frequency);
+  if (anchorDay !== undefined
+    && (!Number.isInteger(anchorDay) || anchorDay < 1 || anchorDay > 31)) {
+    throw new Error(`Invalid anchor day: ${anchorDay}`);
+  }
   const d = new Date(date + "T00:00:00Z");
-  if (frequency === "weekly") d.setUTCDate(d.getUTCDate() + 7);
-  else if (frequency === "monthly") d.setUTCMonth(d.getUTCMonth() + 1);
-  else d.setUTCFullYear(d.getUTCFullYear() + 1);
+  if (frequency === "weekly") { d.setUTCDate(d.getUTCDate() + 7); return d.toISOString().slice(0, 10); }
+  // Clamp to the target month end, but aim at the anchor day (ORB-009):
+  // 31 Jan + 1 month = 28/29 Feb, and the next advance returns to 31 Mar;
+  // 30 Nov + 1 quarter = 28 Feb (29 Feb leap), then 30 May;
+  // 29 Feb yearly = 28 Feb in non-leap years, back to 29 Feb in leap years.
+  // Without an anchor (legacy items) the current day is the anchor.
+  const months = frequency === "monthly" ? 1 : frequency === "quarterly" ? 3 : 12;
+  const day = anchorDay ?? d.getUTCDate();
+  d.setUTCMonth(d.getUTCMonth() + months, 1);
+  const lastDay = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate();
+  d.setUTCDate(Math.min(day, lastDay));
   return d.toISOString().slice(0, 10);
+}
+
+/**
+ * Monthly-equivalent cost of a recurring amount, exact rational arithmetic
+ * rounded half-up to paise: weekly ×52/12, quarterly ÷3, yearly ÷12.
+ */
+export function monthlyEquivalentPaise(amountPaise: Paise, frequency: RecurringFrequency): Paise {
+  assertPaise(amountPaise, "recurring amount");
+  assertRecurringFrequency(frequency);
+  const [num, den] = frequency === "weekly" ? [52n, 12n]
+    : frequency === "quarterly" ? [1n, 3n]
+    : frequency === "yearly" ? [1n, 12n] : [1n, 1n];
+  const n = BigInt(amountPaise) * num;
+  const rounded = n >= 0n ? (2n * n + den) / (2n * den) : -((2n * -n + den) / (2n * den));
+  if (rounded > BigInt(Number.MAX_SAFE_INTEGER) || rounded < -BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new Error("Monthly equivalent exceeds safe integer paise range");
+  }
+  return Number(rounded);
+}
+
+// ---------- Debt accounting (ORB-001) ----------
+/**
+ * Create a debt linked to a liability account. Pre-existing debt posts an
+ * excluded opening entry (-outstanding). New borrowing with proceeds posts
+ * asset +proceeds / liability -proceeds; neither side is income or expense.
+ */
+export function createDebtWithLiability(
+  state: LedgerState,
+  input: { workspaceId: string; name: string; lender: string; principalPaise: Paise; outstandingPaise: Paise;
+    interestRateBps: number; emiPaise: Paise; dueDay: number; openedOn: string;
+    proceedsAccountId?: string | null; proceedsPaise?: Paise; actorId: string; idempotencyKey: string },
+): { state: LedgerState; debt: Debt; duplicate: boolean } {
+  const fingerprint = payloadFingerprint("create_debt", { ...input, idempotencyKey: undefined, name: input.name.trim() });
+  const rec = (state.idempotencyRecords ?? []).find((r) => r.workspaceId === input.workspaceId && r.key === input.idempotencyKey);
+  if (rec) {
+    if (rec.payloadHash !== fingerprint) throw new Error("Idempotency key reused with a different payload");
+    const debt = state.debts.find((d) => d.id === rec.resultId);
+    if (debt) return { state, debt, duplicate: true };
+    throw new Error("Idempotency record without debt — data integrity error");
+  }
+  assertWorkspaceWritable(state, input.workspaceId);
+  assertValidDate(input.openedOn, "opened date");
+  if (input.dueDay === undefined || input.dueDay === null) throw new Error("dueDay is required");
+  assertDueDay(input.dueDay);
+  assertPaise(input.emiPaise, "EMI");
+  if (input.emiPaise < 0) throw new Error("EMI cannot be negative");
+  if (!Number.isSafeInteger(input.interestRateBps) || input.interestRateBps < 0 || input.interestRateBps > 100000) {
+    throw new Error("Interest rate must be between 0% and 1000%");
+  }
+  assertPaise(input.principalPaise, "principal"); assertPaise(input.outstandingPaise, "outstanding");
+  if (input.principalPaise < 0 || input.outstandingPaise < 0) throw new Error("Debt amounts cannot be negative");
+  if (input.outstandingPaise > input.principalPaise) {
+    // Outstanding can exceed original principal only via capitalized interest;
+    // require the caller to model that explicitly rather than silently —
+    // including on the new-borrowing/proceeds path.
+    throw new Error("Outstanding cannot exceed principal");
+  }
+  if (!input.name.trim()) throw new Error("Debt name is required");
+  const proceeds = input.proceedsPaise ?? 0;
+  assertPaise(proceeds, "proceeds");
+  if (proceeds < 0) throw new Error("Proceeds cannot be negative");
+  if (proceeds > 0) {
+    const acc = state.accounts.find((a) => a.id === input.proceedsAccountId && a.workspaceId === input.workspaceId);
+    if (!acc || acc.kind !== "asset" || acc.archivedAt) throw new Error("Proceeds account must be an active asset account in this workspace");
+    if (proceeds !== input.outstandingPaise) throw new Error("New borrowing proceeds must equal the initial outstanding amount");
+  }
+  const next = clone(state);
+  const account: FinancialAccount = {
+    id: uid("acc"), workspaceId: input.workspaceId, name: `${input.name.trim()} (loan)`,
+    type: "loan", kind: "liability", currency: "INR", archivedAt: null,
+  };
+  next.accounts.push(account);
+  const debt: Debt = {
+    id: uid("debt"), workspaceId: input.workspaceId, name: input.name.trim(), lender: input.lender,
+    accountId: account.id, principalPaise: input.principalPaise, outstandingPaise: input.outstandingPaise,
+    interestRateBps: input.interestRateBps, emiPaise: input.emiPaise, dueDay: input.dueDay, archivedAt: null,
+  };
+  next.debts.push(debt);
+  if (input.outstandingPaise > 0) {
+    const txn: Transaction = {
+      id: uid("txn"), workspaceId: input.workspaceId, type: proceeds > 0 ? "transfer" : "opening",
+      categoryId: null, occurredOn: input.openedOn,
+      description: proceeds > 0 ? `Loan proceeds — ${debt.name}` : `Opening loan balance — ${debt.name}`,
+      notes: "Recorded borrowing — not income.", status: "posted", reversalOfId: null,
+      refundOfId: null, transferGroupId: null, idempotencyKey: `${input.idempotencyKey}:opening`,
+      createdBy: input.actorId, createdAt: new Date().toISOString(), payloadHash: fingerprint, debtId: debt.id,
+    };
+    next.transactions.push(txn);
+    next.entries.push({ id: uid("ent"), transactionId: txn.id, accountId: account.id, amountPaise: -input.outstandingPaise });
+    if (proceeds > 0 && input.proceedsAccountId) {
+      next.entries.push({ id: uid("ent"), transactionId: txn.id, accountId: input.proceedsAccountId, amountPaise: proceeds });
+    }
+  }
+  recordIdempotency(next, input.workspaceId, input.idempotencyKey, fingerprint, debt.id);
+  audit(next, input.workspaceId, input.actorId, "debt.create", "debt", debt.id, debt.name);
+  return { state: next, debt, duplicate: false };
+}
+
+/**
+ * Record a debt payment atomically (ORB-001): payment account -total,
+ * liability account +principal (owed falls), interest recorded separately
+ * as the only expense portion. Overpayment is rejected, never clamped.
+ */
+export function recordDebtPayment(
+  state: LedgerState,
+  input: { workspaceId: string; debtId: string; fromAccountId: string; totalPaise: Paise;
+    interestPaise: Paise; categoryId: string | null; occurredOn: string;
+    actorId: string; idempotencyKey: string },
+): PostResult {
+  const fingerprint = payloadFingerprint("debt_payment", { ...input, idempotencyKey: undefined });
+  const dup = checkIdempotency(state, input.workspaceId, input.idempotencyKey, fingerprint);
+  if (dup) return { state, transaction: dup, duplicate: true };
+  assertWorkspaceWritable(state, input.workspaceId);
+  assertValidDate(input.occurredOn, "payment date");
+  assertPaise(input.totalPaise, "payment total"); assertPaise(input.interestPaise, "interest");
+  if (input.totalPaise <= 0) throw new Error("Payment must be greater than zero");
+  if (input.interestPaise < 0 || input.interestPaise > input.totalPaise) {
+    throw new Error("Interest must be between zero and the payment total");
+  }
+  const debt = state.debts.find((d) => d.id === input.debtId && d.workspaceId === input.workspaceId);
+  if (!debt || debt.archivedAt) throw new Error("Debt not found in this workspace");
+  if (!debt.accountId) throw new Error("Debt has no linked liability account — migrate it before recording payments");
+  const liability = state.accounts.find((a) => a.id === debt.accountId && a.workspaceId === input.workspaceId);
+  if (!liability || liability.kind !== "liability") {
+    throw new Error("Linked liability account is missing or not a liability in this workspace");
+  }
+  if (liability.archivedAt) throw new Error("Linked liability account is archived");
+  const from = state.accounts.find((a) => a.id === input.fromAccountId && a.workspaceId === input.workspaceId);
+  if (!from || from.kind !== "asset" || from.archivedAt) throw new Error("Payment account must be an active asset account in this workspace");
+  const principalPaise = input.totalPaise - input.interestPaise;
+  if (principalPaise > debt.outstandingPaise) {
+    throw new Error(`Principal portion exceeds outstanding (${debt.outstandingPaise} paise)`);
+  }
+  if (input.categoryId) {
+    const cat = state.categories.find((c) => c.id === input.categoryId && c.workspaceId === input.workspaceId);
+    if (!cat || cat.kind !== "expense" || cat.archivedAt) throw new Error("Interest category must be an active expense category in this workspace");
+  }
+  const next = clone(state);
+  const txn: Transaction = {
+    id: uid("txn"), workspaceId: input.workspaceId, type: "debt_payment",
+    categoryId: input.categoryId, occurredOn: input.occurredOn,
+    description: `Debt payment — ${debt.name}`,
+    notes: `Principal ${principalPaise} paise, interest ${input.interestPaise} paise.`,
+    status: "posted", reversalOfId: null, refundOfId: null, transferGroupId: null,
+    idempotencyKey: input.idempotencyKey, createdBy: input.actorId,
+    createdAt: new Date().toISOString(), payloadHash: fingerprint,
+    debtId: debt.id, principalPaise, interestPaise: input.interestPaise,
+  };
+  next.transactions.push(txn);
+  next.entries.push({ id: uid("ent"), transactionId: txn.id, accountId: input.fromAccountId, amountPaise: -input.totalPaise });
+  if (principalPaise > 0) {
+    next.entries.push({ id: uid("ent"), transactionId: txn.id, accountId: debt.accountId, amountPaise: principalPaise });
+  }
+  const d = next.debts.find((x) => x.id === debt.id)!;
+  d.outstandingPaise -= principalPaise;
+  recordIdempotency(next, input.workspaceId, input.idempotencyKey, fingerprint, txn.id);
+  audit(next, input.workspaceId, input.actorId, "debt.payment", "debt", debt.id, txn.description);
+  return { state: next, transaction: txn, duplicate: false };
 }
 
 export const SYSTEM_CATEGORIES: { name: string; kind: "income" | "expense" }[] = [
@@ -364,6 +910,7 @@ export const SYSTEM_CATEGORIES: { name: string; kind: "income" | "expense" }[] =
   { name: "Utilities", kind: "expense" }, { name: "Other Expense", kind: "expense" },
 ];
 export function seedCategories(state: LedgerState, workspaceId: string): LedgerState {
+  assertWorkspaceWritable(state, workspaceId);
   const next = clone(state);
   for (const c of SYSTEM_CATEGORIES) {
     if (!next.categories.some((x) => x.workspaceId === workspaceId && x.name === c.name && x.kind === c.kind)) {
@@ -371,4 +918,363 @@ export function seedCategories(state: LedgerState, workspaceId: string): LedgerS
     }
   }
   return next;
+}
+
+// ---------- Budgets / goals / recurring (Decision 06.7 schema alignment) ----------
+/** Upsert by (workspace, category, month) — mirrors the SQL unique constraint. */
+export function upsertBudget(
+  state: LedgerState,
+  input: { workspaceId: string; categoryId: string; month: string; limitPaise: Paise; actorId: string },
+): { state: LedgerState; budget: Budget } {
+  assertWorkspaceWritable(state, input.workspaceId);
+  assertValidMonth(input.month);
+  assertPaise(input.limitPaise, "budget limit");
+  if (input.limitPaise <= 0) throw new Error("Budget limit must be greater than zero");
+  const cat = state.categories.find((c) => c.id === input.categoryId && c.workspaceId === input.workspaceId);
+  if (!cat || cat.kind !== "expense" || cat.archivedAt) throw new Error("Budget category must be an active expense category in this workspace");
+  const next = clone(state);
+  const existing = next.budgets.find(
+    (b) => b.workspaceId === input.workspaceId && b.categoryId === input.categoryId && b.month === input.month);
+  if (existing) {
+    existing.limitPaise = input.limitPaise;
+    audit(next, input.workspaceId, input.actorId, "budget.update", "budget", existing.id, `${cat.name} ${input.month}`);
+    return { state: next, budget: existing };
+  }
+  const budget: Budget = { id: uid("bud"), workspaceId: input.workspaceId, categoryId: input.categoryId, month: input.month, limitPaise: input.limitPaise };
+  next.budgets.push(budget);
+  audit(next, input.workspaceId, input.actorId, "budget.create", "budget", budget.id, `${cat.name} ${input.month}`);
+  return { state: next, budget };
+}
+
+export function createGoal(
+  state: LedgerState,
+  input: { workspaceId: string; name: string; targetPaise: Paise; deadline: string | null; actorId: string },
+): { state: LedgerState; goal: Goal } {
+  assertWorkspaceWritable(state, input.workspaceId);
+  assertPaise(input.targetPaise, "goal target");
+  if (input.targetPaise <= 0) throw new Error("Goal target must be greater than zero");
+  if (!input.name.trim()) throw new Error("Goal name is required");
+  if (input.deadline) assertValidDate(input.deadline, "goal deadline");
+  const next = clone(state);
+  const goal: Goal = { id: uid("goal"), workspaceId: input.workspaceId, name: input.name.trim(), targetPaise: input.targetPaise, deadline: input.deadline, archivedAt: null };
+  next.goals.push(goal);
+  audit(next, input.workspaceId, input.actorId, "goal.create", "goal", goal.id, goal.name);
+  return { state: next, goal };
+}
+
+export function addGoalContribution(
+  state: LedgerState,
+  input: { workspaceId: string; goalId: string; amountPaise: Paise; occurredOn: string; note?: string; actorId: string },
+): { state: LedgerState; contribution: GoalContribution } {
+  assertWorkspaceWritable(state, input.workspaceId);
+  assertPaise(input.amountPaise, "contribution");
+  if (input.amountPaise === 0) throw new Error("Contribution cannot be zero");
+  assertValidDate(input.occurredOn, "contribution date");
+  const goal = state.goals.find((g) => g.id === input.goalId && g.workspaceId === input.workspaceId);
+  if (!goal || goal.archivedAt) throw new Error("Goal not found in this workspace");
+  // Negative contributions are withdrawals/corrections, but saved can
+  // never go below zero.
+  const savedSoFar = add(...state.goalContributions
+    .filter((c) => c.goalId === goal.id && (!c.workspaceId || c.workspaceId === goal.workspaceId))
+    .map((c) => assertPaise(c.amountPaise, "contribution")));
+  if (savedSoFar + input.amountPaise < 0) {
+    throw new Error(`Withdrawal exceeds amount saved toward this goal (${savedSoFar} paise)`);
+  }
+  const next = clone(state);
+  const contribution: GoalContribution = {
+    id: uid("gc"), goalId: input.goalId, workspaceId: input.workspaceId,
+    amountPaise: input.amountPaise, occurredOn: input.occurredOn, note: input.note ?? "",
+  };
+  next.goalContributions.push(contribution);
+  audit(next, input.workspaceId, input.actorId, "goal.contribution", "goal", goal.id, `${input.amountPaise} paise`);
+  return { state: next, contribution };
+}
+
+export function createRecurringItem(
+  state: LedgerState,
+  input: { workspaceId: string; name: string; kind: RecurringItem["kind"]; amountPaise: Paise;
+    categoryId: string | null; accountId: string | null; frequency: RecurringItem["frequency"];
+    nextDueOn: string; actorId: string },
+): { state: LedgerState; item: RecurringItem } {
+  assertWorkspaceWritable(state, input.workspaceId);
+  assertRecurringFrequency(input.frequency);
+  if (!["bill", "subscription", "income"].includes(input.kind)) throw new Error(`Invalid recurring kind: ${input.kind}`);
+  assertPaise(input.amountPaise, "recurring amount");
+  if (input.amountPaise <= 0) throw new Error("Recurring amount must be greater than zero");
+  if (!input.name.trim()) throw new Error("Recurring item name is required");
+  assertValidDate(input.nextDueOn, "next due date");
+  if (input.accountId) {
+    const acc = state.accounts.find((a) => a.id === input.accountId && a.workspaceId === input.workspaceId);
+    if (!acc || acc.archivedAt) throw new Error("Account not found in this workspace");
+  }
+  if (input.categoryId) {
+    const cat = state.categories.find((c) => c.id === input.categoryId && c.workspaceId === input.workspaceId);
+    const expected = input.kind === "income" ? "income" : "expense";
+    if (!cat || cat.kind !== expected || cat.archivedAt) throw new Error(`Category must be an active ${expected} category in this workspace`);
+  }
+  const next = clone(state);
+  const item: RecurringItem = {
+    id: uid("rec"), workspaceId: input.workspaceId, name: input.name.trim(), kind: input.kind,
+    amountPaise: input.amountPaise, categoryId: input.categoryId, accountId: input.accountId,
+    frequency: input.frequency, nextDueOn: input.nextDueOn, lastPaidOn: null, archivedAt: null,
+    anchorDay: Number(input.nextDueOn.slice(8, 10)),
+  };
+  next.recurring.push(item);
+  audit(next, input.workspaceId, input.actorId, "recurring.create", "recurring_item", item.id, item.name);
+  return { state: next, item };
+}
+
+/**
+ * Mark a recurring item paid atomically: ledger posting (idempotent per due
+ * date) + schedule advance in one state transition — never one without the
+ * other. An exact retry for the same due date is a duplicate, not a repost.
+ */
+export function markRecurringPaid(
+  state: LedgerState,
+  input: { workspaceId: string; itemId: string; paidOn: string; actorId: string },
+): { state: LedgerState; duplicate: boolean } {
+  assertWorkspaceWritable(state, input.workspaceId);
+  assertValidDate(input.paidOn, "paid date");
+  const item = state.recurring.find((r) => r.id === input.itemId && r.workspaceId === input.workspaceId);
+  if (!item || item.archivedAt) throw new Error("Recurring item not found in this workspace");
+  if (!item.accountId) throw new Error("Set an account on this item before marking it paid");
+  const key = `recurring:${item.id}:${item.nextDueOn}`;
+  const type = item.kind === "income" ? "income" : "expense";
+  // Recovery: a posting for this due date already exists but the schedule
+  // never advanced (interrupted write / legacy state). A retry on a later
+  // paidOn date must advance without reposting — routing it through
+  // postTransaction would throw a payload-mismatch (occurredOn differs)
+  // and leave the item stuck overdue forever.
+  const existing = state.transactions.find(
+    (t) => t.workspaceId === input.workspaceId && t.idempotencyKey === key);
+  if (existing) {
+    const entry = state.entries.find((e) => e.transactionId === existing.id);
+    const matches = existing.type === type && existing.categoryId === item.categoryId
+      && entry?.accountId === item.accountId
+      && Math.abs(entry?.amountPaise ?? 0) === item.amountPaise;
+    if (!matches) throw new Error("Idempotency key reused with a different payload");
+    const recovered = clone(state);
+    const r = recovered.recurring.find((x) => x.id === item.id)!;
+    r.lastPaidOn = item.lastPaidOn && item.lastPaidOn > existing.occurredOn
+      ? item.lastPaidOn : existing.occurredOn;
+    r.anchorDay = item.anchorDay ?? Number(item.nextDueOn.slice(8, 10));
+    r.nextDueOn = advanceDate(item.nextDueOn, item.frequency, r.anchorDay);
+    audit(recovered, input.workspaceId, input.actorId, "recurring.paid.recovered", "recurring_item", item.id, item.name);
+    return { state: recovered, duplicate: true };
+  }
+  const posted = postTransaction(state, {
+    workspaceId: input.workspaceId, type, accountId: item.accountId,
+    categoryId: item.categoryId, amountPaise: item.amountPaise, occurredOn: input.paidOn,
+    description: item.name, actorId: input.actorId, idempotencyKey: key,
+  });
+  if (posted.duplicate) return { state, duplicate: true }; // unreachable: pre-checked above
+  const next = clone(posted.state);
+  const r = next.recurring.find((x) => x.id === item.id)!;
+  r.lastPaidOn = input.paidOn;
+  r.anchorDay = item.anchorDay ?? Number(item.nextDueOn.slice(8, 10));
+  r.nextDueOn = advanceDate(item.nextDueOn, item.frequency, r.anchorDay);
+  audit(next, input.workspaceId, input.actorId, "recurring.paid", "recurring_item", item.id, item.name);
+  return { state: next, duplicate: false };
+}
+
+// ---------- CSV import rows (Money Import/Export) ----------
+export interface TransactionImportRow {
+  date: string; type: "income" | "expense"; description: string;
+  category: string; amountPaise: Paise;
+}
+/**
+ * Validate one import row: date,type,description,category,amount_rupees.
+ * Amount must be positive — a negative amount is an error, never silently
+ * flipped with Math.abs. Extra non-empty columns are rejected so a shifted
+ * (unquoted-comma) row cannot import against the wrong fields.
+ */
+export function parseTransactionImportRow(cells: string[]): TransactionImportRow {
+  const trimmed = cells.map((c) => (c ?? "").trim());
+  while (trimmed.length && trimmed[trimmed.length - 1] === "") trimmed.pop();
+  if (trimmed.length !== 5) {
+    throw new Error(`expected 5 columns (date,type,description,category,amount_rupees), got ${trimmed.length}`);
+  }
+  const [date, rawType, description, category, amount] = trimmed;
+  assertValidDate(date, "import date");
+  const type = rawType.toLowerCase();
+  if (type !== "income" && type !== "expense") throw new Error("type must be income or expense");
+  const amountPaise = parseRupees(amount);
+  if (amountPaise <= 0) throw new Error("amount must be greater than zero (use type to set direction)");
+  return { date, type, description: description || "Imported", category, amountPaise };
+}
+/**
+ * Import idempotency key. Account and category are part of the identity:
+ * the same row imported into a different account/category is a different
+ * posting, not a payload-mismatch error against the first import.
+ * Occurrence 1 keeps the plain key (compatible with earlier imports);
+ * identical rows beyond the first carry a `#n` suffix (ORB-010) so a file
+ * containing the same row twice imports both, while a re-import of that
+ * file still recognises both as duplicates.
+ */
+export function transactionImportKey(accountId: string, row: TransactionImportRow, occurrence = 1): string {
+  if (!Number.isInteger(occurrence) || occurrence < 1) {
+    throw new Error(`Invalid import occurrence: ${occurrence}`);
+  }
+  const base = `import:${accountId}:${row.date}:${row.type}:${row.description}:${row.category.toLowerCase()}:${row.amountPaise}`;
+  return occurrence === 1 ? base : `${base}#${occurrence}`;
+}
+
+/**
+ * Pre-007A import keys (ORB-010): `import:date:type:description:amountPaise`
+ * — no account, no category, and the description was the raw cell, so an
+ * empty description produced `...::amount` while the posted description
+ * fell back to "Imported". Both spellings are candidates, which is
+ * inherently ambiguous: a row literally described "Imported" and a row
+ * with an empty description share a legacy identity, and a legacy key
+ * cannot distinguish account/category. Matching is therefore conservative
+ * (a legacy match counts as already imported).
+ */
+export function legacyTransactionImportKeys(
+  row: TransactionImportRow, rawDescription?: string,
+): string[] {
+  const descriptions = new Set<string>([row.description]);
+  if (rawDescription !== undefined) descriptions.add(rawDescription);
+  if (row.description === "Imported") descriptions.add("");
+  if (rawDescription !== undefined && rawDescription.trim() === "") descriptions.add("Imported");
+  return [...descriptions].map(
+    (d) => `import:${row.date}:${row.type}:${d}:${row.amountPaise}`);
+}
+
+export interface TransactionImportPlanEntry {
+  row: TransactionImportRow;
+  /** 1-based position of this row among identical rows in the file. */
+  occurrence: number;
+  duplicate: boolean;
+  /** Idempotency key to post with; null when the row is a duplicate. */
+  key: string | null;
+}
+
+/**
+ * Plan a CSV import occurrence-aware (ORB-010). Existing postings are
+ * counted per identical-row identity across BOTH key generations: the
+ * current account/category key (plain and `#n` occurrence forms) and the
+ * legacy pre-007A keys. The first `existingCount` identical rows in the
+ * file are duplicates; any beyond that are genuinely new postings (so a
+ * file with two identical rows imports both the first time, neither on
+ * re-import, and a later file with three imports exactly one more).
+ */
+export function planTransactionImport(
+  existingKeys: Iterable<string>,
+  accountId: string,
+  rows: (TransactionImportRow & { rawDescription?: string })[],
+): TransactionImportPlanEntry[] {
+  const existing = [...existingKeys];
+  const existingSet = new Set(existing);
+  // First pass: union the legacy candidates of every identical row (raw
+  // descriptions may differ in whitespace / empty-vs-"Imported" spelling).
+  const legacyByBase = new Map<string, Set<string>>();
+  for (const row of rows) {
+    const base = transactionImportKey(accountId, row);
+    const set = legacyByBase.get(base) ?? new Set<string>();
+    for (const k of legacyTransactionImportKeys(row, row.rawDescription)) set.add(k);
+    legacyByBase.set(base, set);
+  }
+  const groups = new Map<string, { existingCount: number; seenInFile: number; assigned: number }>();
+  return rows.map((row) => {
+    const base = transactionImportKey(accountId, row);
+    let group = groups.get(base);
+    if (!group) {
+      const legacy = [...(legacyByBase.get(base) ?? [])];
+      const isMatch = (key: string) =>
+        key === base || legacy.includes(key)
+        || [base, ...legacy].some((b) => {
+          if (!key.startsWith(`${b}#`)) return false;
+          const n = Number(key.slice(b.length + 1));
+          return Number.isInteger(n) && n >= 2;
+        });
+      group = { existingCount: existing.filter(isMatch).length, seenInFile: 0, assigned: 0 };
+      groups.set(base, group);
+    }
+    group.seenInFile += 1;
+    const occurrence = group.seenInFile;
+    if (occurrence <= group.existingCount) {
+      return { row, occurrence, duplicate: true, key: null };
+    }
+    // Next occurrence number after everything already posted; bump past
+    // any orphaned `#n` key so the assigned key is never already in use.
+    let n = group.existingCount + group.assigned + 1;
+    while (existingSet.has(transactionImportKey(accountId, row, n))) n += 1;
+    group.assigned += 1;
+    const key = transactionImportKey(accountId, row, n);
+    existingSet.add(key);
+    return { row, occurrence, duplicate: false, key };
+  });
+}
+
+// ---------- Legacy demo debt migration (Decision 05) ----------
+export interface LegacyDebtMigrationReport {
+  migratedDebtIds: string[];
+  alreadyLinkedDebtIds: string[];
+  /** Debts left untouched for manual correction, with the reason. */
+  manualCorrection: { debtId: string; name: string; reason: string }[];
+  /** Deep copy of the pre-migration debt records (backup/export). */
+  backup: Debt[];
+  netWorthBeforePaise: Paise;
+  netWorthAfterPaise: Paise;
+}
+
+/**
+ * Migrate legacy unlinked debts to linked liability accounts (Decision 05).
+ * Idempotent (linked debts are skipped), original debt records are preserved
+ * (only accountId is added), and net worth is unchanged: the excluded opening
+ * entry (-outstanding) replaces the unlinked-debt subtraction exactly, so
+ * nothing is double-counted. Outstanding > principal (capitalized interest)
+ * and invalid amounts are reported for manual correction, never guessed.
+ */
+export function migrateLegacyDebts(
+  state: LedgerState,
+  input: { workspaceId: string; actorId: string; migratedOn: string },
+): { state: LedgerState; report: LegacyDebtMigrationReport } {
+  assertWorkspaceWritable(state, input.workspaceId);
+  assertValidDate(input.migratedOn, "migration date");
+  const backup: Debt[] = JSON.parse(JSON.stringify(
+    state.debts.filter((d) => d.workspaceId === input.workspaceId)));
+  const report: LegacyDebtMigrationReport = {
+    migratedDebtIds: [], alreadyLinkedDebtIds: [], manualCorrection: [],
+    backup, netWorthBeforePaise: netWorth(state, input.workspaceId), netWorthAfterPaise: 0,
+  };
+  const next = clone(state);
+  for (const debt of next.debts.filter((d) => d.workspaceId === input.workspaceId && !d.archivedAt)) {
+    if (debt.accountId) { report.alreadyLinkedDebtIds.push(debt.id); continue; }
+    if (!Number.isSafeInteger(debt.outstandingPaise) || debt.outstandingPaise < 0
+        || !Number.isSafeInteger(debt.principalPaise) || debt.principalPaise < 0) {
+      report.manualCorrection.push({ debtId: debt.id, name: debt.name, reason: "Invalid principal/outstanding amount" });
+      continue;
+    }
+    if (debt.outstandingPaise > debt.principalPaise) {
+      report.manualCorrection.push({ debtId: debt.id, name: debt.name,
+        reason: "Outstanding exceeds principal (capitalized interest modelling deferred)" });
+      continue;
+    }
+    const account: FinancialAccount = {
+      id: uid("acc"), workspaceId: input.workspaceId, name: `${debt.name} (loan)`,
+      type: "loan", kind: "liability", currency: "INR", archivedAt: null,
+    };
+    next.accounts.push(account);
+    debt.accountId = account.id;
+    if (debt.outstandingPaise > 0) {
+      const txn: Transaction = {
+        id: uid("txn"), workspaceId: input.workspaceId, type: "opening", categoryId: null,
+        occurredOn: input.migratedOn, description: `Opening loan balance — ${debt.name} (legacy migration)`,
+        notes: "Legacy debt migration: excluded opening entry; net worth unchanged.",
+        status: "posted", reversalOfId: null, refundOfId: null, transferGroupId: null,
+        idempotencyKey: `legacy-debt-migration:${debt.id}`, createdBy: input.actorId,
+        createdAt: new Date().toISOString(), debtId: debt.id,
+      };
+      next.transactions.push(txn);
+      next.entries.push({ id: uid("ent"), transactionId: txn.id, accountId: account.id, amountPaise: -debt.outstandingPaise });
+    }
+    report.migratedDebtIds.push(debt.id);
+    audit(next, input.workspaceId, input.actorId, "debt.legacy_migrated", "debt", debt.id, debt.name);
+  }
+  report.netWorthAfterPaise = netWorth(next, input.workspaceId);
+  if (report.netWorthAfterPaise !== report.netWorthBeforePaise) {
+    throw new Error("Legacy debt migration would change net worth — aborted");
+  }
+  return { state: next, report };
 }

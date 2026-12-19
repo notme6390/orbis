@@ -17,8 +17,9 @@ export function parseRupees(input: string): Paise {
   if (!/^-?\d+(\.\d{1,2})?$/.test(cleaned)) throw new Error(`Invalid amount: "${input}"`);
   const negative = cleaned.startsWith("-");
   const [whole, frac = ""] = cleaned.replace("-", "").split(".");
-  const paise = Number(whole) * 100 + Number(frac.padEnd(2, "0"));
-  if (!Number.isSafeInteger(paise)) throw new Error("Amount too large");
+  const paiseBig = BigInt(whole) * 100n + BigInt(frac.padEnd(2, "0") || "0");
+  if (paiseBig > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("Amount too large");
+  const paise = Number(paiseBig);
   return negative ? -paise : paise;
 }
 
@@ -45,26 +46,65 @@ export function groupIndian(n: number): string {
   return [...parts, last3].join(",");
 }
 
-export const add = (...vals: Paise[]): Paise => assertPaise(vals.reduce((a, b) => a + assertPaise(b), 0));
-export const sub = (a: Paise, b: Paise): Paise => assertPaise(a - b);
+const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
+function bigToPaise(v: bigint, label = "amount"): Paise {
+  if (v > MAX_SAFE || v < -MAX_SAFE) throw new Error(`${label} exceeds safe integer paise range`);
+  return Number(v);
+}
+export const add = (...vals: Paise[]): Paise =>
+  bigToPaise(vals.reduce((a, b) => a + BigInt(assertPaise(b)), 0n));
+export const sub = (a: Paise, b: Paise): Paise =>
+  bigToPaise(BigInt(assertPaise(a)) - BigInt(assertPaise(b)));
 export const mulQty = (unitPaise: Paise, qty: number): Paise => {
+  assertPaise(unitPaise, "unit price");
   if (!Number.isSafeInteger(qty) || qty < 0) throw new Error("Quantity must be a non-negative integer");
-  return assertPaise(unitPaise * qty);
+  return bigToPaise(BigInt(unitPaise) * BigInt(qty), "line subtotal");
 };
+
+/**
+ * Exact largest-remainder allocation of `totalPaise` across line subtotals.
+ * BigInt only — no floating-point intermediates (ORB-006). Ties break by
+ * larger exact remainder, then larger line, then lower index (deterministic;
+ * mirrors the SQL allocation ordering by remainder desc).
+ */
+export function allocateProportional(totalPaise: Paise, lineSubtotals: Paise[]): Paise[] {
+  assertPaise(totalPaise, "allocation total");
+  if (totalPaise < 0) throw new Error("Allocation total cannot be negative");
+  lineSubtotals.forEach((v) => { assertPaise(v, "line subtotal"); if (v < 0) throw new Error("Line subtotal cannot be negative"); });
+  const subtotal = lineSubtotals.reduce((a, b) => a + BigInt(b), 0n);
+  if (subtotal === 0n) {
+    if (totalPaise !== 0) throw new Error("Cannot allocate a positive total over zero subtotal");
+    return lineSubtotals.map(() => 0);
+  }
+  if (BigInt(totalPaise) > subtotal) throw new Error("Allocation total exceeds subtotal");
+  const parts = lineSubtotals.map((line, i) => {
+    const num = BigInt(totalPaise) * BigInt(line);
+    return { i, base: num / subtotal, rem: num % subtotal, line };
+  });
+  const alloc = parts.map((x) => x.base);
+  let remainder = BigInt(totalPaise) - alloc.reduce((a, b) => a + b, 0n);
+  const order = [...parts].sort((a, b) =>
+    a.rem !== b.rem ? (a.rem > b.rem ? -1 : 1) : b.line - a.line || a.i - b.i);
+  for (const o of order) { if (remainder <= 0n) break; alloc[o.i] += 1n; remainder -= 1n; }
+  return alloc.map((v) => Number(v));
+}
 
 /** Percentage of an amount using basis points (5% = 500), rounded half-up to nearest paise. */
 export function percentOf(amountPaise: Paise, basisPoints: number): Paise {
+  assertPaise(amountPaise);
   if (!Number.isSafeInteger(basisPoints) || basisPoints < 0) throw new Error("basisPoints must be a non-negative integer");
   const numerator = BigInt(amountPaise) * BigInt(basisPoints);
   const denom = 10000n;
   const rounded = numerator >= 0n
     ? (numerator + denom / 2n) / denom
     : -((-numerator + denom / 2n) / denom);
-  return Number(rounded);
+  return bigToPaise(rounded, "percentage amount");
 }
 
 /** Ratio as percent number (e.g. 80 for 80%), or null when denominator is 0. */
 export function percentRatio(numerator: Paise, denominator: Paise): number | null {
+  assertPaise(numerator, "ratio numerator");
+  assertPaise(denominator, "ratio denominator");
   if (denominator === 0) return null;
   return (numerator / denominator) * 100;
 }
@@ -76,9 +116,16 @@ export function formatPercent(ratio: number | null): string {
 
 /** Escape a CSV cell, including formula-injection neutralization. */
 export function csvCell(value: string | number): string {
-  let s = String(value);
-  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
-  if (/[",\n]/.test(s)) s = '"' + s.replace(/"/g, '""') + '"';
+  // Typed numbers are never formulas: a negative amount_paise must export
+  // as -500, not the text '-500. Only string cells are neutralized,
+  // including when whitespace precedes the formula character.
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new Error(`CSV number cell must be finite, got ${value}`);
+    return String(value);
+  }
+  let s = value;
+  if (/^\s*[=+\-@|]/.test(s) || /^[\t\r]/.test(s)) s = "'" + s;
+  if (/[",\n\r]/.test(s)) s = '"' + s.replace(/"/g, '""') + '"';
   return s;
 }
 export function toCsv(rows: (string | number)[][]): string {
@@ -87,6 +134,7 @@ export function toCsv(rows: (string | number)[][]): string {
 
 /** Parse CSV text (RFC4180-ish: quotes, commas, CRLF). Returns rows of strings. */
 export function parseCsv(text: string): string[][] {
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1); // Excel BOM
   const rows: string[][] = [];
   let row: string[] = [], cell = "", inQuotes = false;
   for (let i = 0; i < text.length; i++) {
@@ -94,7 +142,8 @@ export function parseCsv(text: string): string[][] {
     if (inQuotes) {
       if (c === '"') { if (text[i + 1] === '"') { cell += '"'; i++; } else inQuotes = false; }
       else cell += c;
-    } else if (c === '"') inQuotes = true;
+    } else if (c === '"' && cell === "") inQuotes = true;
+    else if (c === '"') cell += c; // quote inside an unquoted field is literal
     else if (c === ",") { row.push(cell); cell = ""; }
     else if (c === "\n" || c === "\r") {
       if (c === "\r" && text[i + 1] === "\n") i++;
@@ -103,6 +152,7 @@ export function parseCsv(text: string): string[][] {
       row = [];
     } else cell += c;
   }
+  if (inQuotes) throw new Error("Unterminated quoted CSV field");
   row.push(cell);
   if (row.some((v) => v.trim() !== "")) rows.push(row);
   return rows;

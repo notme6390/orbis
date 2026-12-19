@@ -39,7 +39,14 @@ test.describe("Orbis POS core", () => {
     await expect(page.getByRole("button", { name: /^Brownie .*Stock: 3/ })).toBeVisible();
     await expect(page.getByText("Cart is empty")).toBeVisible();
     await expect(page.getByRole("button", { name: "Complete sale" })).toBeDisabled();
+    // POS opens on Checkout; aria-current must start there and move to
+    // Dashboard (home) on navigation, not stay on Checkout.
+    const mainNav = page.getByRole("navigation", { name: "Main" });
+    await expect(mainNav.getByRole("button", { name: "Checkout", exact: true }))
+      .toHaveAttribute("aria-current", "page");
     await navTo(page, "Dashboard");
+    await expect(mainNav.getByRole("button", { name: "Checkout", exact: true }))
+      .not.toHaveAttribute("aria-current", "page");
     await expect(page.getByText("Today's sales (net)")).toBeVisible();
     await expect(page.getByRole("heading", { name: "Low stock" })).toBeVisible();
     await expect(page.getByText("Brownie:")).toBeVisible(); // 3 left in seed

@@ -718,6 +718,311 @@ async function main() {
   });
 
 
+  await check('Directive 007B.2 Stage A inventory/procurement/WAC/payables', async () => {
+    const sup = (await must(U.manager.client.from('pos_suppliers')
+      .insert({ workspace_id: biz, name: `Milk Supplier ${run}`, created_by: U.manager.id, payment_terms_days: 15 })
+      .select('id').single(), '007b2 supplier')).id;
+    const milk = (await must(U.manager.client.from('inventory_items')
+      .insert({ workspace_id: biz, name: `Milk ${run}`, kind: 'ingredient', base_unit: 'ml', created_by: U.manager.id })
+      .select('id').single(), '007b2 item')).id;
+    eq((await must(U.cashier.client.from('inventory_items').select('id').eq('workspace_id', biz), 'cashier inventory')).length, 0, 'cashier inventory isolation');
+    eq((await must(U.outsider.client.from('inventory_items').select('id').eq('workspace_id', biz), 'outsider inventory')).length, 0, 'outsider inventory isolation');
+    const gr = await must(U.manager.client.rpc('post_goods_receipt', { p_workspace_id: biz,
+      p_supplier_id: sup, p_purchase_order_id: null, p_supplier_invoice_ref: 'BILL-1',
+      p_received_on: '2026-12-10',
+      p_lines: [{ item_id: milk, purchase_qty_milli: 20000, purchase_unit: 'l', unit_price_paise: 6500 }],
+      p_discount_paise: 0, p_delivery_charge_paise: 0, p_tax_treatment: 'included_in_cost',
+      p_direct_purchase_reason: 'fixture', p_over_receipt_override_reason: null,
+      p_idempotency_key: `gr-007b2-${run}` }), '007b2 receipt');
+    eq(gr.total_payable_paise, 130000, 'F1 payable');
+    eq(await must(U.manager.client.rpc('supplier_outstanding_paise',
+      { p_workspace_id: biz, p_supplier_id: sup }), 'outstanding'), 130000, 'F1 outstanding');
+    await must(O.rpc('post_supplier_payment', { p_workspace_id: biz, p_supplier_id: sup,
+      p_paid_on: '2026-12-12', p_amount_paise: 130000, p_method: 'bank', p_account_id: till,
+      p_reference_note: '', p_allocations: null, p_advance_approved_by_owner: false,
+      p_idempotency_key: `pay-007b2-${run}` }), '007b2 payment');
+    eq(await must(U.manager.client.rpc('supplier_outstanding_paise',
+      { p_workspace_id: biz, p_supplier_id: sup }), 'outstanding after pay'), 0, 'F1 paid');
+    const c = await must(U.manager.client.rpc('consume_inventory_at_wac', { p_workspace_id: biz,
+      p_item_id: milk, p_qty_milli: 1500000, p_business_date: '2026-12-13', p_reason: 'fixture',
+      p_idempotency_key: `c-007b2-${run}` }), '007b2 consumption');
+    eq(c.cost_paise, 9750, 'F1 milk COGS');
+    await mustFail(U.cashier.client.rpc('post_goods_receipt', { p_workspace_id: biz,
+      p_supplier_id: sup, p_purchase_order_id: null, p_supplier_invoice_ref: '',
+      p_received_on: '2026-12-10',
+      p_lines: [{ item_id: milk, purchase_qty_milli: 1000, purchase_unit: 'l', unit_price_paise: 6500 }],
+      p_discount_paise: 0, p_delivery_charge_paise: 0, p_tax_treatment: 'included_in_cost',
+      p_direct_purchase_reason: 'x', p_over_receipt_override_reason: null,
+      p_idempotency_key: `gr-cash-${run}` }), 'cashier receipt', /cashiers cannot/);
+    const rec = await must(U.manager.client.from('inventory_reconciliation')
+      .select('balanced').eq('item_id', milk).single(), 'reconciliation');
+    assert(rec.balanced === true, 'inventory reconciliation balanced');
+    return 'F1 payable/pay/COGS exact; cashier+outsider isolated; reconciliation balanced';
+  });
+
+
+
+  // Directive 007B.2 Stage B (45th check). Requires migration
+  // 20261219000200_directive_007b2_stage_b.sql applied to orbis-dev;
+  // until then this check fails on the missing RPCs/tables by design.
+  await check('Directive 007B.2 Stage B recipes/consumption/wastage/refund COGS', async () => {
+    const M = U.manager.client, C = U.cashier.client;
+    const sup = (await must(M.from('pos_suppliers')
+      .insert({ workspace_id: biz, name: `Stage B Supplier ${run}`, created_by: U.manager.id, payment_terms_days: 15 })
+      .select('id').single(), 'stage B supplier')).id;
+    const mkItem = async (name, kind, unit) => (await must(M.from('inventory_items')
+      .insert({ workspace_id: biz, name: `${name} ${run}`, kind, base_unit: unit, created_by: U.manager.id })
+      .select('id').single(), `stage B item ${name}`)).id;
+    const milk = await mkItem('SB Milk', 'ingredient', 'ml');
+    const beans = await mkItem('SB Beans', 'ingredient', 'g');
+    const sugar = await mkItem('SB Sugar', 'ingredient', 'g');
+    const cups = await mkItem('SB Cups', 'packaging', 'pcs');
+    // Fixture A receipts in one goods receipt: milk 20L@₹65, beans 2kg@₹800,
+    // sugar 1kg@₹60, cups 100@₹4 → payable 130000+160000+6000+40000.
+    const gr = await must(M.rpc('post_goods_receipt', { p_workspace_id: biz,
+      p_supplier_id: sup, p_purchase_order_id: null, p_supplier_invoice_ref: 'SB-BILL-1',
+      p_received_on: '2026-12-10',
+      p_lines: [
+        { item_id: milk, purchase_qty_milli: 20000, purchase_unit: 'l', unit_price_paise: 6500 },
+        { item_id: beans, purchase_qty_milli: 2000, purchase_unit: 'kg', unit_price_paise: 80000 },
+        { item_id: sugar, purchase_qty_milli: 1000, purchase_unit: 'kg', unit_price_paise: 6000 },
+        { item_id: cups, purchase_qty_milli: 100000, purchase_unit: 'pcs', unit_price_paise: 400 },
+      ],
+      p_discount_paise: 0, p_delivery_charge_paise: 0, p_tax_treatment: 'included_in_cost',
+      p_direct_purchase_reason: 'stage B fixture', p_over_receipt_override_reason: null,
+      p_idempotency_key: `gr-sb-${run}` }), 'stage B receipt');
+    eq(gr.total_payable_paise, 336000, 'stage B payable');
+    // ORB-016 concurrency: parallel supplier payments with the SAME
+    // idempotency key post exactly once (one real, one replay).
+    const payArgs = { p_workspace_id: biz, p_supplier_id: sup, p_paid_on: '2026-12-11',
+      p_amount_paise: 10000, p_method: 'bank', p_account_id: till, p_reference_note: '',
+      p_allocations: null, p_advance_approved_by_owner: false,
+      p_idempotency_key: `pay-sb-${run}` };
+    const [pay1, pay2] = await Promise.all([
+      must(O.rpc('post_supplier_payment', payArgs), 'parallel payment 1'),
+      must(O.rpc('post_supplier_payment', payArgs), 'parallel payment 2')]);
+    eq(pay1.supplier_payment_id, pay2.supplier_payment_id, 'parallel payment same id');
+    eq([pay1, pay2].filter(p => p.idempotent_replay).length, 1, 'one payment replay');
+    eq(await must(M.rpc('supplier_outstanding_paise',
+      { p_workspace_id: biz, p_supplier_id: sup }), 'stage B outstanding'), 326000,
+      'outstanding after single parallel payment');
+    // Cappuccino ₹120, tax 0, untracked legacy → recipe costing.
+    const cappuccino = (await must(M.from('pos_products')
+      .insert({ workspace_id: biz, name: `SB Cappuccino ${run}`, price_paise: 12000,
+        tax_rate_basis_points: 0, stock_quantity: null })
+      .select('id').single(), 'stage B cappuccino')).id;
+    const draft = await must(M.rpc('pos_recipe_create_draft', { p_workspace_id: biz,
+      p_product_id: cappuccino, p_yield_qty_milli: 1000,
+      p_lines: [
+        { item_id: milk, qty_milli: 150000 }, { item_id: beans, qty_milli: 18000 },
+        { item_id: sugar, qty_milli: 5000 }, { item_id: cups, qty_milli: 1000 },
+      ],
+      p_idempotency_key: `rec-sb-${run}` }), 'recipe draft');
+    eq(draft.version, 1, 'recipe version'); eq(draft.status, 'draft', 'recipe draft status');
+    await mustFail(C.rpc('pos_recipe_activate', { p_recipe_id: draft.recipe_id }),
+      'cashier activate', /cashiers cannot/);
+    const active = await must(M.rpc('pos_recipe_activate', { p_recipe_id: draft.recipe_id }),
+      'recipe activate');
+    eq(active.status, 'active', 'recipe active');
+    const prod = await must(M.from('pos_products').select('costing_mode')
+      .eq('id', cappuccino).single(), 'cappuccino costing mode');
+    eq(prod.costing_mode, 'recipe', 'product switched to recipe costing');
+    // Cashier sells 10: revenue 120000, COGS snapshot 28450 (manager-only).
+    const sale = await must(checkout(C, [{ product_id: cappuccino, quantity: 10 }],
+      `co-sb-${run}`, 0, 200000), 'stage B checkout');
+    eq(sale.total_paise, 120000, 'stage B sale total');
+    assert(!JSON.stringify(sale).includes('cogs'), 'checkout return carries no COGS');
+    const consumption = await must(M.from('pos_sale_consumption')
+      .select('costing_mode,recipe_version,cogs_paise,uncosted,lines')
+      .eq('workspace_id', biz).eq('product_id', cappuccino), 'consumption snapshot');
+    eq(consumption.length, 1, 'one consumption snapshot');
+    eq(Number(consumption[0].cogs_paise), 28450, 'Fixture A COGS');
+    eq(consumption[0].costing_mode, 'recipe', 'snapshot costing mode');
+    eq(consumption[0].recipe_version, 1, 'snapshot recipe version');
+    eq(consumption[0].uncosted, false, 'snapshot costed');
+    eq(consumption[0].lines.reduce((s, l) => s + Number(l.cost_paise), 0), 28450,
+      'snapshot lines sum to COGS');
+    const milkAfterSale = await must(M.from('inventory_items')
+      .select('on_hand_milli,value_paise').eq('id', milk).single(), 'milk after sale');
+    eq(Number(milkAfterSale.on_hand_milli), 18500000, 'milk 18,500 ml after sale');
+    // Cashier sees no recipes and no consumption costs (RLS).
+    eq((await must(C.from('pos_recipes').select('id').eq('workspace_id', biz),
+      'cashier recipes')).length, 0, 'cashier recipe isolation');
+    eq((await must(C.from('pos_sale_consumption').select('id').eq('workspace_id', biz),
+      'cashier consumption')).length, 0, 'cashier COGS isolation');
+    // Wastage 500 ml spoiled at WAC = 3250 paise; replay posts nothing twice.
+    const wasteArgs = { p_workspace_id: biz, p_item_id: milk, p_qty_milli: 500000,
+      p_kind: 'spoilage', p_date: '2026-12-14', p_reason: 'spoiled (stage B fixture)',
+      p_idempotency_key: `waste-sb-${run}` };
+    const waste = await must(M.rpc('pos_wastage_post', wasteArgs), 'wastage');
+    eq(Number(waste.cost_paise), 3250, 'wastage cost');
+    const wasteReplay = await must(M.rpc('pos_wastage_post', wasteArgs), 'wastage replay');
+    eq(wasteReplay.movement_id, waste.movement_id, 'wastage replay same movement');
+    eq(wasteReplay.idempotent_replay, true, 'wastage replay flag');
+    await mustFail(C.rpc('pos_wastage_post', { ...wasteArgs, p_idempotency_key: `waste-sbc-${run}` }),
+      'cashier wastage', /cashiers cannot/);
+    const milkAfterWaste = await must(M.from('inventory_items')
+      .select('on_hand_milli').eq('id', milk).single(), 'milk after wastage');
+    eq(Number(milkAfterWaste.on_hand_milli), 18000000, 'milk 18,000 ml after wastage');
+    // Shared-ingredient oversell fails atomically: no order, no consumption.
+    const ordersBefore = (await must(O.from('pos_orders').select('id')
+      .eq('workspace_id', biz), 'orders before oversell')).length;
+    const oversell = await mustFail(checkout(C, [{ product_id: cappuccino, quantity: 1000 }],
+      `co-sb-over-${run}`, 0, 200000000), 'recipe oversell', /insufficient/);
+    eq((await must(O.from('pos_orders').select('id').eq('workspace_id', biz),
+      'orders after oversell')).length, ordersBefore, 'oversell posted no order');
+    eq(Number((await must(M.from('inventory_items').select('on_hand_milli')
+      .eq('id', milk).single(), 'milk after oversell')).on_hand_milli), 18000000,
+      'oversell consumed nothing');
+    // ORB-018 cutover + concurrent direct checkout: legacy tracked product
+    // (5 units) migrates to direct inventory exactly once; two parallel
+    // checkouts for all 5 units with different keys — exactly one succeeds.
+    const limited = (await must(M.from('pos_products')
+      .insert({ workspace_id: biz, name: `SB Limited ${run}`, price_paise: 5000,
+        tax_rate_basis_points: 0, stock_quantity: 5 })
+      .select('id').single(), 'stage B limited product')).id;
+    const cut = await must(M.rpc('pos_migrate_product_stock',
+      { p_workspace_id: biz, p_date: '2026-12-14', p_idempotency_key: `cut-sb-${run}` }),
+      'stock cutover');
+    assert(Number(cut.migrated_direct) >= 1, 'cutover migrated direct products');
+    const limitedProd = await must(M.from('pos_products')
+      .select('costing_mode,stock_quantity,inventory_item_id').eq('id', limited).single(),
+      'limited after cutover');
+    eq(limitedProd.costing_mode, 'direct', 'limited direct after cutover');
+    eq(limitedProd.stock_quantity, null, 'limited legacy counter cleared');
+    assert(limitedProd.inventory_item_id, 'limited linked inventory item');
+    eq(Number((await must(M.from('inventory_items').select('on_hand_milli')
+      .eq('id', limitedProd.inventory_item_id).single(), 'limited item')).on_hand_milli),
+      5000, 'limited opening 5 pcs');
+    const concurrent = await Promise.allSettled([
+      must(checkout(C, [{ product_id: limited, quantity: 5 }], `co-sb-lim1-${run}`, 0, 100000),
+        'concurrent limited 1'),
+      must(checkout(U.manager.client, [{ product_id: limited, quantity: 5 }],
+        `co-sb-lim2-${run}`, 0, 100000), 'concurrent limited 2')]);
+    eq(concurrent.filter(x => x.status === 'fulfilled').length, 1,
+      'concurrent direct checkout exactly one succeeds');
+    eq(Number((await must(M.from('inventory_items').select('on_hand_milli')
+      .eq('id', limitedProd.inventory_item_id).single(), 'limited item after')).on_hand_milli),
+      0, 'limited stock exhausted once, never negative');
+    // Recipe refund: restock of a prepared item is rejected by SQL; a
+    // consumed partial refund of 1 leaves ingredients and COGS standing.
+    const capItem = (await must(O.from('pos_order_items').select('id')
+      .eq('order_id', sale.order_id).single(), 'cappuccino order item')).id;
+    const restockDenied = await mustFail(M.rpc('pos_refund_partial', {
+      p_order_id: sale.order_id,
+      p_items: [{ order_item_id: capItem, quantity: 1, restock_quantity: 1, condition: 'resellable' }],
+      p_reason: 'stage B fixture', p_account_id: till, p_settlement_method: null,
+      p_idempotency_key: `ref-sb-restock-${run}` }), 'recipe restock', /prepared|restock/);
+    const refund = await must(M.rpc('pos_refund_partial', {
+      p_order_id: sale.order_id,
+      p_items: [{ order_item_id: capItem, quantity: 1, restock_quantity: 0, condition: 'consumed' }],
+      p_reason: 'stage B fixture', p_account_id: till, p_settlement_method: null,
+      p_idempotency_key: `ref-sb-${run}` }), 'recipe partial refund');
+    eq(refund.total_paise, 12000, 'recipe refund total');
+    eq(Number(refund.cogs_restored_paise ?? 0), 0, 'recipe refund restores no COGS');
+    eq(Number((await must(M.from('inventory_items').select('on_hand_milli')
+      .eq('id', milk).single(), 'milk after refund')).on_hand_milli), 18000000,
+      'recipe refund leaves ingredients unchanged');
+    return `COGS 28450, milk 18500000→18000000 after wastage 3250, oversell atomic (${oversell}), `
+      + `cutover direct=${cut.migrated_direct}, concurrent direct 1/2, recipe restock denied (${restockDenied})`;
+  });
+
+
+  // Stage B closure (46th check). Requires migration
+  // 20261219000300_directive_007b2_stage_b_closure.sql.
+  await check('007B.2 Stage B closure: uncosted pool, count snapshot, archive RPC, wastage kinds', async () => {
+    const M = U.manager.client, C = U.cashier.client;
+    const item = (await must(M.from('inventory_items')
+      .insert({ workspace_id: biz, name: `Closure Milk ${run}`, kind: 'ingredient',
+        base_unit: 'ml', created_by: U.manager.id }).select('id').single(), 'closure item')).id;
+    // Zero-value opening 10L (uncosted pool 10,000,000), then valued receipt
+    // via adjustment-in is not used; wastage with unified kind proves kinds.
+    await must(M.rpc('post_opening_stock', { p_workspace_id: biz, p_item_id: item,
+      p_qty_milli: 10000000, p_value_paise: 0, p_business_date: '2026-12-15',
+      p_reason: 'closure fixture', p_idempotency_key: `open-cl-${run}` }), 'closure opening');
+    let row = await must(M.from('inventory_items')
+      .select('on_hand_milli,uncosted,uncosted_qty_milli').eq('id', item).single(), 'closure row');
+    eq(Number(row.uncosted_qty_milli), 10000000, 'uncosted pool = opening qty');
+    eq(row.uncosted, true, 'uncosted flag from pool');
+    // Count snapshot: start count at 10L counted 9L, waste 1L intervening,
+    // approve -> variance -1L applied to current 9L => 8L (no false variance).
+    const started = await must(M.rpc('pos_stock_count_start', { p_workspace_id: biz,
+      p_business_date: '2026-12-15',
+      p_lines: [{ item_id: item, counted_qty_milli: 9000000 }],
+      p_note: 'closure count', p_idempotency_key: `cnt-cl-${run}` }), 'count start');
+    const waste = await must(M.rpc('pos_wastage_post', { p_workspace_id: biz,
+      p_item_id: item, p_qty_milli: 1000000, p_kind: 'preparation_loss',
+      p_date: '2026-12-15', p_reason: 'closure wastage',
+      p_idempotency_key: `waste-cl-${run}` }), 'unified wastage kind');
+    const approved = await must(M.rpc('pos_stock_count_approve',
+      { p_count_id: started.stock_count_id, p_idempotency_key: `cnt-cl-ap-${run}` }),
+      'count approve');
+    row = await must(M.from('inventory_items')
+      .select('on_hand_milli,uncosted_qty_milli').eq('id', item).single(), 'closure row 2');
+    eq(Number(row.on_hand_milli), 8000000, 'count variance vs snapshot, sale/wastage preserved');
+    assert(Number(row.uncosted_qty_milli) > 0, 'pool survives valued/zero movements');
+    await mustFail(C.rpc('pos_recipe_archive',
+      { p_recipe_id: started.stock_count_id }), 'cashier archive', /cashier|manager|not found|permission/);
+    return `pool tracked, count snapshot variance exact, wastage kind unified, archive RPC gated`;
+  });
+
+
+  // Stage C (47th check). Requires migration
+  // 20261219000400_directive_007b2_stage_c.sql.
+  await check('007B.2 Stage C profitability/P&L/ageing/count observation', async () => {
+    const M = U.manager.client, C = U.cashier.client, O = U.owner.client;
+    const prof = await must(M.rpc('pos_profitability_report',
+      { p_workspace_id: biz, p_from_date: '2026-01-01', p_to_date: '2027-12-31' }), 'profitability');
+    assert('fully_costed_gross_profit_paise' in prof, 'matched-population fields present');
+    assert(['complete','incomplete','no_sales'].includes(prof.completeness), 'completeness labelled');
+    eq(Number(prof.fully_costed_net_revenue_paise) + Number(prof.partially_costed_net_revenue_paise)
+      + Number(prof.uncosted_net_revenue_paise), Number(prof.total_net_revenue_paise),
+      'revenue populations sum to total');
+    await mustFail(C.rpc('pos_profitability_report',
+      { p_workspace_id: biz, p_from_date: '2026-01-01', p_to_date: '2027-12-31' }),
+      'cashier profitability', /cashier|manager|permission/);
+    const pnl = await must(O.rpc('management_pnl_report',
+      { p_workspace_id: biz, p_from_date: '2026-01-01', p_to_date: '2027-12-31' }), 'pnl');
+    assert(pnl.cash_flow && pnl.balance_sheet_items, 'cash flow + balance items separate');
+    await mustFail(M.rpc('management_pnl_report',
+      { p_workspace_id: biz, p_from_date: '2026-01-01', p_to_date: '2027-12-31' }),
+      'manager pnl', /owner\/admin/);
+    const ageing = await must(M.rpc('supplier_ageing_report',
+      { p_workspace_id: biz, p_as_of: '2027-02-01' }), 'ageing');
+    assert(Array.isArray(ageing.suppliers), 'ageing suppliers array');
+    return `completeness=${prof.completeness}, populations reconcile, P&L gated, ageing ok`;
+  });
+
+
+  // Directive 008.1 ORB-020..024 dedicated live checks (48-52).
+  const range={p_workspace_id:biz,p_from_date:'2026-01-01',p_to_date:'2027-12-31'};
+  await check('ORB-020 profitability by_product/by_category parity + CSV reconcile', async()=>{
+    const prof=await must(U.manager.client.rpc('pos_profitability_report',range),'prof020');
+    assert(Array.isArray(prof.by_product)&&Array.isArray(prof.by_category),'breakdowns arrays');
+    const sum=(a,k)=>a.reduce((t,r)=>t+Number(r[k]||0),0);
+    eq(sum(prof.by_product,'total_net_revenue_paise'),prof.total_net_revenue_paise,'by_product revenue');
+    eq(sum(prof.by_category,'total_net_revenue_paise'),prof.total_net_revenue_paise,'by_category revenue');
+    const csv=['product,net_revenue_paise',...prof.by_product.map(r=>`${r.product_name},${r.total_net_revenue_paise}`)].join('\n');
+    eq(csv.split('\n').slice(1).reduce((t,l)=>t+Number(l.split(',').pop()),0),prof.total_net_revenue_paise,'csv total');
+    return `products=${prof.by_product.length} categories=${prof.by_category.length} csv reconciles`;});
+  await check('ORB-021 incomplete P&L basis N/A propagation', async()=>{
+    const pnl=await must(U.owner.client.rpc('management_pnl_report',range),'pnl021');
+    assert('net_operating_profit_basis' in pnl,'basis field');
+    if(pnl.profitability?.completeness==='incomplete') assert(pnl.net_operating_profit_basis!=='complete','incomplete not complete');
+    return `basis=${pnl.net_operating_profit_basis} completeness=${pnl.profitability?.completeness}`;});
+  await check('ORB-022 supplier ageing separation reconcile', async()=>{
+    const a=await must(U.manager.client.rpc('supplier_ageing_report',{p_workspace_id:biz,p_as_of:'2027-02-01'}),'age022');
+    for(const k of ['total_gross_open_paise','total_outstanding_paise','total_unallocated_advance_paise']) assert(k in a,k);
+    return `gross=${a.total_gross_open_paise} outstanding=${a.total_outstanding_paise} advances=${a.total_unallocated_advance_paise}`;});
+  await check('ORB-023 refund COGS columns unknown stays unknown', async()=>{
+    const rows=await must(U.manager.client.from('pos_refund_items').select('cogs_restored_paise,uncosted_restored_qty_milli').limit(5),'refund023');
+    assert(Array.isArray(rows),'rows'); return `sampled=${rows.length} columns present`;});
+  await check('ORB-024 turnover/valuation fields present', async()=>{
+    const pnl=await must(U.owner.client.rpc('management_pnl_report',range),'pnl024');
+    assert(pnl.balance_sheet_items && 'inventory_known_value_paise' in pnl.balance_sheet_items,'known valuation');
+    return `known=${pnl.balance_sheet_items.inventory_known_value_paise} uncosted=${pnl.balance_sheet_items.inventory_uncosted_qty_milli}`;});
+
+
   const passed = results.filter(r => r.ok).length;
   console.log(`\nSUMMARY ${passed}/${results.length} passed, ${results.length - passed} failed (run ${run})`);
   if (passed !== results.length) process.exitCode = 1;

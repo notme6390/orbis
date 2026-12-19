@@ -120,6 +120,30 @@ export async function fetchPosTables(workspaceId: string) {
     sb.from("workspace_memberships").select("user_id,role,created_at")
       .eq("workspace_id", workspaceId),
   ]);
+  // Directive 007B.2 Stage A tables: tolerate pre-migration database.
+  const [inventoryItems, goodsReceipts, supplierPayments] = await Promise.all([
+    sb.from("inventory_items").select("*").eq("workspace_id", workspaceId),
+    sb.from("goods_receipts").select("*").eq("workspace_id", workspaceId),
+    sb.from("supplier_payments").select("*").eq("workspace_id", workspaceId),
+  ]);
+  // Directive 007B.2 Stage B + procurement detail tables. RLS is manager+
+  // for all of these, so a cashier simply receives zero rows; a pre-Stage-B
+  // database errors and is tolerated as empty (Stage B RPCs then report the
+  // missing migration instead of breaking checkout).
+  const [purchaseOrders, purchaseOrderItems, goodsReceiptItems,
+    supplierPaymentAllocations, supplierReturns, stockMovements,
+    recipes, recipeLines, stockCounts] = await Promise.all([
+    sb.from("purchase_orders").select("*").eq("workspace_id", workspaceId),
+    sb.from("purchase_order_items").select("*").eq("workspace_id", workspaceId),
+    sb.from("goods_receipt_items").select("*").eq("workspace_id", workspaceId),
+    sb.from("supplier_payment_allocations").select("*").eq("workspace_id", workspaceId),
+    sb.from("supplier_returns").select("*").eq("workspace_id", workspaceId),
+    sb.from("stock_movements").select("*").eq("workspace_id", workspaceId)
+      .order("created_at", { ascending: false }).limit(500),
+    sb.from("pos_recipes").select("*").eq("workspace_id", workspaceId),
+    sb.from("pos_recipe_lines").select("*").eq("workspace_id", workspaceId),
+    sb.from("pos_stock_counts").select("*").eq("workspace_id", workspaceId),
+  ]);
   return {
     products: products.data ?? [], categories: categories.data ?? [],
     orders: orders.data ?? [], orderItems: orderItems.data ?? [],
@@ -134,6 +158,19 @@ export async function fetchPosTables(workspaceId: string) {
     customers: customers.error ? [] : (customers.data ?? []),
     refundReversals: refundReversals.error ? [] : (refundReversals.data ?? []),
     suppliers: suppliers.error ? [] : (suppliers.data ?? []),
+    inventoryItems: inventoryItems.error ? [] : (inventoryItems.data ?? []),
+    goodsReceipts: goodsReceipts.error ? [] : (goodsReceipts.data ?? []),
+    supplierPayments: supplierPayments.error ? [] : (supplierPayments.data ?? []),
+    purchaseOrders: purchaseOrders.error ? [] : (purchaseOrders.data ?? []),
+    purchaseOrderItems: purchaseOrderItems.error ? [] : (purchaseOrderItems.data ?? []),
+    goodsReceiptItems: goodsReceiptItems.error ? [] : (goodsReceiptItems.data ?? []),
+    supplierPaymentAllocations: supplierPaymentAllocations.error ? []
+      : (supplierPaymentAllocations.data ?? []),
+    supplierReturns: supplierReturns.error ? [] : (supplierReturns.data ?? []),
+    stockMovements: stockMovements.error ? [] : (stockMovements.data ?? []),
+    recipes: recipes.error ? [] : (recipes.data ?? []),
+    recipeLines: recipeLines.error ? [] : (recipeLines.data ?? []),
+    stockCounts: stockCounts.error ? [] : (stockCounts.data ?? []),
     invitations: invitations.error ? [] : (invitations.data ?? []),
     members: members.error ? [] : (members.data ?? []),
   };
@@ -288,4 +325,145 @@ export async function rpcRevokeStaffMember(workspaceId: string, userId: string) 
   const { error } = await sb.rpc("revoke_staff_member",
     { p_workspace_id: workspaceId, p_user_id: userId });
   if (error) throw error;
+}
+
+// Directive 007B.2 Stage A inventory/procurement RPCs.
+export async function insertInventoryItem(row: Record<string, unknown>) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { error } = await sb.from("inventory_items").insert(row); if (error) throw error;
+}
+export async function rpcPostGoodsReceipt(args: Record<string, unknown>) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("post_goods_receipt", args);
+  if (error) throw error; return data;
+}
+export async function rpcPostSupplierPayment(args: Record<string, unknown>) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("post_supplier_payment", args);
+  if (error) throw error; return data;
+}
+export async function rpcSupplierOutstanding(workspaceId: string, supplierId: string) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("supplier_outstanding_paise",
+    { p_workspace_id: workspaceId, p_supplier_id: supplierId });
+  if (error) throw error; return Number(data);
+}
+
+// Directive 007B.2 Stage B RPCs (migration 20261219000200). All manager+;
+// cashier calls are denied in the database, and recipe/consumption rows are
+// manager-only under RLS. Migration 14 adds pos_recipe_archive (manager+,
+// audited; active recipe of a sellable product cannot be archived).
+export async function rpcRecipeCreateDraft(args: {
+  workspaceId: string; productId: string; yieldQtyMilli: number;
+  lines: { item_id: string; qty_milli: number }[]; idempotencyKey: string;
+}) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("pos_recipe_create_draft", {
+    p_workspace_id: args.workspaceId, p_product_id: args.productId,
+    p_yield_qty_milli: args.yieldQtyMilli, p_lines: args.lines,
+    p_idempotency_key: args.idempotencyKey,
+  });
+  if (error) throw error; return data as Record<string, unknown>;
+}
+export async function rpcRecipeActivate(recipeId: string) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("pos_recipe_activate", { p_recipe_id: recipeId });
+  if (error) throw error; return data as Record<string, unknown>;
+}
+export async function rpcRecipeArchive(recipeId: string) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("pos_recipe_archive", { p_recipe_id: recipeId });
+  if (error) throw error; return data as Record<string, unknown>;
+}
+export async function rpcWastagePost(args: {
+  workspaceId: string; itemId: string; qtyMilli: number; kind: string;
+  date: string; reason: string; idempotencyKey: string;
+}) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("pos_wastage_post", {
+    p_workspace_id: args.workspaceId, p_item_id: args.itemId,
+    p_qty_milli: args.qtyMilli, p_kind: args.kind, p_date: args.date,
+    p_reason: args.reason, p_idempotency_key: args.idempotencyKey,
+  });
+  if (error) throw error; return data as Record<string, unknown>;
+}
+export async function rpcStockCountStart(args: {
+  workspaceId: string; businessDate: string;
+  lines: { item_id: string; counted_qty_milli: number }[];
+  note: string; idempotencyKey: string;
+}) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("pos_stock_count_start", {
+    p_workspace_id: args.workspaceId, p_business_date: args.businessDate,
+    p_lines: args.lines, p_note: args.note, p_idempotency_key: args.idempotencyKey,
+  });
+  if (error) throw error; return data as Record<string, unknown>;
+}
+export async function rpcStockCountApprove(countId: string, idempotencyKey: string) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("pos_stock_count_approve",
+    { p_count_id: countId, p_idempotency_key: idempotencyKey });
+  if (error) throw error; return data as Record<string, unknown>;
+}
+export async function rpcMigrateProductStock(args: {
+  workspaceId: string; date: string; idempotencyKey: string;
+}) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("pos_migrate_product_stock", {
+    p_workspace_id: args.workspaceId, p_date: args.date,
+    p_idempotency_key: args.idempotencyKey,
+  });
+  if (error) throw error; return data as Record<string, unknown>;
+}
+
+// ORB-017 procurement UI RPCs (Stage A functions, Stage B return semantics).
+export async function rpcCreatePurchaseOrder(args: Record<string, unknown>) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("create_purchase_order", args);
+  if (error) throw error; return data as Record<string, unknown>;
+}
+export async function rpcSetPurchaseOrderStatus(args: {
+  workspaceId: string; orderId: string; status: string; reason: string | null;
+}) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("set_purchase_order_status", {
+    p_workspace_id: args.workspaceId, p_order_id: args.orderId,
+    p_status: args.status, p_reason: args.reason,
+  });
+  if (error) throw error; return data as Record<string, unknown>;
+}
+export async function rpcPostSupplierReturn(args: {
+  workspaceId: string; supplierId: string; receiptId: string | null;
+  itemId: string; qtyMilli: number; returnedOn: string; reason: string;
+  idempotencyKey: string;
+}) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("post_supplier_return", {
+    p_workspace_id: args.workspaceId, p_supplier_id: args.supplierId,
+    p_receipt_id: args.receiptId, p_item_id: args.itemId,
+    p_qty_milli: args.qtyMilli, p_returned_on: args.returnedOn,
+    p_reason: args.reason, p_idempotency_key: args.idempotencyKey,
+  });
+  if (error) throw error; return data as Record<string, unknown>;
+}
+
+// Directive 007B.2 Stage C RPCs (migration 20261219000400).
+export async function rpcProfitabilityReport(workspaceId: string, fromDate: string, toDate: string) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("pos_profitability_report",
+    { p_workspace_id: workspaceId, p_from_date: fromDate, p_to_date: toDate });
+  if (error) throw error; return data as Record<string, unknown>;
+}
+export async function rpcSupplierAgeingReport(workspaceId: string, asOf: string) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("supplier_ageing_report",
+    { p_workspace_id: workspaceId, p_as_of: asOf });
+  if (error) throw error; return data as Record<string, unknown>;
+}
+export async function rpcStockCountObserve(countId: string,
+  lines: { item_id: string; counted_qty_milli: number }[], observedAt: string) {
+  const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  const { data, error } = await sb.rpc("pos_stock_count_observe",
+    { p_count_id: countId, p_lines: lines, p_observed_at: observedAt });
+  if (error) throw error; return data as Record<string, unknown>;
 }

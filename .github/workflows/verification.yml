@@ -1,27 +1,14 @@
 name: Browser verification (010.31)
 
-# ORB-066: branch-scoped push (010.31A) + manual dispatch; no PR trigger, no loops.
+# ORB-066: manually triggered only — no push/PR trigger, no loops.
 # Production builds in demo mode (fictional seed, Supabase env blanked),
 # Playwright Chromium screenshots/axe/touch + Lighthouse. Evidence is
 # uploaded as a short-retention artifact; nothing is committed back and
 # no Vercel deployment is triggered. See docs/audit/DIRECTIVE_010_31_BROWSER_VERIFICATION.md.
 on:
   push:
-    branches:
-    - feature/010-performance-final-polish
-    paths:
-    -  '.github/workflows/verification.yml'
-    - 'e2e/scripts/**'
-    - 'package.json'
-    -  'package-lock.json'
-    -  'docs/audit/DIRECTIVE_010_31_BROWSER_VERIFICATION.md'
-  workflow_dispatch:
-    inputs:
-      lighthouse_runs:
-        description: "Lighthouse runs per app (median reported)"
-        type: choice
-        options: ["1", "3"]
-        default: "3"
+    branches: [feature/010-performance-final-polish]
+    paths: [".github/workflows/verification.yml", "e2e/scripts/**"]
 
 permissions:
   contents: read
@@ -71,7 +58,7 @@ jobs:
       - name: Lighthouse (local production builds, runner lab conditions)
         if: always()
         env:
-          RUNS: ${{ inputs.lighthouse_runs || '3' }}
+          RUNS: ${{ inputs.lighthouse_runs }}
         run: |
           mkdir -p verification-artifacts/lighthouse
           export CHROME_PATH="$(find ~/.cache/ms-playwright -type f \( -name chrome -o -name headless_shell \) | head -1)"

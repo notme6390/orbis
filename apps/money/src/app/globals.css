@@ -1,10 +1,60 @@
 @tailwind base; @tailwind components; @tailwind utilities;
-:root { color-scheme: light; } .dark { color-scheme: dark; }
-body { font-family: Inter, "Plus Jakarta Sans", system-ui, sans-serif; }
-:focus-visible { outline: 3px solid #10B981; outline-offset: 2px; border-radius: 6px; }
-input, select, textarea { @apply w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-50; }
-label { @apply block text-xs font-medium text-slate-500 mb-1; }
-.btn { @apply inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-500 disabled:opacity-50; }
-.btn-ghost { @apply inline-flex items-center gap-2 rounded-xl border border-slate-300 px-3 py-2 text-sm font-medium hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800; }
-.chip { @apply rounded-full px-3 py-1 text-xs font-medium; }
-@media print { .no-print { display: none !important; } body { background: white; } }
+/* ORB-025: locally bundled OFL fonts (see packages/ui/fonts/LICENSE-*.txt); no external requests */
+@font-face{font-family:"Inter Variable";font-style:normal;font-display:swap;font-weight:100 900;src:url("../../../../packages/ui/fonts/InterVariable.woff2") format("woff2-variations");unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
+@font-face{font-family:"Inter Variable";font-style:normal;font-display:swap;font-weight:100 900;src:url("../../../../packages/ui/fonts/InterVariableExt.woff2") format("woff2-variations");unicode-range:U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C4,U+2113,U+2C60-2C7F,U+A720-A7FF}
+@font-face{font-family:"Newsreader Variable";font-style:normal;font-display:swap;font-weight:200 800;src:url("../../../../packages/ui/fonts/NewsreaderVariable.woff2") format("woff2-variations");unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
+@font-face{font-family:"Newsreader Variable";font-style:normal;font-display:swap;font-weight:200 800;src:url("../../../../packages/ui/fonts/NewsreaderVariableExt.woff2") format("woff2-variations");unicode-range:U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C4,U+2113,U+2C60-2C7F,U+A720-A7FF}
+/* ORBIS Observatory (010.1 Stage1): semantic tokens, per-app accent via body[data-app] */
+:root{color-scheme:light;--bg:#F7F4EE;--surface:#FFFDF8;--surface-2:#F1EBDF;--border:#E0D6C2;--text:#17211C;--text-muted:#556158;--accent:#0B7A55;--accent-ink:#fff;--pos:#0B7A55;--neg:#B3261E;--warn:#8A5806;--info:#1D4ED8;--navy:#0C1A24;--focus:#0B7A55;--radius:4px;--r-nav:0px;--r-badge:2px;--r-control:4px;--r-dialog:6px;--shadow:0 1px 0 rgba(12,26,36,.06);--font-ui:"Inter Variable",Inter,"Plus Jakarta Sans",system-ui,-apple-system,"Segoe UI",sans-serif;--font-display:"Newsreader Variable",Newsreader,"Iowan Old Style",Georgia,serif;--font-mono:ui-monospace,Menlo,Consolas,monospace}
+body[data-app="pos"]{--accent:#9A5B13;--focus:#9A5B13}
+body[data-app="one"]{--accent:#1D4ED8;--focus:#1D4ED8}
+.dark{color-scheme:dark;--bg:#0C1A24;--surface:#12242F;--surface-2:#18303D;--border:#2A4757;--text:#EDF2EE;--text-muted:#ACBBAF;--accent:#2FBF8F;--accent-ink:#06231A;--pos:#2FBF8F;--neg:#FF8A80;--warn:#F2C063;--info:#8AB4FF;--focus:#2FBF8F}
+.dark body[data-app="pos"]{--accent:#E8A44C;--focus:#E8A44C;--accent-ink:#2A1A02}
+.dark body[data-app="one"]{--accent:#8AB4FF;--focus:#8AB4FF;--accent-ink:#0A1F44}
+body{font-family:var(--font-ui);background:var(--bg);color:var(--text);font-variant-numeric:tabular-nums}
+.font-display{font-family:var(--font-display);font-variant-numeric:tabular-nums lining-nums}
+.font-mono2{font-family:var(--font-mono)} .tnum{font-variant-numeric:tabular-nums}
+:focus-visible{outline:3px solid var(--focus);outline-offset:2px;border-radius:2px}
+input,select,textarea{@apply w-full rounded-[4px] px-3 py-2 text-sm;min-height:44px;background:var(--surface);border:1px solid var(--border);color:var(--text)}
+label{@apply block text-xs font-semibold mb-1;color:var(--text-muted)}
+.btn{@apply inline-flex items-center justify-center gap-2 rounded-[4px] px-4 py-2 text-sm font-semibold;min-height:44px;background:var(--accent);color:var(--accent-ink);transition:filter .15s ease}
+.btn:hover{filter:brightness(1.08)} .btn:disabled{opacity:.5;pointer-events:none}
+.btn-ghost{@apply inline-flex items-center justify-center gap-2 rounded-[4px] px-3 py-2 text-sm font-medium;min-height:44px;border:1px solid var(--border);color:var(--text);background:transparent}
+.btn-ghost:hover{background:var(--surface-2)}
+.chip{@apply px-2 py-1 text-[11px] font-bold uppercase tracking-wider;border-radius:var(--r-badge);border:1px solid var(--border)}
+.panel{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow)}
+.muted{color:var(--text-muted)}
+table{font-variant-numeric:tabular-nums} th{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--text-muted);text-align:left}
+td,th{padding:.5rem .6rem;border-bottom:1px solid var(--border)}
+.skeleton{border-radius:4px;background:linear-gradient(100deg,var(--surface-2) 40%,var(--border) 50%,var(--surface-2) 60%);background-size:200% 100%;animation:orbis-shimmer 1.4s infinite}
+@keyframes orbis-shimmer{to{background-position:-200% 0}}
+@keyframes orbis-rise{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.rise{animation:orbis-rise .25s ease-out both}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}}
+@media print{.no-print{display:none!important}body{background:white;color:black}}
+
+button.chip{min-height:44px}
+
+/* token-map legacy utilities (ORB-027) */
+.text-slate-500{color:var(--text-muted)!important}
+.text-amber-600{color:var(--warn)!important}
+.text-red-600{color:var(--neg)!important}
+
+/* 010.6 rectangular Observatory: centralised radii, no pills */
+.rounded-full{border-radius:var(--r-badge)!important}
+.rounded-xl,.rounded-2xl,.rounded-lg,.rounded-md{border-radius:var(--r-control)!important}
+.eyebrow{font-size:11px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:var(--accent)}
+.section-title{font-family:var(--font-display);font-size:22px;font-weight:600;line-height:1.15}
+.hero-panel{background:var(--navy);color:#EDF2EE;border:1px solid #1D3A4A;border-radius:var(--r-control);position:relative;overflow:hidden}
+.hero-panel::after{content:"";position:absolute;right:-70px;top:-90px;width:280px;height:280px;border:1px solid rgba(47,191,143,.35);border-radius:50%;box-shadow:0 0 0 34px rgba(47,191,143,.05),0 0 0 72px rgba(47,191,143,.04);pointer-events:none}
+.ledger-row{transition:background .12s ease}.ledger-row:hover{background:var(--surface-2)}
+.accent-top{border-top:3px solid var(--accent)}
+.num{text-align:right;font-variant-numeric:tabular-nums}
+th.num{text-align:right}
+input[type="month"],input[type="date"]{font-variant-numeric:tabular-nums}
+::selection{background:var(--accent);color:var(--accent-ink)}
+
+/* 010.8 auth composition */
+.auth-card input{background:#0F2432;border-color:#334155;color:#EDF2EE}
+.auth-card input::placeholder{color:#94A3B8}
+.auth-shell{background-image:radial-gradient(600px 300px at 85% -5%,rgba(47,191,143,.14),transparent 60%)}

@@ -125,9 +125,20 @@ export function Shell(props: {
   appName: string; tagline: string; accent?: string;
   views: { id: string; label: string }[]; view: string; setView: (v: string) => void;
   userLabel: string; onSignOut?: () => void; children: React.ReactNode;
+  /** Stage 2 (010.5/010.6): Money uses a desktop sidebar + mobile bottom
+      navigation; POS/One keep the top bar until their own stages. */
+  layout?: "top" | "sidebar";
+  icons?: Record<string, React.ReactNode>;
 }) {
   const [dark, setDark] = useState(false);
   const [online, setOnline] = useState(true);
+  const [palette, setPalette] = useState(false); const [paletteQ, setPaletteQ] = useState("");
+  const [moreOpen, setMoreOpen] = useState(false);
+  const sidebar = props.layout === "sidebar";
+  useEffect(() => { const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); setPalette((v) => !v); }
+      if (e.key === "Escape") { setPalette(false); setMoreOpen(false); } };
+    document.addEventListener("keydown", onKey); return () => document.removeEventListener("keydown", onKey); }, []);
   useEffect(() => {
     const saved = localStorage.getItem("orbis-theme");
     const isDark = saved ? saved === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches;
@@ -142,53 +153,109 @@ export function Shell(props: {
     document.documentElement.classList.toggle("dark", next);
     localStorage.setItem("orbis-theme", next ? "dark" : "light");
   };
+  const go = (id: string) => { props.setView(id); setMoreOpen(false); };
+  const currentLabel = props.views.find((v) => v.id === props.view)?.label ?? "";
+  const controls = (darkBg: boolean) => (
+    <>
+      <button className={`btn-ghost hidden min-h-[44px] px-2 py-1 text-xs sm:inline-flex ${darkBg ? "!border-slate-600 !text-slate-200" : ""}`} onClick={() => setPalette(true)} aria-label="⌘K Open navigation palette">⌘K</button>
+      <span className={`chip shrink-0 whitespace-nowrap ${SUPABASE_MODE ? "bg-blue-600 text-white" : "bg-amber-500 text-slate-900"}`}>
+        {SUPABASE_MODE ? "Supabase mode" : "Demo mode"}
+      </span>
+      <button className={`inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[4px] p-2 ${darkBg ? "text-white hover:bg-slate-800" : "hover:bg-[var(--surface-2)]"}`} style={darkBg ? undefined : { color: "var(--text)" }} onClick={toggleDark} aria-label="Toggle dark mode">
+        {dark ? <Sun size={18} /> : <Moon size={18} />}
+      </button>
+      {props.onSignOut && (
+        <button className={`inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[4px] p-2 ${darkBg ? "text-white hover:bg-slate-800" : "hover:bg-[var(--surface-2)]"}`} style={darkBg ? undefined : { color: "var(--text)" }} onClick={props.onSignOut} aria-label="Sign out"><LogOut size={18} /></button>
+      )}
+    </>
+  );
+  const navButtons = props.views.map((v, i) => {
+    const active = props.view === v.id;
+    const primary = i < 4;
+    return (
+      <button key={v.id} onClick={() => go(v.id)} aria-current={active ? "page" : undefined}
+        className={`${sidebar && !primary && !moreOpen ? "max-lg:hidden " : ""}flex min-h-[48px] items-center justify-center gap-1 px-2 py-2 text-[11px] font-semibold lg:min-h-[44px] lg:justify-start lg:gap-3 lg:px-3 lg:text-sm ${sidebar ? "flex-col lg:flex-row" : "whitespace-nowrap"}`}
+        style={active
+          ? { background: "rgba(255,255,255,.12)", color: "#fff", boxShadow: "inset 3px 0 0 var(--accent)" }
+          : { color: "#CBD5E1" }}>
+        {props.icons?.[v.id] ? <span aria-hidden="true" className="inline-flex shrink-0">{props.icons[v.id]}</span> : null}
+        <span>{v.label}</span>
+      </button>
+    );
+  });
   return (
     <div className="min-h-screen">
-      <TestEnvironmentBanner />
-      <header className="no-print sticky top-0 z-20 bg-midnight text-white shadow">
-        <div className="mx-auto flex max-w-6xl items-center gap-3 px-4 py-3">
+      <header className={`no-print z-30 text-white ${sidebar
+        ? "sticky top-0 lg:fixed lg:inset-y-0 lg:left-0 lg:flex lg:w-[264px] lg:flex-col"
+        : "sticky top-0"}`} style={{ background: "var(--navy)", borderRadius: "var(--r-nav)" }}>
+        <div className={`flex items-center gap-3 px-4 py-2 lg:py-3 ${sidebar ? "lg:border-b lg:border-slate-800 lg:px-5 lg:py-5" : "mx-auto max-w-6xl"}`}>
           <OrbitLogo size={34} accent={props.accent} />
           <div className="min-w-0 flex-1">
-            <p className="truncate font-bold leading-tight">{props.appName}</p>
-            <p className="truncate text-xs text-slate-300">{props.tagline}</p>
+            <h1 className="font-display truncate text-lg font-semibold leading-tight">{props.appName}</h1>
+            <p className="truncate text-xs text-slate-300 max-lg:hidden">{props.tagline}</p>
           </div>
-          <span className={`chip ${SUPABASE_MODE ? "bg-blue-600" : "bg-amber-500 text-slate-900"}`}>
-            {SUPABASE_MODE ? "Supabase mode" : "Demo mode"}
-          </span>
-          <button className="rounded-lg p-2 hover:bg-slate-800" onClick={toggleDark} aria-label="Toggle dark mode">
-            {dark ? <Sun size={18} /> : <Moon size={18} />}
-          </button>
-          {props.onSignOut && (
-            <button className="rounded-lg p-2 hover:bg-slate-800" onClick={props.onSignOut} aria-label="Sign out"><LogOut size={18} /></button>
-          )}
+          {!sidebar && controls(true)}
         </div>
-        <nav className="mx-auto flex max-w-6xl gap-1 overflow-x-auto px-4 pb-3" aria-label="Main">
-          {props.views.map((v) => (
-            <button key={v.id} onClick={() => props.setView(v.id)}
-              className={`whitespace-nowrap rounded-full px-3 py-1.5 text-sm font-medium ${props.view === v.id ? "bg-emerald-500 text-slate-900" : "bg-slate-800 text-slate-200 hover:bg-slate-700"}`}
-              aria-current={props.view === v.id ? "page" : undefined}>
-              {v.label}
+        <nav aria-label="Main" className={sidebar
+          ? `fixed inset-x-0 bottom-0 z-40 grid pb-[env(safe-area-inset-bottom)] lg:static lg:flex lg:flex-1 lg:flex-col lg:gap-1 lg:overflow-y-auto lg:px-3 lg:py-4 ${moreOpen ? "grid-cols-3 border-t-2 shadow-[0_-8px_24px_rgba(0,0,0,.35)]" : "grid-cols-5 border-t border-slate-800"} lg:border-t-0 lg:shadow-none`
+          : "mx-auto flex max-w-6xl gap-1 overflow-x-auto px-4 pb-3"}
+          style={{ background: "var(--navy)", borderRadius: "var(--r-nav)" }}>
+          {navButtons}
+          {sidebar && (
+            <button onClick={() => setMoreOpen((v) => !v)} aria-expanded={moreOpen}
+              className="flex min-h-[48px] flex-col items-center justify-center gap-1 px-2 py-2 text-[11px] font-semibold text-slate-300 lg:hidden">
+              <span aria-hidden="true" className="text-base leading-none">{moreOpen ? "✕" : "•••"}</span>
+              <span>{moreOpen ? "Close" : "More"}</span>
             </button>
-          ))}
+          )}
         </nav>
+        {sidebar && (
+          <div className="mt-auto hidden border-t border-slate-800 px-5 py-4 lg:block">
+            <p className="truncate text-xs text-slate-300">{props.userLabel}</p>
+            <p className="mt-1 text-[11px] uppercase tracking-widest text-slate-500">ORBIS · Observatory</p>
+          </div>
+        )}
       </header>
-      {!online && (
-        <div className="no-print flex items-center justify-center gap-2 bg-amber-100 px-4 py-2 text-sm text-amber-900" role="status">
-          <WifiOff size={16} /> You are offline. The app shell is available; new entries need a connection in Supabase mode. Demo data stays in this browser.
-        </div>
-      )}
-      {!SUPABASE_MODE && (
-        <div className="no-print bg-amber-50 px-4 py-2 text-center text-xs text-amber-800 dark:bg-amber-950 dark:text-amber-200" role="note">
-          Demo mode — fictional seed data, everything stays in this browser (localStorage). Set Supabase env vars for real accounts. Signed in as {props.userLabel}.
-        </div>
-      )}
-      <main className="mx-auto max-w-6xl px-4 py-5">{props.children}</main>
-      <footer className="no-print mx-auto max-w-6xl px-4 pb-8 text-center text-xs text-slate-500">
-        ORBIS — Your Financial Universe. Recording a payment or transfer does not move bank funds. Balances are user-recorded, not live bank balances.
-      </footer>
+      <div className={sidebar ? "lg:pl-[264px]" : ""}>
+        <TestEnvironmentBanner />
+        {sidebar && (
+          <div className="no-print sticky top-[50px] z-20 flex items-center justify-between border-b px-4 py-0 sm:px-6 lg:top-0 lg:py-1"
+            style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
+            <p className="eyebrow">{currentLabel}</p>
+            <div className="flex items-center gap-2" style={{ color: "var(--text)" }}>{controls(false)}</div>
+          </div>
+        )}
+        {palette && (
+          <div className="no-print fixed inset-0 z-50 flex items-start justify-center bg-black/50 p-3 pt-20" onClick={() => setPalette(false)}>
+            <div role="dialog" aria-modal="true" aria-label="Go to view" className="panel rise w-full max-w-md p-3" style={{ borderRadius: "var(--r-dialog)" }} onClick={(e) => e.stopPropagation()}>
+              <label>Go to<input autoFocus value={paletteQ} onChange={(e) => setPaletteQ(e.target.value)} placeholder="Type a view name…" /></label>
+              <div className="mt-2 grid gap-1">
+                {props.views.filter((v) => v.label.toLowerCase().includes(paletteQ.toLowerCase())).map((v) => (
+                  <button key={v.id} className="btn-ghost justify-start" onClick={() => { go(v.id); setPalette(false); setPaletteQ(""); }}>{v.label}</button>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+        {!online && (
+          <div className="no-print flex items-center justify-center gap-2 bg-amber-100 px-3 py-1.5 text-center text-[11px] leading-snug text-amber-900 sm:text-xs" role="status">
+            <WifiOff size={16} /> You are offline. The app shell is available; new entries need a connection in Supabase mode. Demo data stays in this browser.
+          </div>
+        )}
+        {!SUPABASE_MODE && (
+          <aside aria-label="Demo mode notice" className="no-print bg-amber-50 px-3 py-1.5 text-center text-[11px] leading-snug text-amber-800 dark:bg-amber-950 dark:text-amber-200 sm:text-xs" role="note">
+            Demo mode — fictional seed data, everything stays in this browser (localStorage). Set Supabase env vars for real accounts. Signed in as {props.userLabel}.
+          </aside>
+        )}
+        <main className={`mx-auto px-4 pb-[calc(5.5rem+env(safe-area-inset-bottom))] pt-4 sm:px-6 lg:py-5 lg:pb-10 ${sidebar ? "max-w-[1240px]" : "max-w-6xl sm:pb-8"}`}>{props.children}</main>
+        <footer className={`no-print mx-auto px-4 pb-24 text-center text-xs text-slate-500 lg:pb-8 ${sidebar ? "max-w-[1240px]" : "max-w-6xl"}`}>
+          ORBIS — Your Financial Universe. Recording a payment or transfer does not move bank funds. Balances are user-recorded, not live bank balances.
+        </footer>
+      </div>
     </div>
   );
 }
+
 
 /** Auth gate: real Supabase Auth when configured; labelled demo entry otherwise. */
 export function AuthGate(props: { appName: string; children: (user: { id: string; email: string }) => React.ReactNode }) {
@@ -197,6 +264,7 @@ export function AuthGate(props: { appName: string; children: (user: { id: string
   const [email, setEmail] = useState(""); const [password, setPassword] = useState("");
   const [msg, setMsg] = useState(""); const [busy, setBusy] = useState(false);
   const [demoName, setDemoName] = useState("");
+  const [checking, setChecking] = useState(SUPABASE_MODE);
 
   useEffect(() => {
     if (!SUPABASE_MODE) {
@@ -207,14 +275,19 @@ export function AuthGate(props: { appName: string; children: (user: { id: string
     const sb = supabaseBrowserClient(); if (!sb) return;
     sb.auth.getUser().then(({ data }) => {
       if (data.user) setUser({ id: data.user.id, email: data.user.email ?? "" });
-    });
+    }).catch(() => undefined).finally(() => setChecking(false));
     const { data: sub } = sb.auth.onAuthStateChange((_e, session) => {
-      setUser(session?.user ? { id: session.user.id, email: session.user.email ?? "" } : null);
+      setUser(session?.user ? { id: session.user.id, email: session.user.email ?? "" } : null); setChecking(false);
     });
     return () => sub.subscription.unsubscribe();
   }, []);
 
   if (user) return <>{props.children(user)}</>;
+  if (checking) return (
+    <main className="flex min-h-screen flex-col items-center justify-center px-4" style={{ background: "var(--navy)" }} role="status" aria-label="Checking session">
+      <OrbitLogo size={44} /><p className="mt-3 text-sm text-slate-300">Checking session…</p>
+      <div className="skeleton mt-4 h-2 w-40" aria-hidden="true" />
+    </main>);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault(); setBusy(true); setMsg("");
@@ -241,11 +314,24 @@ export function AuthGate(props: { appName: string; children: (user: { id: string
   };
 
   return (
-    <main className="flex min-h-screen flex-col items-center justify-center bg-midnight px-4 py-10 text-white">
-      <div className="mb-4 w-full max-w-sm"><TestEnvironmentBanner /></div>
-      <form onSubmit={submit} className="w-full max-w-sm rounded-3xl bg-slate-900 p-6 shadow-xl">
+    <main className="auth-shell flex min-h-screen flex-col items-center justify-center px-4 py-6 text-white sm:py-10" style={{background:"var(--navy)"}}>
+      <div className="mb-4 w-full max-w-3xl"><TestEnvironmentBanner /></div>
+      <div className="rise grid w-full max-w-3xl overflow-hidden rounded-[6px] border border-slate-700 shadow-xl md:grid-cols-[1fr_400px]">
+        <section aria-label="About Orbis" className="hero-panel hidden flex-col justify-between p-8 md:flex" style={{borderRadius:0,border:0}}>
+          <div className="relative z-10">
+            <p className="text-[11px] font-bold uppercase tracking-[.16em] text-emerald-300">ORBIS Observatory</p>
+            <p className="font-display mt-3 text-4xl font-semibold leading-tight">Your Financial<br />Universe.</p>
+            <p className="mt-3 max-w-xs text-sm leading-relaxed text-slate-300">Ledger, budgets, goals and reports — recorded by you, preserved by reversal, never silently edited.</p>
+          </div>
+          <ul className="relative z-10 mt-10 space-y-2 border-t border-slate-700 pt-4 text-sm text-slate-300">
+            <li>▲ Balances are user-recorded, not live bank balances</li>
+            <li>▲ Corrections by reversal — history stays intact</li>
+            <li>▲ No bank passwords, OTPs or card numbers, ever</li>
+          </ul>
+        </section>
+      <form onSubmit={submit} className="auth-card w-full bg-slate-900/80 p-6 sm:p-7">
         <div className="mb-4 flex items-center gap-3"><OrbitLogo size={40} />
-          <div><h1 className="text-xl font-bold">{props.appName}</h1><p className="text-xs text-slate-400">ORBIS — Your Financial Universe</p></div>
+          <div><h1 className="font-display text-2xl font-semibold">{props.appName}</h1><p className="text-xs text-slate-400">ORBIS — Your Financial Universe</p></div>
         </div>
         {SUPABASE_MODE ? (
           <>
@@ -261,7 +347,7 @@ export function AuthGate(props: { appName: string; children: (user: { id: string
           </>
         ) : (
           <>
-            <p className="mb-3 rounded-xl bg-amber-500/15 p-3 text-sm text-amber-200">
+            <p className="mb-3 rounded-[4px] border border-amber-500/40 bg-amber-500/15 p-3 text-sm text-amber-200">
               Demo mode: no Supabase project is configured, so this is a local profile only — not real authentication. Data stays in this browser.
             </p>
             <label className="text-slate-300">Your name (demo profile)<input value={demoName} onChange={(e) => setDemoName(e.target.value)} placeholder="e.g. Suhail" /></label>
@@ -269,8 +355,9 @@ export function AuthGate(props: { appName: string; children: (user: { id: string
           </>
         )}
         {msg && <p className="mt-3 text-sm text-amber-200" role="status">{msg}</p>}
-        <p className="mt-4 text-xs text-slate-400">We never ask for bank passwords, OTPs, card numbers, CVVs or UPI PINs.</p>
+        <p className="mt-4 border-t border-slate-700 pt-3 text-xs text-slate-400">We never ask for bank passwords, OTPs, card numbers, CVVs or UPI PINs.</p>
       </form>
+      </div>
     </main>
   );
 }

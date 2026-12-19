@@ -1,0 +1,47 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Orbis Money — Observatory Mockups (010.3)</title>
+<style>
+:root{--bg:#F7F4EE;--surface:#FFFDF8;--s2:#F1EBDF;--border:#E0D6C2;--text:#17211C;--muted:#556158;--accent:#0B7A55;--neg:#B3261E;--warn:#8A5806;--navy:#0C1A24}
+body.dark{--bg:#0C1A24;--surface:#12242F;--s2:#18303D;--border:#2A4757;--text:#EDF2EE;--muted:#ACBBAF;--accent:#2FBF8F;--neg:#FF8A80;--warn:#F2C063}
+*{box-sizing:border-box}body{margin:0;font-family:"Inter Variable",Inter,system-ui,sans-serif;background:var(--bg);color:var(--text);font-variant-numeric:tabular-nums}
+header{position:sticky;top:0;background:var(--navy);color:#EDF2EE;padding:14px 20px;display:flex;gap:14px;align-items:center;z-index:5}
+header b{font-family:Newsreader,Georgia,serif;font-size:22px}.sp{flex:1}button{min-height:44px;border:1px solid var(--border);background:var(--surface);color:var(--text);border-radius:10px;padding:8px 14px;font-weight:600;cursor:pointer}
+.test{background:#DC2626;color:#fff;text-align:center;font-size:12px;font-weight:700;padding:6px}
+main{max-width:1240px;margin:auto;padding:22px}h2{font-family:Newsreader,Georgia,serif;font-size:30px;margin:34px 0 4px}.sub{color:var(--muted);margin:0 0 14px}
+.grid{display:grid;grid-template-columns:1fr 360px;gap:18px}@media(max-width:900px){.grid{grid-template-columns:1fr}}
+.frame{background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:18px;overflow:hidden}.frame.mobile{max-width:390px}
+.nav{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px}.nav span{padding:7px 11px;border-radius:999px;font-size:13px;color:var(--muted)}.nav .on{background:var(--accent);color:#fff;font-weight:700}
+.hero{font-family:Newsreader,Georgia,serif;font-size:46px;line-height:1.05}.label{font-size:11px;letter-spacing:.07em;text-transform:uppercase;color:var(--muted);font-weight:700}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:14px 0}.card{border:1px solid var(--border);border-radius:14px;padding:14px;background:var(--surface)}
+table{width:100%;border-collapse:collapse;font-size:14px}td,th{padding:9px 8px;border-bottom:1px solid var(--border);text-align:left}td:last-child,th:last-child{text-align:right}
+.pos{color:var(--accent);font-weight:700}.neg{color:var(--neg);font-weight:700}.warn{color:var(--warn);font-weight:700}
+.bar{height:8px;background:var(--s2);border-radius:99px;overflow:hidden}.bar i{display:block;height:100%;background:var(--accent)}
+.stamp{display:inline-block;border:1.5px solid currentColor;border-radius:6px;padding:1px 7px;font-size:11px;font-weight:800;letter-spacing:.06em;transform:rotate(-1deg)}
+.skel{height:16px;border-radius:8px;background:var(--s2);margin:10px 0}.empty{border:1.5px dashed var(--border);border-radius:14px;padding:22px;text-align:center;color:var(--muted)}
+input{width:100%;min-height:44px;border:1px solid var(--border);border-radius:10px;background:var(--surface);color:var(--text);padding:9px 12px;margin:5px 0 12px}
+.primary{background:var(--accent);color:#fff;border:0;width:100%}.bottom{display:flex;justify-content:space-around;border-top:1px solid var(--border);padding-top:10px;margin-top:14px;font-size:12px;color:var(--muted)}.bottom b{color:var(--accent)}
+</style></head><body>
+<div class="test">TEST ENVIRONMENT — fictional data only, not production</div>
+<header><b>◐ ORBIS Money</b><span>Observatory mockups · Directive 010.3 · Stage 2 preparation only</span><span class="sp"></span><button onclick="document.body.classList.toggle('dark')">Toggle light / dark</button></header>
+<main><p class="sub">All 10 Money views + authentication. Desktop (left) and mobile 390px (right) per view; toggle theme above for dark. Fictional data, Indian digit grouping, tabular numerals, Newsreader hero figures, Ledger status stamps. No implementation — approval-gated.</p>
+<script>
+const V=[
+["Dashboard","Net worth","₹4,82,350","▲ ₹18,240 this month","<div class=cards><div class=card><div class=label>Income · Dec</div><b>₹85,000</b></div><div class=card><div class=label>Spent</div><b>₹41,760</b></div><div class=card><div class=label>Saved</div><b class=pos>₹43,240 · 51%</b></div></div><table><tr><th>Category</th><th>Spent</th></tr><tr><td>Groceries</td><td>₹9,420</td></tr><tr><td>Transport</td><td>₹4,180</td></tr><tr><td>Dining</td><td>₹6,750</td></tr></table>"],
+["Transactions","December","128 entries","Search · filter · quick-add","<table><tr><th>Date</th><th>Payee</th><th>Amount</th></tr><tr><td>18 Dec</td><td>Salary — Acme</td><td class=pos>+₹85,000</td></tr><tr><td>18 Dec</td><td>BigBasket</td><td class=neg>−₹2,340</td></tr><tr><td>17 Dec</td><td>Metro card</td><td class=neg>−₹500</td></tr><tr><td>17 Dec</td><td>Transfer to savings</td><td>₹20,000</td></tr></table>"],
+["Accounts","Total balance","₹3,96,120","6 accounts · reconciled","<table><tr><th>Account</th><th>Balance</th></tr><tr><td>HDFC Savings</td><td>₹1,84,320</td></tr><tr><td>Cash</td><td>₹6,800</td></tr><tr><td>Zerodha</td><td>₹2,05,000</td></tr></table>"],
+["Budgets","December budget","₹52,000","₹41,760 spent · 80%","<p>Groceries <b>₹9,420 / ₹12,000</b></p><div class=bar><i style=width:78%></i></div><p>Dining <span class=warn>₹6,750 / ₹6,000 — over</span></p><div class=bar><i style='width:100%;background:var(--neg)'></i></div>"],
+["Goals","Emergency fund","₹1,50,000","of ₹3,00,000 · 50%","<div class=bar><i style=width:50%></i></div><div class=cards><div class=card><div class=label>Goa trip</div><b>₹32,000 / ₹50,000</b></div><div class=card><div class=label>New laptop</div><b>₹45,500 / ₹90,000</b></div></div>"],
+["Bills & Subs","Due this week","₹7,499","3 bills","<table><tr><th>Bill</th><th>Due</th><th>Amount</th></tr><tr><td>Electricity</td><td>21 Dec</td><td>₹1,850</td></tr><tr><td>Netflix</td><td>22 Dec</td><td>₹649</td></tr><tr><td>Rent</td><td>1 Jan</td><td>₹18,000</td></tr></table><p><span class='stamp pos'>PAID</span> Broadband ₹999</p>"],
+["Debts","Total owed","₹86,230","EMI ₹12,450/mo","<table><tr><th>Debt</th><th>Balance</th></tr><tr><td>Home loan</td><td>₹42,10,000</td></tr><tr><td>Credit card</td><td class=warn>₹23,480</td></tr></table><p>Next EMI 5 Jan · principal/interest split shown, never netted silently.</p>"],
+["Reports","Savings rate","51%","Dec 2026","<table><tr><th>Month</th><th>Net</th></tr><tr><td>Oct</td><td class=pos>+₹31,200</td></tr><tr><td>Nov</td><td class=pos>+₹38,940</td></tr><tr><td>Dec</td><td class=pos>+₹43,240</td></tr></table><p class=sub>Quarterly anchor, category breakdown, CSV export.</p>"],
+["Import / Export","Import CSV","Preview first","Duplicates flagged before posting","<div class=empty>Drop a bank CSV here<br><b>128 rows · 3 duplicates skipped · 0 errors</b></div><p><span class='stamp warn'>REVIEW</span> 2 uncategorised rows need a category.</p>"],
+["Settings","Workspace","Personal","Asia/Kolkata · ₹ INR","<table><tr><td>Theme</td><td>System / Light / Dark</td></tr><tr><td>Members</td><td>Owner only</td></tr><tr><td>Export data</td><td>CSV · JSON</td></tr></table>"],
+["Authentication","Welcome back","Orbis Money","Checking session… state precedes form","<label>Email<input value='demo@example.com'></label><label>Password<input type=password value='••••••••'></label><button class=primary>Sign in</button><p class=sub>Expired session and network-error states shown explicitly; protected content never renders before auth resolves.</p>"]];
+const nav=V.slice(0,10).map(v=>v[0]);
+document.write(V.map(([name,label,hero,sub,body])=>`<h2>${name}</h2><p class=sub>${sub}</p><div class=grid>
+<section class=frame aria-label="${name} desktop"><div class=nav>${nav.map(n=>`<span class="${n===name?'on':''}">${n}</span>`).join('')}</div><div class=label>${label}</div><div class=hero>${hero}</div>${body}</section>
+<section class="frame mobile" aria-label="${name} mobile"><div class=label>${label}</div><div class=hero style=font-size:34px>${hero}</div>${body}<div class=bottom><b>Home</b><span>Activity</span><span>＋ Add</span><span>Budgets</span><span>More</span></div></section></div>`).join(''));
+</script>
+<h2>States</h2><div class=grid><section class=frame><div class=label>Loading</div><div class=skel style=width:60%></div><div class=skel></div><div class=skel style=width:80%></div></section>
+<section class=frame><div class=label>Empty / error</div><div class=empty>No transactions yet.<br><b>Add your first entry</b></div><p class=neg role=alert>Couldn’t load accounts — retry. Your data is unchanged.</p></section></div>
+</main></body></html>

@@ -158,7 +158,7 @@ export function Shell(props: {
   const controls = (darkBg: boolean) => (
     <>
       <button className={`btn-ghost hidden min-h-[44px] px-2 py-1 text-xs sm:inline-flex ${darkBg ? "!border-slate-600 !text-slate-200" : ""}`} onClick={() => setPalette(true)} aria-label="⌘K Open navigation palette">⌘K</button>
-      <span className={`chip max-sm:hidden ${SUPABASE_MODE ? "bg-blue-600 text-white" : "bg-amber-500 text-slate-900"}`}>
+      <span className={`chip shrink-0 whitespace-nowrap ${SUPABASE_MODE ? "bg-blue-600 text-white" : "bg-amber-500 text-slate-900"}`}>
         {SUPABASE_MODE ? "Supabase mode" : "Demo mode"}
       </span>
       <button className={`inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[4px] p-2 ${darkBg ? "text-white hover:bg-slate-800" : "hover:bg-[var(--surface-2)]"}`} style={darkBg ? undefined : { color: "var(--text)" }} onClick={toggleDark} aria-label="Toggle dark mode">

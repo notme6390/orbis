@@ -12,9 +12,9 @@ on:
     paths:
     -  '.github/workflows/verification.yml'
     - 'e2e/scripts/**'
-      - 'package.json'
-      -  'package-lock.json'
-      -  'docs/audit/DIRECTIVE_010_31_BROWSER_VERIFICATION.md'
+    - 'package.json'
+    -  'package-lock.json'
+    -  'docs/audit/DIRECTIVE_010_31_BROWSER_VERIFICATION.md'
   workflow_dispatch:
     inputs:
       lighthouse_runs:

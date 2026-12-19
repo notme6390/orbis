@@ -188,10 +188,10 @@ export function Shell(props: {
       <header className={`no-print z-30 text-white ${sidebar
         ? "sticky top-0 lg:fixed lg:inset-y-0 lg:left-0 lg:flex lg:w-[264px] lg:flex-col"
         : "sticky top-0"}`} style={{ background: "var(--navy)", borderRadius: "var(--r-nav)" }}>
-        <div className={`flex items-center gap-3 px-4 py-2 lg:py-3 ${sidebar ? "lg:border-b lg:border-slate-800 lg:px-5 lg:py-5" : "mx-auto max-w-6xl"}`}>
+        <div className={`flex items-center gap-2 px-3 py-1 sm:gap-3 sm:px-4 lg:py-3 ${sidebar ? "lg:border-b lg:border-slate-800 lg:px-5 lg:py-5" : "mx-auto max-w-6xl"}`}>
           <OrbitLogo size={34} accent={props.accent} />
           <div className="min-w-0 flex-1">
-            <h1 className="font-display truncate text-lg font-semibold leading-tight">{props.appName}</h1>
+            <h1 className="font-display truncate text-base font-semibold lg:text-lg leading-tight">{props.appName}</h1>
             <p className="truncate text-xs text-slate-300 max-lg:hidden">{props.tagline}</p>
           </div>
           {!sidebar && controls(true)}
@@ -219,7 +219,7 @@ export function Shell(props: {
       <div className={sidebar ? "lg:pl-[264px]" : ""}>
         <TestEnvironmentBanner />
         {sidebar && (
-          <div className="no-print sticky top-[50px] z-20 flex items-center justify-between border-b px-4 py-0 sm:px-6 lg:top-0 lg:py-1"
+          <div className="no-print sticky top-[42px] z-20 flex items-center justify-between border-b px-4 py-0 sm:px-6 lg:top-0 lg:py-1"
             style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
             <p className="eyebrow">{currentLabel}</p>
             <div className="flex items-center gap-2" style={{ color: "var(--text)" }}>{controls(false)}</div>

@@ -1,0 +1,294 @@
+#!/usr/bin/env node
+/**
+ * Directive 010.31 / ORB-066..073 browser verification.
+ *
+ * Runs against LOCAL PRODUCTION builds in demo mode (fictional seed,
+ * Supabase env blanked at build time by the workflow). Captures current
+ * screenshots, axe-core scans, touch-emulation checks, overflow checks,
+ * PWA manifest/SW checks and demo session sign-out/back behaviour.
+ *
+ * No credentials, tokens or real data: demo mode only. Authenticated
+ * (Supabase) session expiry/network tests stay in the e2e-auth CI job;
+ * this script records them as BLOCKED here rather than faking them.
+ *
+ * Env: VERIFY_OUT (default verification-artifacts),
+ *      E2E_MONEY_URL/E2E_POS_URL/E2E_ONE_URL (default 127.0.0.1:3001-3),
+ *      GITHUB_SHA (recorded in the index; falls back to `git rev-parse HEAD`).
+ * Exit code: 1 if any axe critical/serious violation or screenshot/
+ * navigation failure is recorded; 0 otherwise. Findings are always
+ * written to <out>/register.json + register.md, pass or fail.
+ */
+import { chromium } from "@playwright/test";
+import { execSync } from "node:child_process";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+
+const OUT = process.env.VERIFY_OUT || "verification-artifacts";
+const SHA =
+  process.env.GITHUB_SHA ||
+  (() => { try { return execSync("git rev-parse HEAD").toString().trim(); } catch { return "unknown"; } })();
+
+const APPS = [
+  { key: "money", name: "Orbis Money", url: process.env.E2E_MONEY_URL || "http://127.0.0.1:3001",
+    primary: "Dashboard",
+    views: ["Dashboard", "Transactions", "Accounts", "Budgets", "Goals", "Bills & Subs", "Debts", "Reports", "Import / Export", "Settings"] },
+  { key: "pos", name: "Orbis POS", url: process.env.E2E_POS_URL || "http://127.0.0.1:3002",
+    primary: "Checkout",
+    views: ["Dashboard", "Checkout", "Orders & Invoices", "Products", "Customers", "Suppliers", "Inventory", "Expenses", "Reports", "Settings & Staff"] },
+  { key: "one", name: "Orbis One", url: process.env.E2E_ONE_URL || "http://127.0.0.1:3003",
+    primary: "Consolidated Overview",
+    views: ["Consolidated Overview", "Personal", "Business", "Owner Transfers", "Unified History", "Reconciliation", "Settings"] },
+];
+const VIEWPORTS = [
+  { id: "360", width: 360, height: 740 }, { id: "390", width: 390, height: 844 },
+  { id: "834", width: 834, height: 1112 }, { id: "1024x768", width: 1024, height: 768 },
+  { id: "1440", width: 1440, height: 900 },
+];
+
+const register = { sha: SHA, generatedAt: new Date().toISOString(), mode: "demo (fictional seed)",
+  screenshots: [], axe: [], checks: [], failures: [] };
+const check = (id, status, detail) => register.checks.push({ id, status, detail });
+const slug = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+
+async function enterDemo(page, app) {
+  await page.goto(app.url + "/", { waitUntil: "domcontentloaded" });
+  const demo = page.getByRole("button", { name: "Enter demo workspace" });
+  const nav = page.getByRole("navigation", { name: "Main" });
+  await demo.or(nav).first().waitFor({ state: "visible", timeout: 30_000 });
+  if (await demo.isVisible().catch(() => false)) {
+    const name = page.getByLabel(/Your name \(demo profile\)/);
+    if (await name.isVisible().catch(() => false)) await name.fill("Verification Demo");
+    await demo.click();
+  }
+  await nav.waitFor({ state: "visible", timeout: 30_000 });
+}
+
+async function navTo(page, label) {
+  const nav = page.getByRole("navigation", { name: "Main" });
+  const button = nav.getByRole("button", { name: label, exact: true });
+  for (let attempt = 0; attempt < 20; attempt++) {
+    if ((await button.getAttribute("aria-current").catch(() => null)) === "page") return;
+    if (!(await button.isVisible().catch(() => false))) {
+      const more = nav.getByRole("button", { name: "More", exact: true });
+      if (await more.isVisible().catch(() => false)) await more.click().catch(() => {});
+    }
+    await button.click({ timeout: 3_000 }).catch(async () => {
+      await button.focus().catch(() => {}); await page.keyboard.press("Enter");
+    });
+    await page.waitForTimeout(250);
+  }
+  throw new Error(`navTo(${label}): aria-current never became "page"`);
+}
+
+async function shot(page, app, view, vp, theme, suffix = "") {
+  const file = `${app.key}/${slug(view)}-${vp.id}-${theme}${suffix}.png`;
+  await mkdir(path.join(OUT, "screenshots", app.key), { recursive: true });
+  const overflow = await page.evaluate(() =>
+    Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth));
+  await page.screenshot({ path: path.join(OUT, "screenshots", file), fullPage: false });
+  register.screenshots.push({ file, app: app.key, view, viewport: vp.id, theme, overflowPx: overflow, sha: SHA });
+  if (overflow > 1) register.failures.push(`${file}: page-level horizontal overflow ${overflow}px`);
+  return file;
+}
+
+let axeSource = null;
+async function axeScan(page, app, view, vp, theme) {
+  axeSource ??= await readFile(new URL("../../node_modules/axe-core/axe.min.js", import.meta.url), "utf8")
+    .catch(() => readFile("node_modules/axe-core/axe.min.js", "utf8"));
+  await page.addScriptTag({ content: axeSource });
+  const result = await page.evaluate(async () => {
+    // eslint-disable-next-line no-undef
+    const r = await axe.run(document, { resultTypes: ["violations", "incomplete"] });
+    const pick = (list) => list.map((v) => ({ id: v.id, impact: v.impact, help: v.help, nodes: v.nodes.length }));
+    return { violations: pick(r.violations), incomplete: pick(r.incomplete) };
+  });
+  const counts = { critical: 0, serious: 0, moderate: 0, minor: 0 };
+  for (const v of result.violations) if (v.impact in counts) counts[v.impact] += 1;
+  register.axe.push({ app: app.key, view, viewport: vp.id, theme, counts, ...result });
+  if (counts.critical + counts.serious > 0)
+    register.failures.push(`axe ${app.key}/${view}/${theme}: ${counts.critical} critical, ${counts.serious} serious`);
+}
+
+async function newPage(browser, vp, theme, touch = false) {
+  const context = await browser.newContext({
+    viewport: { width: vp.width, height: vp.height },
+    colorScheme: theme, hasTouch: touch, isMobile: touch,
+    reducedMotion: "reduce",
+  });
+  await context.addInitScript((t) => { try { localStorage.setItem("orbis-theme", t); } catch {} }, theme);
+  return { context, page: await context.newPage() };
+}
+
+const browser = await chromium.launch();
+try {
+  for (const app of APPS) {
+    // Auth gate capture (before demo entry), desktop + mobile, light.
+    for (const vp of [VIEWPORTS[4], VIEWPORTS[1]]) {
+      const { context, page } = await newPage(browser, vp, "light");
+      await page.goto(app.url + "/", { waitUntil: "domcontentloaded" });
+      await page.getByRole("button", { name: "Enter demo workspace" })
+        .or(page.getByRole("navigation", { name: "Main" })).first()
+        .waitFor({ state: "visible", timeout: 30_000 }).catch(() => {});
+      await shot(page, app, "Authentication", vp, "light");
+      await context.close();
+    }
+
+    // All views, desktop light + axe per view (ORB-067/071).
+    {
+      const vp = VIEWPORTS[4];
+      const { context, page } = await newPage(browser, vp, "light");
+      await enterDemo(page, app);
+      for (const view of app.views) {
+        try {
+          await navTo(page, view);
+          await page.waitForTimeout(400);
+          await shot(page, app, view, vp, "light");
+          await axeScan(page, app, view, vp, "light");
+        } catch (e) { register.failures.push(`${app.key}/${view} desktop: ${e.message}`); }
+      }
+      await context.close();
+    }
+
+    // Primary view: every viewport x both themes + axe dark/mobile.
+    for (const vp of VIEWPORTS) {
+      for (const theme of ["light", "dark"]) {
+        const { context, page } = await newPage(browser, vp, theme);
+        try {
+          await enterDemo(page, app);
+          await navTo(page, app.primary);
+          await page.waitForTimeout(400);
+          await shot(page, app, app.primary, vp, theme);
+          if (theme === "dark" || vp.id === "390") await axeScan(page, app, app.primary, vp, theme);
+        } catch (e) { register.failures.push(`${app.key}/${app.primary} ${vp.id}/${theme}: ${e.message}`); }
+        await context.close();
+      }
+    }
+
+    // Touch emulation (ORB-058/066): tap primary nav + (POS) product tile.
+    {
+      const vp = VIEWPORTS[1];
+      const { context, page } = await newPage(browser, vp, "light", true);
+      try {
+        await enterDemo(page, app);
+        const nav = page.getByRole("navigation", { name: "Main" });
+        const target = nav.getByRole("button", { name: app.views[1] || app.primary, exact: true });
+        if (await target.isVisible().catch(() => false)) {
+          await target.tap();
+          await page.waitForTimeout(400);
+          const current = await target.getAttribute("aria-current");
+          check(`touch-nav-${app.key}`, current === "page" ? "PASS" : "FAIL",
+            `tap "${app.views[1]}" at 390px touch emulation; aria-current=${current}`);
+        } else check(`touch-nav-${app.key}`, "BLOCKED", "second nav item not visible at 390px (behind More)");
+        if (app.key === "pos") {
+          await navTo(page, "Checkout");
+          const tile = page.getByRole("button", { name: /^Cappuccino / }).first();
+          await tile.tap();
+          await page.waitForTimeout(400);
+          const inCart = await page.getByLabel("Increase Cappuccino").isVisible().catch(() => false);
+          check("touch-pos-add-to-cart", inCart ? "PASS" : "FAIL", "tap Cappuccino tile; quantity control visible=" + inCart);
+          await shot(page, app, "Checkout populated (touch)", vp, "light");
+        }
+      } catch (e) { check(`touch-${app.key}`, "FAIL", e.message); }
+      await context.close();
+    }
+
+    // PWA manifest + service worker (ORB-061/073), production build.
+    {
+      const { context, page } = await newPage(browser, VIEWPORTS[4], "light");
+      try {
+        await page.goto(app.url + "/", { waitUntil: "domcontentloaded" });
+        const pwa = await page.evaluate(async () => {
+          const link = document.querySelector('link[rel="manifest"]');
+          const manifest = link ? await (await fetch(link.href)).json().catch(() => null) : null;
+          const reg = "serviceWorker" in navigator
+            ? await navigator.serviceWorker.getRegistration().catch(() => null) : null;
+          return { manifestHref: link?.getAttribute("href") || null, manifest,
+            swScope: reg?.scope || null, swState: reg?.active?.state || reg?.installing?.state || null };
+        });
+        const icons = (pwa.manifest?.icons || []).map((i) => `${i.sizes}:${i.purpose || "any"}`);
+        const ok = pwa.manifest && icons.some((i) => i.startsWith("192")) &&
+          icons.some((i) => i.startsWith("512")) && icons.some((i) => i.includes("maskable"));
+        check(`pwa-manifest-${app.key}`, ok ? "PASS" : "FAIL",
+          `name=${pwa.manifest?.name} display=${pwa.manifest?.display} icons=${icons.join(",")}`);
+        check(`pwa-sw-${app.key}`, pwa.swScope ? "PASS" : "BLOCKED",
+          `scope=${pwa.swScope} state=${pwa.swState} (registration may need reload/interaction)`);
+      } catch (e) { check(`pwa-${app.key}`, "FAIL", e.message); }
+      await context.close();
+    }
+
+    // Demo session: sign out, browser back must not restore protected nav.
+    {
+      const { context, page } = await newPage(browser, VIEWPORTS[4], "light");
+      try {
+        await enterDemo(page, app);
+        await page.getByRole("button", { name: "Sign out" }).click();
+        await page.waitForTimeout(500);
+        await page.goBack().catch(() => {});
+        await page.waitForTimeout(500);
+        const navVisible = await page.getByRole("navigation", { name: "Main" }).isVisible().catch(() => false);
+        check(`signout-back-${app.key}`, navVisible ? "FAIL" : "PASS",
+          `protected nav visible after sign-out + back = ${navVisible} (demo mode)`);
+      } catch (e) { check(`signout-back-${app.key}`, "FAIL", e.message); }
+      await context.close();
+    }
+  }
+
+  // POS counter: populated cart at 1024x768, complete sale, orders (ORB-038/068).
+  {
+    const app = APPS[1]; const vp = VIEWPORTS[3];
+    const { context, page } = await newPage(browser, vp, "light");
+    try {
+      await enterDemo(page, app);
+      await navTo(page, "Checkout");
+      for (const product of ["Cappuccino", "Cappuccino", "Espresso"]) {
+        await page.getByRole("button", { name: new RegExp(`^${product} `) }).first().click();
+        await page.waitForTimeout(200);
+      }
+      const payable = await page.getByText("Total payable", { exact: true }).isVisible().catch(() => false);
+      const complete = page.getByRole("button", { name: "Complete sale" });
+      const box = await complete.boundingBox().catch(() => null);
+      const inViewport = !!box && box.y + box.height <= vp.height && box.y >= 0;
+      check("pos-counter-1024x768", payable && inViewport ? "PASS" : "FAIL",
+        `Total payable visible=${payable}; Complete sale in viewport=${inViewport} (y=${box?.y})`);
+      await shot(page, app, "Checkout populated counter", vp, "light");
+      await complete.click();
+      await page.waitForTimeout(800);
+      await navTo(page, "Orders & Invoices");
+      await page.waitForTimeout(400);
+      await shot(page, app, "Orders after completed sale", vp, "light");
+    } catch (e) { check("pos-counter-1024x768", "FAIL", e.message); }
+    await context.close();
+  }
+} finally {
+  await browser.close();
+}
+
+check("auth-expired-network", "BLOCKED",
+  "Demo-mode run has no Supabase session; expired-session/network-recovery evidence belongs to the e2e-auth CI job with fictional identities. Not faked here.");
+check("physical-device-pwa", "DEFERRED", "Install on Android/iOS hardware is a manual release gate; CI covers manifest/SW only.");
+
+await mkdir(OUT, { recursive: true });
+await writeFile(path.join(OUT, "register.json"), JSON.stringify(register, null, 2));
+const axeTotals = register.axe.reduce((a, s) => {
+  for (const k of Object.keys(a)) a[k] += s.counts[k]; return a;
+}, { critical: 0, serious: 0, moderate: 0, minor: 0 });
+const md = [
+  `# ORBIS browser verification register`, ``,
+  `- Source SHA: \`${SHA}\``, `- Generated: ${register.generatedAt}`, `- Mode: ${register.mode}`,
+  `- Screenshots: ${register.screenshots.length} (see screenshots/, index.html)`,
+  `- Axe scans: ${register.axe.length}; violation totals by impact: ${JSON.stringify(axeTotals)}`,
+  `- Failures: ${register.failures.length}`, ``,
+  `## Checks`, ...register.checks.map((c) => `- **${c.status}** ${c.id} — ${c.detail}`), ``,
+  `## Failures`, ...(register.failures.length ? register.failures.map((f) => `- ${f}`) : ["- none"]), ``,
+  `Axe detail per scan is in register.json. Automated scans do not establish WCAG compliance.`,
+].join("\n");
+await writeFile(path.join(OUT, "register.md"), md);
+const gallery = `<!doctype html><meta charset="utf-8"><title>ORBIS verification ${SHA.slice(0, 7)}</title>
+<style>body{font-family:system-ui;background:#0C1A24;color:#F7F4EE}figure{display:inline-block;margin:8px;vertical-align:top}
+img{max-width:420px;border:1px solid #445}figcaption{font-size:12px;max-width:420px}</style>
+<h1>ORBIS verification — ${SHA}</h1><p>${register.screenshots.length} screenshots, demo fictional data.</p>` +
+  register.screenshots.map((s) =>
+    `<figure><img loading="lazy" src="screenshots/${s.file}"><figcaption>${s.app} · ${s.view} · ${s.viewport} · ${s.theme} · overflow ${s.overflowPx}px</figcaption></figure>`).join("\n");
+await writeFile(path.join(OUT, "index.html"), gallery);
+console.log(md);
+if (register.failures.length) process.exit(1);

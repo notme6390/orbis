@@ -229,7 +229,7 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
       )}
       {effectiveView === "settings" && (
         <Card>
-          <h2 className="section-head mb-2 font-semibold">Settings & privacy</h2>
+          <h2 className="section-head mb-2 font-semibold">Separation & privacy controls</h2>
           <p className="text-sm text-slate-500">
             One account, two workspaces, strict separation. Staff (cashier) can never see personal balances,
             owner draws, consolidated aggregates or personal exports — enforced by RLS in Supabase mode
@@ -435,7 +435,7 @@ function Transfers({ state, bizWs, perWs, user, apply, run }: {
           <ul className="divide-y divide-slate-100 dark:divide-slate-800">
             {[...state.groups].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map((g) => (
               <li key={g.id} className="ledger-row flex flex-wrap items-center justify-between gap-2 px-1 py-2 text-sm">
-                <span><span className="mr-2"><StatusStamp status={g.kind === "draw" ? "draw · drawings" : "contribution · capital"} /></span>
+                <span><span className="mr-2"><StatusStamp status={g.kind === "draw" ? "draw · drawings" : "contribution · capital introduced"} /></span>
                   {g.kind === "draw" ? "Business → Personal" : "Personal → Business"} · {g.occurredOn}
                   <span className="block text-xs text-slate-500">{g.status}{g.reversalOfGroupId ? " · reversal of earlier group" : ""}</span></span>
                 <span className="flex items-center gap-2"><span className="font-display text-lg font-semibold tabular-nums">{formatINR(g.amountPaise)}</span>

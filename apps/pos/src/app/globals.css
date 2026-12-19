@@ -85,3 +85,13 @@ body[data-app="one"] .hero-panel::after{border-color:rgba(138,180,255,.4);box-sh
 .recon-scroll{-webkit-overflow-scrolling:touch}
 .recon-table th:first-child,.recon-table td:first-child{position:sticky;left:0;background:var(--surface);z-index:1;box-shadow:1px 0 0 var(--border)}
 @media(max-width:639px){.recon-table td,.recon-table th{padding:.45rem .5rem;font-size:13px}}
+
+/* Stage 6 (010.25) mobile/a11y: 44px targets, no page overflow, no iOS input zoom */
+html,body{overflow-x:clip}
+button{min-height:44px}
+summary{min-height:44px;display:flex;align-items:center}
+@media(max-width:767px){input,select,textarea{font-size:16px}}
+.skip-link{position:fixed;left:8px;top:-60px;z-index:60;background:var(--navy);color:#fff;padding:12px 16px;border-radius:var(--r-control);font-weight:600;transition:top .15s ease}
+.skip-link:focus{top:8px}
+main:focus{outline:none}
+@media(forced-colors:active){.panel,.btn,.btn-ghost,.chip{border:1px solid ButtonText}:focus-visible{outline:3px solid Highlight}}

@@ -28,7 +28,7 @@ import {
   dateInTimezone, currentMonthInTimezone, lastBusinessDates, emptyLedger,
   type LedgerState,
 } from "@orbis/personal";
-import { Card, Stat, EmptyState, BarChart, Skeleton } from "@orbis/ui";
+import { Card, Stat, EmptyState, BarChart, Skeleton, NoticeBanner } from "@orbis/ui";
 import { LayoutDashboard, ShoppingCart, ReceiptText, Package, Users, Truck, Boxes, Wallet, BarChart3, Settings as SettingsIcon } from "lucide-react";
 import { Shell, AuthGate, useLocalState, useFormIdempotencyKey, usePromptIdempotencyKeys, download, signOut, SUPABASE_MODE } from "@/lib/shell";
 import { demoSeed, BIZ_WS, type PosAppState } from "@/lib/seed";
@@ -500,8 +500,8 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
   return (
     <Shell appName="Orbis POS" tagline="Smart Business Management" accent="#B45309" views={visibleViews} view={effectiveView} setView={setView}
       userLabel={`${user.email} (${state.role})`} onSignOut={signOut} layout="sidebar" icons={VIEW_ICONS}>
-      {error && <p className="mb-4 rounded-[4px] border border-red-300 bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950 dark:text-red-200" role="alert">{error}</p>}
-      {notice && <p className="mb-4 rounded-[4px] border border-emerald-300 bg-emerald-50 p-3 text-sm text-emerald-700 dark:bg-emerald-950 dark:text-emerald-200" role="status">{notice}</p>}
+      {error && <NoticeBanner kind="error">{error}</NoticeBanner>}
+      {notice && <NoticeBanner kind="notice">{notice}</NoticeBanner>}
       <div className="no-print mb-2 flex flex-nowrap items-center gap-2 overflow-x-auto text-xs sm:mb-4 sm:flex-wrap sm:text-sm">
         <span className="chip bg-slate-200 dark:bg-slate-800">{state.pos.profile.name}</span>
         <span>Acting role:</span>

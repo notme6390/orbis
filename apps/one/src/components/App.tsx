@@ -189,7 +189,7 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
             </div>
           </section>
           <p className="panel flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2 text-xs sm:text-sm" role="note">
-            <span className="font-bold uppercase tracking-wider" style={{ color: "#1D4ED8" }}>Owner transfers ≠ income</span>
+            <span className="font-bold uppercase tracking-wider" style={{ color: "var(--accent)" }}>Owner transfers ≠ income</span>
             <span>Draws <strong className="tabular-nums">{formatINR(state.groups.filter((g) => g.kind === "draw" && g.status === "posted").reduce((a, g) => a + g.amountPaise, 0))}</strong></span>
             <span>Contributions <strong className="tabular-nums">{formatINR(state.groups.filter((g) => g.kind === "contribution" && g.status === "posted").reduce((a, g) => a + g.amountPaise, 0))}</strong></span>
             <span className="muted">eliminated from external receipts/outflows below — consolidated cash changes only from external flows.</span>
@@ -489,7 +489,7 @@ function History({ state, bizWs, perWs }: { state: OneAppState; bizWs: string; p
               <span className="min-w-0 pl-2"><span className={`chip mr-2 ${isBiz ? "bg-amber-100 text-amber-900" : "bg-emerald-100 text-emerald-900"}`}>
                 {isBiz ? "◆ Business" : "● Personal"}</span>
                 <span className="mr-2"><StatusStamp status={typeLabel} /></span>{t.description}
-                {isOwnerFlow && <span className="ml-2 text-[11px] font-bold uppercase tracking-wider" style={{ color: "#1D4ED8" }}>owner transfer · eliminated</span>}
+                {isOwnerFlow && <span className="ml-2 text-[11px] font-bold uppercase tracking-wider" style={{ color: "var(--accent)" }}>owner transfer · eliminated</span>}
                 <span className="block text-xs text-slate-500">{t.occurredOn}{t.status === "reversed" ? " · reversed" : ""}</span></span>
               <span className="shrink-0 text-right font-semibold tabular-nums">{state.ledger.entries.filter((e) => e.transactionId === t.id)
                 .map((e) => <span key={e.id} className="block" style={{ color: e.amountPaise < 0 ? "var(--neg)" : "var(--pos)" }}>{accName(e.accountId)} {formatINR(e.amountPaise, { sign: true })}</span>)}</span>

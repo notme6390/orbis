@@ -10,7 +10,8 @@ import {
   migrateLegacyDebts, monthlyEquivalentPaise, parseTransactionImportRow, planTransactionImport,
   type RecurringFrequency,
 } from "@orbis/personal";
-import { Card, Stat, EmptyState, ProgressBar, BarChart } from "@orbis/ui";
+import { Card, Stat, EmptyState, ProgressBar, BarChart, Skeleton, StatusStamp } from "@orbis/ui";
+import { LayoutDashboard, ArrowLeftRight, Landmark, Wallet, Target, Receipt, CreditCard, TrendingUp, ArrowUpDown, Settings as SettingsIcon } from "lucide-react";
 import { Shell, AuthGate, useLocalState, useFormIdempotencyKey, usePromptIdempotencyKeys, download, signOut, SUPABASE_MODE } from "@/lib/shell";
 import { demoSeed, WORKSPACE_ID } from "@/lib/seed";
 import * as db from "@/lib/supabase-data";
@@ -22,6 +23,25 @@ const VIEWS = [
   { id: "debts", label: "Debts" }, { id: "reports", label: "Reports" },
   { id: "import", label: "Import / Export" }, { id: "settings", label: "Settings" },
 ];
+
+const VIEW_ICONS: Record<string, React.ReactNode> = {
+  dashboard: <LayoutDashboard size={18} />, transactions: <ArrowLeftRight size={18} />,
+  accounts: <Landmark size={18} />, budgets: <Wallet size={18} />, goals: <Target size={18} />,
+  recurring: <Receipt size={18} />, debts: <CreditCard size={18} />, reports: <TrendingUp size={18} />,
+  import: <ArrowUpDown size={18} />, settings: <SettingsIcon size={18} />,
+};
+const VIEW_META: Record<string, { title: string; hint: string }> = {
+  dashboard: { title: "Your money, at a glance", hint: "Balances, cash flow and budgets from your own records." },
+  transactions: { title: "Ledger", hint: "Every entry preserved — corrections by reversal, never deletion." },
+  accounts: { title: "Accounts", hint: "User-recorded balances across bank, cash, wallet and cards." },
+  budgets: { title: "Budgets", hint: "Monthly category limits. No rollover — each month stands alone." },
+  goals: { title: "Savings goals", hint: "Earmarked inside your accounts, never double-counted as spending." },
+  recurring: { title: "Bills & subscriptions", hint: "Upcoming commitments and one-tap mark-paid recording." },
+  debts: { title: "Debts & loans", hint: "Liabilities included in net worth. Not a lender statement." },
+  reports: { title: "Reports", hint: "Actual records only — no forecasts mixed in." },
+  import: { title: "Import / Export", hint: "Your data, portable. Duplicates detected and skipped." },
+  settings: { title: "Settings", hint: "Profile, workspace, categories and audit history." },
+};
 
 export default function App() {
   return <AuthGate appName="Orbis Money">{(user) => <MoneyApp user={user} />}</AuthGate>;
@@ -54,7 +74,7 @@ function MoneyApp({ user }: { user: { id: string; email: string } }) {
   };
 
   if (!hydrated || !state) {
-    return <main className="p-8 text-center text-slate-500">Loading Orbis Money…</main>;
+    return <main className="mx-auto max-w-3xl p-8"><p className="eyebrow mb-3">Loading Orbis Money…</p><Skeleton label="Loading Orbis Money" rows={4} /></main>;
   }
   const ws = workspaceId;
   const metrics = dashboardMetrics(state, ws, month);
@@ -65,16 +85,23 @@ function MoneyApp({ user }: { user: { id: string; email: string } }) {
 
   return (
     <Shell appName="Orbis Money" tagline="Intelligent Personal Finance" views={VIEWS} view={view} setView={setView}
-      userLabel={user.email} onSignOut={signOut}>
-      {error && <p className="mb-4 rounded-xl bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950 dark:text-red-200" role="alert">{error}</p>}
-      {notice && <p className="mb-4 rounded-xl bg-emerald-50 p-3 text-sm text-emerald-700 dark:bg-emerald-950 dark:text-emerald-200" role="status">{notice}</p>}
+      userLabel={user.email} onSignOut={signOut} layout="sidebar" icons={VIEW_ICONS}>
+      {error && <p className="mb-4 rounded-[4px] border border-red-300 bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950 dark:text-red-200" role="alert">{error}</p>}
+      {notice && <p className="mb-4 rounded-[4px] border border-emerald-300 bg-emerald-50 p-3 text-sm text-emerald-700 dark:bg-emerald-950 dark:text-emerald-200" role="status">{notice}</p>}
 
-      <div className="no-print mb-4 flex items-center gap-2">
-        <button className="btn-ghost" onClick={() => setMonth(prevMonth(month))} aria-label="Previous month">‹</button>
-        <label className="sr-only" htmlFor="month">Month</label>
-        <input id="month" type="month" value={month} onChange={(e) => setMonth(e.target.value)} className="w-44" />
-        <button className="btn-ghost" onClick={() => setMonth(nextMonth(month))} aria-label="Next month">›</button>
-        <span className="text-sm text-slate-500">Reporting month (Asia/Kolkata business dates)</span>
+      <div className="mb-3 flex flex-wrap items-end justify-between gap-x-4 gap-y-2">
+        <div className="min-w-0">
+          <p className="eyebrow">Orbis Money · {month}</p>
+          <h2 className="font-display mt-0.5 text-[26px] font-semibold leading-tight sm:text-4xl">{VIEW_META[view]?.title}</h2>
+          <p className="muted mt-0.5 max-w-xl text-[13px] leading-snug sm:text-sm">{VIEW_META[view]?.hint}</p>
+        </div>
+        <div className="panel no-print flex items-center gap-1.5 px-2 py-1.5">
+          <button className="btn-ghost !min-h-[44px] !px-2.5" onClick={() => setMonth(prevMonth(month))} aria-label="Previous month">‹</button>
+          <label className="sr-only" htmlFor="month">Month</label>
+          <input id="month" type="month" value={month} onChange={(e) => setMonth(e.target.value)} className="!w-[10.5rem]" />
+          <button className="btn-ghost !min-h-[44px] !px-2.5" onClick={() => setMonth(nextMonth(month))} aria-label="Next month">›</button>
+          <span className="hidden pr-1 text-xs text-slate-500 md:inline">Reporting month<br />(Asia/Kolkata dates)</span>
+        </div>
       </div>
 
       {view === "dashboard" && (
@@ -122,27 +149,39 @@ function Dashboard({ state, ws, month, metrics, catName, go }: {
   const cashflow = useMemo(() => {
     const months: string[] = []; let m = month;
     for (let i = 0; i < 6; i++) { months.unshift(m); m = prevMonth(m); }
-    return months.map((mm) => { const f = monthlyFlows(state, ws, mm); return { label: mm.slice(5), value: f.incomePaise - f.expensePaise, display: formatINR(f.incomePaise - f.expensePaise) }; });
+    return months.map((mm) => { const f = monthlyFlows(state, ws, mm); return { label: new Date(`${mm}-02T00:00:00`).toLocaleDateString("en-IN", { month: "short" }), value: f.incomePaise - f.expensePaise, display: formatINR(f.incomePaise - f.expensePaise) }; });
   }, [state, ws, month]);
   const amountOf = (txnId: string) => state.entries.filter((e) => e.transactionId === txnId)
     .reduce((s, e) => s + Math.abs(e.amountPaise), 0) / (state.transactions.find((t) => t.id === txnId)?.type === "transfer" ? 2 : 1);
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <Stat label="Total balance (assets)" value={formatINR(metrics.totalBalancePaise)} sub="User-recorded, not live bank balance" />
-        <Stat label="Net worth" value={formatINR(metrics.netWorthPaise)} sub="Assets minus liabilities" />
+      <section className="hero-panel p-4 sm:p-7" aria-label="Net worth summary">
+        <div className="relative z-10 flex flex-wrap items-end justify-between gap-4">
+          <div>
+            <p className="text-[11px] font-bold uppercase tracking-[.14em] text-emerald-300">Net worth</p>
+            <p className="font-display mt-1 text-[40px] font-semibold leading-none sm:text-6xl">{formatINR(metrics.netWorthPaise)}</p>
+            <p className="mt-3 text-sm text-slate-300">Assets minus liabilities · Total balance (assets) <strong className="text-white">{formatINR(metrics.totalBalancePaise)}</strong></p>
+            <p className="mt-1 text-xs text-slate-400">User-recorded, not live bank balance · {month} (Asia/Kolkata)</p>
+          </div>
+          <div className="border-t border-slate-700 pt-3 sm:border-l sm:border-t-0 sm:pl-4 sm:pt-0">
+            <p className="text-[11px] font-bold uppercase tracking-widest text-slate-400">Savings rate</p>
+            <p className="font-display mt-1 text-3xl font-semibold">{formatPercent(metrics.savingsRatePercent)}</p>
+            <p className="text-xs text-slate-400">{metrics.incomePaise === 0 ? "No income recorded this month" : "Savings ÷ income"}</p>
+          </div>
+        </div>
+      </section>
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-3">
         <Stat label="Income this month" value={formatINR(metrics.incomePaise)} tone="pos" />
         <Stat label="Expenses this month" value={formatINR(metrics.expensePaise)} tone="neg" />
         <Stat label="Savings this month" value={formatINR(metrics.savingsPaise)} tone={metrics.savingsPaise >= 0 ? "pos" : "neg"} />
-        <Stat label="Savings rate" value={formatPercent(metrics.savingsRatePercent)} sub={metrics.incomePaise === 0 ? "No income recorded this month" : "Savings ÷ income"} />
       </div>
       <div className="grid gap-4 lg:grid-cols-2">
-        <Card><BarChart title="Spending by category" data={spending.map((s) => ({ label: catName(s.categoryId), value: s.spentPaise, display: formatINR(s.spentPaise) }))} /></Card>
+        <Card><BarChart title="Spending by category" data={[...spending].sort((a, b) => b.spentPaise - a.spentPaise).map((s) => { const total = spending.reduce((sum, x) => sum + x.spentPaise, 0); return { label: catName(s.categoryId), value: s.spentPaise, display: total > 0 ? `${formatINR(s.spentPaise)} · ${Math.round((s.spentPaise / total) * 100)}%` : formatINR(s.spentPaise) }; })} /></Card>
         <Card><BarChart title="Monthly cash flow (income − expenses), last 6 months" data={cashflow} /></Card>
       </div>
       <div className="grid gap-4 lg:grid-cols-2">
         <Card>
-          <h2 className="mb-2 font-semibold">Budget utilization</h2>
+          <h2 className="section-title mb-2">Budget utilization</h2>
           {budgets.length === 0 ? <EmptyState title="No budgets for this month" hint="Add one in Budgets." /> :
             budgets.map((b) => { const u = budgetUtilization(state, b); return (
               <div key={b.id} className="mb-3">
@@ -153,20 +192,20 @@ function Dashboard({ state, ws, month, metrics, catName, go }: {
           <button className="btn-ghost mt-2" onClick={() => go("budgets")}>Manage budgets</button>
         </Card>
         <Card>
-          <h2 className="mb-2 font-semibold">Insights (from your records)</h2>
+          <h2 className="section-title mb-2">Insights (from your records)</h2>
           <ul className="list-disc space-y-1 pl-5 text-sm">{insights(state, ws, month).map((i) => <li key={i}>{i}</li>)}</ul>
           <p className="mt-2 text-xs text-slate-500">Explainable rules only — no AI, no data leaves this app.</p>
         </Card>
       </div>
       <Card>
-        <h2 className="mb-2 font-semibold">Recent transactions</h2>
+        <h2 className="section-title mb-2">Recent transactions</h2>
         {recent.length === 0 ? <EmptyState title="No transactions yet" hint="Add your first income or expense." /> : (
           <ul className="divide-y divide-slate-100 dark:divide-slate-800">
             {recent.map((t) => (
-              <li key={t.id} className="flex items-center justify-between py-2 text-sm">
-                <span><span className="chip mr-2 bg-slate-100 dark:bg-slate-800">{t.type}</span>{t.description}
+              <li key={t.id} className="ledger-row flex items-center justify-between px-2 py-2.5 text-sm">
+                <span><span className="mr-2"><StatusStamp status={t.type} /></span>{t.description}
                   <span className="block text-xs text-slate-500">{t.occurredOn} · {catName(t.categoryId)}{t.status === "reversed" ? " · reversed" : ""}</span></span>
-                <span className="font-semibold">{formatINR(amountOf(t.id))}</span>
+                <span className={`font-semibold ${t.type === "income" || t.type === "refund" ? "text-[var(--pos)]" : t.type === "expense" ? "text-[var(--neg)]" : ""}`}>{t.type === "expense" ? "−" : t.type === "income" || t.type === "refund" ? "+" : ""}{formatINR(amountOf(t.id))}</span>
               </li>))}
           </ul>)}
         <button className="btn mt-3" onClick={() => go("transactions")}>Add / view transactions</button>
@@ -245,13 +284,13 @@ function Transactions({ state, ws, month, accounts, categories, catName, accName
   return (
     <div className="space-y-4">
       <Card>
-        <h2 className="mb-3 font-semibold">Add transaction</h2>
+        <h2 className="section-title mb-3">Add transaction</h2>
         <form onSubmit={submit} className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           <div><label htmlFor="tt">Type</label>
             <select id="tt" value={type} onChange={(e) => setType(e.target.value as typeof type)}>
               <option value="expense">Expense</option><option value="income">Income</option><option value="transfer">Transfer between accounts</option>
             </select></div>
-          <div><label htmlFor="ta">Amount (₹)</label><input id="ta" required inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="500.00" /></div>
+          <div><label htmlFor="ta">Amount (₹)</label><input id="ta" required inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="500.00" className="font-display !text-xl font-semibold" /></div>
           <div><label htmlFor="td">Date</label><input id="td" type="date" required value={date} onChange={(e) => setDate(e.target.value)} /></div>
           <div><label htmlFor="tacc">{type === "transfer" ? "From account" : "Account"}</label>
             <select id="tacc" required value={accountId} onChange={(e) => setAccountId(e.target.value)}>
@@ -273,7 +312,7 @@ function Transactions({ state, ws, month, accounts, categories, catName, accName
               </select></div>
           )}
           <div><label htmlFor="tdesc">Description</label><input id="tdesc" value={desc} onChange={(e) => setDesc(e.target.value)} placeholder="What was this for?" /></div>
-          <div className="flex items-end"><button className="btn w-full justify-center">Record {type}</button></div>
+          <div className="flex items-end sm:col-span-2 lg:col-span-1"><button className="btn w-full justify-center">Record {type}</button></div>
         </form>
       </Card>
       <Card>
@@ -286,22 +325,26 @@ function Transactions({ state, ws, month, accounts, categories, catName, accName
             </select></div>
           <div><label htmlFor="fm">Month (blank = all)</label><input id="fm" type="month" value={filterMonth} onChange={(e) => setFilterMonth(e.target.value)} /></div>
         </div>
+        <div className="mb-1 flex items-baseline justify-between border-b-2 pb-2" style={{ borderColor: "var(--border)" }}>
+          <h3 className="section-title !text-lg">Entries</h3>
+          <p className="muted text-xs">{list.length} {list.length === 1 ? "entry" : "entries"}{filterMonth ? ` · ${filterMonth}` : " · all months"}</p>
+        </div>
         {list.length === 0 ? <EmptyState title="No transactions match" /> : (
           <ul className="divide-y divide-slate-100 dark:divide-slate-800">
             {list.map((t) => (
-              <li key={t.id} className="py-2 text-sm">
+              <li key={t.id} className="ledger-row px-2 py-2.5 text-sm">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span><span className="chip mr-2 bg-slate-100 dark:bg-slate-800">{t.type}</span>
+                  <span><span className="mr-2"><StatusStamp status={t.type} /></span>
                     <button className="font-medium underline-offset-2 hover:underline" onClick={() => setDetail(detail === t.id ? null : t.id)}>{t.description}</button>
                     <span className="block text-xs text-slate-500">{t.occurredOn} · {catName(t.categoryId)}{t.status === "reversed" ? " · reversed" : ""}</span></span>
                   <span className="flex items-center gap-2">
-                    <span className="font-semibold">{formatINR(amountOf(t))}</span>
+                    <span className={`min-w-[5.5rem] text-right font-display text-lg font-semibold ${t.type === "income" || t.type === "refund" ? "text-[var(--pos)]" : t.type === "expense" ? "text-[var(--neg)]" : ""}`}>{t.type === "expense" ? "−" : t.type === "income" || t.type === "refund" ? "+" : ""}{formatINR(amountOf(t))}</span>
                     {t.type === "expense" && t.status === "posted" && <button className="btn-ghost" onClick={() => refund(t.id)}>Refund</button>}
                     {t.status === "posted" && t.type !== "reversal" && <button className="btn-ghost" onClick={() => reverse(t.id)}>Reverse</button>}
                   </span>
                 </div>
                 {detail === t.id && (
-                  <div className="mt-2 rounded-xl bg-slate-50 p-3 text-xs dark:bg-slate-800">
+                  <div className="mt-2 rounded-[4px] border bg-[var(--surface-2)] p-3 text-xs dark:bg-slate-800">
                     <p>Entries: {state.entries.filter((e) => e.transactionId === t.id).map((e) => `${accName(e.accountId)} ${formatINR(e.amountPaise, { sign: true })}`).join(" · ")}</p>
                     {t.notes && <p className="mt-1">Notes: {t.notes}</p>}
                     <p className="mt-1">Idempotency key: {t.idempotencyKey} · Created: {new Date(t.createdAt).toLocaleString("en-IN")}</p>
@@ -336,16 +379,16 @@ function Accounts({ state, ws, accounts, user, apply, run }: Ctx & { accounts: L
     <div className="space-y-4">
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
         {accounts.map((a) => { const bal = accountBalance(state, a.id); return (
-          <Card key={a.id} className={a.archivedAt ? "opacity-60" : ""}>
+          <Card key={a.id} className={`accent-top ${a.archivedAt ? "opacity-60" : ""}`}>
             <p className="text-xs uppercase tracking-wide text-slate-500">{a.type.replace("_", " ")} · {a.kind}{a.archivedAt ? " · archived" : ""}</p>
             <h3 className="font-semibold">{a.name}</h3>
-            <p className={`mt-1 text-2xl font-bold ${bal < 0 ? "text-red-600" : ""}`}>{formatINR(bal)}</p>
+            <p className={`font-display mt-1 text-3xl font-semibold ${bal < 0 ? "text-[var(--neg)]" : ""}`}>{formatINR(bal)}</p>
             {a.kind === "liability" && <p className="text-xs text-slate-500">{formatINR(Math.abs(bal))} owed{a.creditLimitPaise ? ` of ${formatINR(a.creditLimitPaise)} limit` : ""}{a.dueDay ? ` · due day ${a.dueDay}` : ""}. Repay via Transfer to this card — repayment is not an expense; interest is.</p>}
             {!a.archivedAt && <button className="btn-ghost mt-3" onClick={() => archive(a.id)}>Archive</button>}
           </Card>); })}
       </div>
       <Card>
-        <h2 className="mb-3 font-semibold">Add account</h2>
+        <h2 className="section-title mb-3">Add account</h2>
         <form onSubmit={submit} className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           <div><label htmlFor="an">Name</label><input id="an" required value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. HDFC Savings" /></div>
           <div><label htmlFor="at">Type</label>
@@ -389,7 +432,7 @@ function Budgets({ state, ws, month, categories, catName, apply, run }: Ctx & {
   return (
     <div className="space-y-4">
       <Card>
-        <h2 className="mb-3 font-semibold">Budgets for {month}</h2>
+        <h2 className="section-title mb-3">Budgets for {month}</h2>
         {budgets.length === 0 ? <EmptyState title="No budgets this month" /> : budgets.map((b) => {
           const u = budgetUtilization(state, b); const over = (u.percent ?? 0) >= 100;
           return (
@@ -400,7 +443,7 @@ function Budgets({ state, ws, month, categories, catName, apply, run }: Ctx & {
             </div>); })}
       </Card>
       <Card>
-        <h2 className="mb-3 font-semibold">Set category budget</h2>
+        <h2 className="section-title mb-3">Set category budget</h2>
         <form onSubmit={submit} className="grid gap-3 sm:grid-cols-3">
           <div><label htmlFor="bc">Category</label>
             <select id="bc" required value={categoryId} onChange={(e) => setCategoryId(e.target.value)}>
@@ -455,7 +498,7 @@ function Goals({ state, ws, user, apply, run }: Ctx & { user: { id: string } }) 
     <div className="space-y-4">
       <div className="grid gap-3 sm:grid-cols-2">
         {goals.map((g) => { const p = goalProgress(state, g); return (
-          <Card key={g.id}>
+          <Card key={g.id} className="accent-top">
             <h3 className="font-semibold">{g.name}</h3>
             <p className="text-sm text-slate-500">{formatINR(p.savedPaise)} of {formatINR(g.targetPaise)} ({formatPercent(p.percent)}){g.deadline ? ` · by ${g.deadline}` : ""}</p>
             <div className="my-2"><ProgressBar percent={p.percent} label={`${g.name} progress`} /></div>
@@ -465,7 +508,7 @@ function Goals({ state, ws, user, apply, run }: Ctx & { user: { id: string } }) 
         {goals.length === 0 && <EmptyState title="No savings goals yet" hint="Emergency fund, travel, education…" />}
       </div>
       <Card>
-        <h2 className="mb-3 font-semibold">New goal</h2>
+        <h2 className="section-title mb-3">New goal</h2>
         <form onSubmit={submit} className="grid gap-3 sm:grid-cols-3">
           <div><label htmlFor="gn">Name</label><input id="gn" required value={name} onChange={(e) => setName(e.target.value)} /></div>
           <div><label htmlFor="gt">Target (₹)</label><input id="gt" required inputMode="decimal" value={target} onChange={(e) => setTarget(e.target.value)} /></div>
@@ -515,12 +558,12 @@ function Recurring({ state, ws, accounts, categories, user, apply, run }: Ctx & 
   return (
     <div className="space-y-4">
       <Card>
-        <h2 className="mb-3 font-semibold">Upcoming bills & subscriptions</h2>
+        <h2 className="section-title mb-3">Upcoming bills & subscriptions</h2>
         {items.length === 0 ? <EmptyState title="Nothing recurring yet" /> : (
           <ul className="divide-y divide-slate-100 dark:divide-slate-800">
             {items.map((r) => { const overdue = r.nextDueOn < todayIST(); return (
               <li key={r.id} className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm">
-                <span><span className="chip mr-2 bg-slate-100 dark:bg-slate-800">{r.kind}</span><strong>{r.name}</strong>
+                <span><span className="mr-2"><StatusStamp status={r.kind} /></span><strong>{r.name}</strong>
                   <span className={`block text-xs ${overdue ? "font-semibold text-red-600" : "text-slate-500"}`}>Due {r.nextDueOn}{overdue ? " — overdue" : ""} · {r.frequency}{r.lastPaidOn ? ` · last paid ${r.lastPaidOn}` : ""}</span></span>
                 <span className="flex items-center gap-2"><span className="font-semibold">{formatINR(r.amountPaise)}{r.frequency !== "monthly" && <span className="block text-xs font-normal text-slate-500">≈ {formatINR(monthlyEquivalentPaise(r.amountPaise, r.frequency))}/month</span>}</span>
                   <button className="btn-ghost" onClick={() => markPaid(r.id)}>Mark paid</button></span>
@@ -528,7 +571,7 @@ function Recurring({ state, ws, accounts, categories, user, apply, run }: Ctx & 
           </ul>)}
       </Card>
       <Card>
-        <h2 className="mb-3 font-semibold">Add recurring item</h2>
+        <h2 className="section-title mb-3">Add recurring item</h2>
         <form onSubmit={submit} className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           <div><label htmlFor="rn">Name</label><input id="rn" required value={name} onChange={(e) => setName(e.target.value)} /></div>
           <div><label htmlFor="ra">Amount (₹)</label><input id="ra" required inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} /></div>
@@ -633,17 +676,17 @@ function Debts({ state, ws, accounts, user, apply, run }: Ctx & { accounts: Ledg
       )}
       <div className="grid gap-3 sm:grid-cols-2">
         {debts.map((d) => (
-          <Card key={d.id}>
+          <Card key={d.id} className="accent-top">
             <h3 className="font-semibold">{d.name}</h3>
             <p className="text-sm text-slate-500">{d.lender} · {(d.interestRateBps / 100).toFixed(2)}% p.a. · EMI {formatINR(d.emiPaise)} · due day {d.dueDay}</p>
-            <p className="mt-1 text-2xl font-bold text-red-600">{formatINR(d.outstandingPaise)}</p>
+            <p className="font-display mt-1 text-3xl font-semibold text-[var(--neg)]">{formatINR(d.outstandingPaise)}</p>
             <p className="text-xs text-slate-500">outstanding of {formatINR(d.principalPaise)} principal. Included in net worth. Not a lender statement.</p>
             <button className="btn-ghost mt-3" onClick={() => repay(d.id)}>Record EMI payment</button>
           </Card>))}
         {debts.length === 0 && <EmptyState title="No debts tracked" hint="Loans and EMIs appear here. Credit cards live in Accounts." />}
       </div>
       <Card>
-        <h2 className="mb-3 font-semibold">Add debt / loan</h2>
+        <h2 className="section-title mb-3">Add debt / loan</h2>
         <form onSubmit={submit} className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           <div><label htmlFor="dn">Name</label><input id="dn" required value={name} onChange={(e) => setName(e.target.value)} /></div>
           <div><label htmlFor="dl">Lender</label><input id="dl" value={lender} onChange={(e) => setLender(e.target.value)} /></div>
@@ -687,33 +730,33 @@ function Reports({ state, ws, month, catName, metrics }: {
     <div className="space-y-4">
       <Card>
         <div className="flex items-center justify-between">
-          <h2 className="font-semibold">Monthly report — {month}</h2>
+          <h2 className="section-title">Monthly report — {month}</h2>
           <button className="btn-ghost no-print" onClick={() => window.print()}>Print / save PDF</button>
         </div>
         <dl className="mt-3 grid grid-cols-2 gap-3 text-sm sm:grid-cols-3">
-          <div><dt className="text-slate-500">Income</dt><dd className="text-lg font-bold">{formatINR(metrics.incomePaise)}</dd></div>
-          <div><dt className="text-slate-500">Expenses</dt><dd className="text-lg font-bold">{formatINR(metrics.expensePaise)}</dd></div>
-          <div><dt className="text-slate-500">Savings</dt><dd className="text-lg font-bold">{formatINR(metrics.savingsPaise)}</dd></div>
-          <div><dt className="text-slate-500">Savings rate</dt><dd className="text-lg font-bold">{formatPercent(metrics.savingsRatePercent)}</dd></div>
-          <div><dt className="text-slate-500">Total balance</dt><dd className="text-lg font-bold">{formatINR(metrics.totalBalancePaise)}</dd></div>
-          <div><dt className="text-slate-500">Net worth</dt><dd className="text-lg font-bold">{formatINR(metrics.netWorthPaise)}</dd></div>
+          <div><dt className="text-slate-500">Income</dt><dd className="font-display text-xl font-semibold">{formatINR(metrics.incomePaise)}</dd></div>
+          <div><dt className="text-slate-500">Expenses</dt><dd className="font-display text-xl font-semibold">{formatINR(metrics.expensePaise)}</dd></div>
+          <div><dt className="text-slate-500">Savings</dt><dd className="font-display text-xl font-semibold">{formatINR(metrics.savingsPaise)}</dd></div>
+          <div><dt className="text-slate-500">Savings rate</dt><dd className="font-display text-xl font-semibold">{formatPercent(metrics.savingsRatePercent)}</dd></div>
+          <div><dt className="text-slate-500">Total balance</dt><dd className="font-display text-xl font-semibold">{formatINR(metrics.totalBalancePaise)}</dd></div>
+          <div><dt className="text-slate-500">Net worth</dt><dd className="font-display text-xl font-semibold">{formatINR(metrics.netWorthPaise)}</dd></div>
         </dl>
         <p className="mt-2 text-xs text-slate-500">Formulas: savings = income − expenses; savings rate = savings ÷ income (“—” at zero income). Transfers, openings and owner transfers are excluded. Actual records only — no forecasts mixed in.</p>
       </Card>
       <Card>
-        <h2 className="mb-2 font-semibold">Income vs expenses — {year}</h2>
+        <h2 className="section-title mb-2">Income vs expenses — {year}</h2>
         <div className="overflow-x-auto"><table className="w-full text-sm">
-          <thead><tr className="text-left text-slate-500"><th className="py-1">Month</th><th>Income</th><th>Expenses</th><th>Savings</th><th>Rate</th></tr></thead>
+          <thead><tr><th className="py-1">Month</th><th className="num">Income</th><th className="num">Expenses</th><th className="num">Savings</th><th className="num">Rate</th></tr></thead>
           <tbody>{months.map((m) => { const f = monthlyFlows(state, ws, m); const sav = f.incomePaise - f.expensePaise;
             return <tr key={m} className="border-t border-slate-100 dark:border-slate-800">
-              <td className="py-1">{m}</td><td>{formatINR(f.incomePaise)}</td><td>{formatINR(f.expensePaise)}</td>
-              <td>{formatINR(sav)}</td><td>{f.incomePaise === 0 ? "—" : formatPercent((sav / f.incomePaise) * 100)}</td></tr>; })}
+              <td className="py-1">{m}</td><td className="num">{formatINR(f.incomePaise)}</td><td className="num">{formatINR(f.expensePaise)}</td>
+              <td className="num">{formatINR(sav)}</td><td className="num">{f.incomePaise === 0 ? "—" : formatPercent((sav / f.incomePaise) * 100)}</td></tr>; })}
           </tbody></table></div>
       </Card>
       <div className="grid gap-4 lg:grid-cols-2">
         <Card><BarChart title="Category breakdown" data={spending.map((s) => ({ label: catName(s.categoryId), value: s.spentPaise, display: formatINR(s.spentPaise) }))} /></Card>
         <Card>
-          <h2 className="mb-2 font-semibold">Budget performance</h2>
+          <h2 className="section-title mb-2">Budget performance</h2>
           {budgets.length === 0 ? <EmptyState title="No budgets this month" /> : budgets.map((b) => {
             const u = budgetUtilization(state, b);
             return <div key={b.id} className="mb-3"><div className="mb-1 flex justify-between text-sm">
@@ -822,13 +865,13 @@ function ImportExport({ state, ws, accounts, categories, user, apply, run, catNa
   return (
     <div className="space-y-4">
       <Card>
-        <h2 className="mb-2 font-semibold">Export your data</h2>
+        <h2 className="section-title mb-2">Export your data</h2>
         <p className="mb-3 text-sm text-slate-500">Only your workspace. CSV cells are formula-injection escaped.</p>
         <div className="flex gap-2"><button className="btn" onClick={exportCsv}>Export CSV</button>
           <button className="btn-ghost" onClick={exportJson}>Export JSON (full)</button></div>
       </Card>
       <Card>
-        <h2 className="mb-2 font-semibold">Import CSV</h2>
+        <h2 className="section-title mb-2">Import CSV</h2>
         <p className="mb-3 text-sm text-slate-500">Columns: <code>date,type,description,category,amount_rupees</code> — date as YYYY-MM-DD, type income/expense. Duplicates already imported (including older imports) are detected and skipped; identical rows within one file each import once.</p>
         <div className="grid gap-3 sm:grid-cols-2">
           <div><label htmlFor="imp-acc">Import into account</label>
@@ -841,7 +884,7 @@ function ImportExport({ state, ws, accounts, categories, user, apply, run, catNa
         </div>
         {rows.length > 0 && (
           <>
-            <div className="mt-3 max-h-56 overflow-auto rounded-xl border border-slate-200 dark:border-slate-800">
+            <div className="mt-3 max-h-56 overflow-auto rounded-[4px] border border-slate-200 dark:border-slate-800">
               <table className="w-full text-xs"><tbody>
                 {rows.slice(0, 50).map((r, i) => <tr key={i} className="border-b border-slate-100 dark:border-slate-800">{r.map((c, j) => <td key={j} className="px-2 py-1">{c}</td>)}</tr>)}
               </tbody></table>
@@ -883,21 +926,21 @@ function Settings({ state, ws, categories, user, apply, run, setLocal }: Ctx & {
   return (
     <div className="space-y-4">
       <Card>
-        <h2 className="mb-2 font-semibold">Profile & workspace</h2>
+        <h2 className="section-title mb-2">Profile & workspace</h2>
         <p className="text-sm">Signed in as <strong>{user.email}</strong> · Private personal workspace · Currency INR · Timezone Asia/Kolkata</p>
         <p className="mt-1 text-sm text-slate-500">{SUPABASE_MODE
           ? "Supabase mode: data is protected by Row Level Security scoped to your workspace membership."
           : "Demo mode: local profile only, data stays in this browser. Configure Supabase env vars for real authentication."}</p>
       </Card>
       <Card>
-        <h2 className="mb-3 font-semibold">Categories</h2>
+        <h2 className="section-title mb-3">Categories</h2>
         <div className="grid gap-4 sm:grid-cols-2">
           {(["income", "expense"] as const).map((kind) => (
             <div key={kind}><h3 className="mb-1 text-sm font-semibold capitalize">{kind}</h3>
               <ul className="text-sm">{categories.filter((c) => c.kind === kind).map((c) => (
                 <li key={c.id} className={`flex items-center justify-between py-1 ${c.archivedAt ? "opacity-50" : ""}`}>
                   <span>{c.name}{c.isSystem ? " (system)" : ""}{c.archivedAt ? " — archived" : ""}</span>
-                  {!c.archivedAt && <button className="text-xs underline" onClick={() => archiveCategory(c.id)}>Archive</button>}
+                  {!c.archivedAt && <button className="inline-flex min-h-[44px] items-center px-2 text-xs underline" onClick={() => archiveCategory(c.id)}>Archive</button>}
                 </li>))}</ul></div>))}
         </div>
         <form onSubmit={addCategory} className="mt-4 grid gap-3 sm:grid-cols-3">
@@ -909,14 +952,14 @@ function Settings({ state, ws, categories, user, apply, run, setLocal }: Ctx & {
         </form>
       </Card>
       <Card>
-        <h2 className="mb-2 font-semibold">Your data</h2>
+        <h2 className="section-title mb-2">Your data</h2>
         <p className="mb-3 text-sm text-slate-500">Export anytime from Import / Export. {SUPABASE_MODE
           ? "Account deletion in Supabase mode: export first, then request deletion — documented retention policy in docs/SECURITY.md. (Self-service deletion endpoint is an audit item before public launch.)"
           : "Demo mode: wiping removes everything stored in this browser for Orbis Money."}</p>
         {!SUPABASE_MODE && <button className="btn-ghost border-red-300 text-red-600" onClick={wipeDemo}>Delete demo data & reseed</button>}
       </Card>
       <Card>
-        <h2 className="mb-2 font-semibold">Audit history (latest)</h2>
+        <h2 className="section-title mb-2">Audit history (latest)</h2>
         {state.audit.length === 0 ? <EmptyState title="No audit records yet" /> : (
           <ul className="text-sm">{[...state.audit].slice(-10).reverse().map((a) => (
             <li key={a.id} className="py-1">{new Date(a.createdAt).toLocaleString("en-IN")} — {a.action}: {a.detail}</li>))}</ul>)}

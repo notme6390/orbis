@@ -76,3 +76,12 @@ table{display:block;overflow-x:auto;-webkit-overflow-scrolling:touch}
 
 /* 010.14 ORB-041 section sub-nav */
 .section-nav{display:flex;gap:6px;overflow-x:auto;padding:6px 0;position:sticky;top:0;background:var(--bg);z-index:10}.section-nav a{white-space:nowrap;padding:10px 12px;min-height:44px;display:inline-flex;align-items:center;border:1px solid var(--border);border-radius:var(--r-badge);font-size:12px;font-weight:600;color:var(--text)}.section-nav a:hover{border-color:var(--accent)}
+
+/* Stage 4 One (010.18): unified blue hero orbit, workspace identity, reconciliation numerals */
+body[data-app="one"] .hero-panel::after{border-color:rgba(138,180,255,.4);box-shadow:0 0 0 34px rgba(138,180,255,.06),0 0 0 72px rgba(138,180,255,.05)}
+.recon-table td:not(:first-child),.recon-table th:not(:first-child){text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+
+/* 010.19 ORB-052: pinned workspace column in scrollable reconciliation */
+.recon-scroll{-webkit-overflow-scrolling:touch}
+.recon-table th:first-child,.recon-table td:first-child{position:sticky;left:0;background:var(--surface);z-index:1;box-shadow:1px 0 0 var(--border)}
+@media(max-width:639px){.recon-table td,.recon-table th{padding:.45rem .5rem;font-size:13px}}

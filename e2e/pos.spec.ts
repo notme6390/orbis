@@ -60,7 +60,10 @@ test.describe("Orbis POS core", () => {
     await page.getByLabel(/Discount \(₹\)/).fill("10");
     await page.getByLabel("Cash tendered (₹)").fill("500");
     // Tax 5% on (360 − 10) = ₹17.50; total ₹367.50; change ₹132.50.
-    await expect(page.getByText("₹367.50")).toBeVisible();
+    // Scope to the pinned cart footer: the mobile cart bar repeats the
+    // same total in the DOM (hidden on desktop), so an unscoped text
+    // locator is a strict-mode violation.
+    await expect(page.locator(".cart-footer").getByText("₹367.50")).toBeVisible();
     await expect(page.getByText("₹132.50")).toBeVisible();
 
     await completeSale(page);
@@ -300,7 +303,9 @@ test.describe("Orbis POS failure paths", () => {
   test("007B suppliers CRUD, archive, cashier has no Suppliers nav", async ({ page }) => {
     await page.goto("/");
     await navTo(page, "Suppliers");
-    await expect(page.getByRole("heading", { name: "Suppliers" })).toBeVisible();
+    // exact: the view title is "Suppliers & procurement", which a loose
+    // heading match also resolves to (strict-mode violation).
+    await expect(page.getByRole("heading", { name: "Suppliers", exact: true })).toBeVisible();
     await expect(page.getByText("Demo Dairy Supplier")).toBeVisible();
     const name = marker("Supplier");
     await page.getByLabel("Name", { exact: true }).fill(name);
@@ -321,7 +326,10 @@ test.describe("Orbis POS failure paths", () => {
     await page.goto("/");
     await navTo(page, "Settings & Staff");
     await expect(page.getByRole("heading", { name: "Staff & roles" })).toBeVisible();
-    await expect(page.getByText("owner@demo.invalid")).toBeVisible();
+    // Scope to the demo notice: the sidebar footer repeats the signed-in
+    // email, so an unscoped text locator is a strict-mode violation.
+    await expect(page.getByRole("note", { name: "Demo mode notice" })
+      .getByText(/owner@demo\.invalid/)).toBeVisible();
     await page.getByLabel("Invite email").fill("newcashier@example.com");
     await page.getByLabel("Invite role").selectOption("cashier");
     await page.getByRole("button", { name: "Create invitation" }).click();
@@ -342,7 +350,7 @@ test.describe("Orbis POS failure paths", () => {
     await expectNotice(page, /Product added/);
     await navTo(page, "Checkout");
     await addToCart(page, name);
-    await expect(page.locator("dl div").filter({ has: page.getByText("Total", { exact: true }) }).getByText("₹105", { exact: true })).toBeVisible();
+    await expect(page.locator("dl div").filter({ has: page.getByText("Total payable", { exact: true }) }).getByText("₹105", { exact: true })).toBeVisible();
     await expect(page.getByText("Tax", { exact: true })).toBeVisible();
     await completeSale(page);
     await expect(page.getByText(/Invoice INV-0001/)).toBeVisible();

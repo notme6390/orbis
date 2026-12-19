@@ -381,3 +381,42 @@ test.describe("Orbis Money failure paths", () => {
     await expect(page.locator("html")).toHaveClass(/dark/);
   });
 });
+
+test.describe("Stage 6 mobile/a11y (010.25)", () => {
+  test("no page overflow and 44px targets at 360/390/834", async ({ page }) => {
+    await page.goto("/");
+    for (const width of [360, 390, 834]) {
+      await page.setViewportSize({ width, height: 844 });
+      const overflow = await page.evaluate(() =>
+        document.documentElement.scrollWidth - document.documentElement.clientWidth);
+      expect(overflow, `overflow at ${width}px`).toBeLessThanOrEqual(1);
+    }
+    await page.setViewportSize({ width: 390, height: 844 });
+    const small = await page.evaluate(() =>
+      Array.from(document.querySelectorAll("button"))
+        .filter((b) => b.offsetParent !== null)
+        .map((b) => ({ label: b.textContent?.trim().slice(0, 30), h: b.getBoundingClientRect().height }))
+        .filter((b) => b.h < 43.5));
+    expect(small).toEqual([]);
+  });
+
+  test("skip link, landmarks, palette focus trap and Esc return", async ({ page }) => {
+    await page.goto("/");
+    await expect(page.getByRole("navigation", { name: "Main" })).toBeVisible();
+    await expect(page.getByRole("main")).toBeVisible();
+    await page.keyboard.press("Tab");
+    await expect(page.getByRole("link", { name: "Skip to main content" })).toBeFocused();
+    const paletteBtn = page.getByRole("button", { name: /Open navigation palette/ });
+    await paletteBtn.click();
+    const dialog = page.getByRole("dialog", { name: "Go to view" });
+    await expect(dialog).toBeVisible();
+    await expect(page.getByLabel("Go to")).toBeFocused();
+    await page.keyboard.press("Shift+Tab");
+    await expect(dialog.locator("button").last()).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(page.getByLabel("Go to")).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+    await expect(paletteBtn).toBeFocused();
+  });
+});

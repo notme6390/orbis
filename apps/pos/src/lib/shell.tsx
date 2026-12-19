@@ -221,8 +221,8 @@ export function Shell(props: {
         {sidebar && (
           <div className="no-print sticky top-[42px] z-20 flex items-center justify-between border-b px-4 py-0 sm:px-6 lg:top-0 lg:py-1"
             style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
-            <p className="eyebrow">{currentLabel}</p>
-            <div className="flex items-center gap-2" style={{ color: "var(--text)" }}>{controls(false)}</div>
+            <p className="eyebrow min-w-0 truncate">{currentLabel}</p>
+            <div className="flex shrink-0 items-center gap-2" style={{ color: "var(--text)" }}>{controls(false)}</div>
           </div>
         )}
         {palette && (

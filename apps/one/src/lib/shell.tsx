@@ -128,6 +128,11 @@ export function Shell(props: {
 }) {
   const [dark, setDark] = useState(false);
   const [online, setOnline] = useState(true);
+  const [palette, setPalette] = useState(false); const [paletteQ, setPaletteQ] = useState("");
+  useEffect(() => { const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); setPalette((v) => !v); }
+      if (e.key === "Escape") setPalette(false); };
+    document.addEventListener("keydown", onKey); return () => document.removeEventListener("keydown", onKey); }, []);
   useEffect(() => {
     const saved = localStorage.getItem("orbis-theme");
     const isDark = saved ? saved === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches;
@@ -145,13 +150,14 @@ export function Shell(props: {
   return (
     <div className="min-h-screen">
       <TestEnvironmentBanner />
-      <header className="no-print sticky top-0 z-20 bg-midnight text-white shadow">
+      <header className="no-print sticky top-0 z-20 text-white shadow" style={{background:"var(--navy)"}}>
         <div className="mx-auto flex max-w-6xl items-center gap-3 px-4 py-3">
           <OrbitLogo size={34} accent={props.accent} />
           <div className="min-w-0 flex-1">
-            <p className="truncate font-bold leading-tight">{props.appName}</p>
+            <p className="font-display truncate text-lg font-semibold leading-tight">{props.appName}</p>
             <p className="truncate text-xs text-slate-300">{props.tagline}</p>
           </div>
+          <button className="btn-ghost !min-h-0 hidden !border-slate-600 px-2 py-1 text-xs text-slate-200 sm:inline-flex" onClick={() => setPalette(true)} aria-label="Open navigation palette">⌘K</button>
           <span className={`chip ${SUPABASE_MODE ? "bg-blue-600" : "bg-amber-500 text-slate-900"}`}>
             {SUPABASE_MODE ? "Supabase mode" : "Demo mode"}
           </span>
@@ -165,13 +171,26 @@ export function Shell(props: {
         <nav className="mx-auto flex max-w-6xl gap-1 overflow-x-auto px-4 pb-3" aria-label="Main">
           {props.views.map((v) => (
             <button key={v.id} onClick={() => props.setView(v.id)}
-              className={`whitespace-nowrap rounded-full px-3 py-1.5 text-sm font-medium ${props.view === v.id ? "bg-emerald-500 text-slate-900" : "bg-slate-800 text-slate-200 hover:bg-slate-700"}`}
+              className="whitespace-nowrap rounded-full px-3 py-2 text-sm font-medium"
+              style={props.view === v.id ? { background: "var(--accent)", color: "var(--accent-ink)" } : { background: "rgba(255,255,255,.08)", color: "#E2E8F0" }}
               aria-current={props.view === v.id ? "page" : undefined}>
               {v.label}
             </button>
           ))}
         </nav>
       </header>
+      {palette && (
+        <div className="no-print fixed inset-0 z-50 flex items-start justify-center bg-black/50 p-3 pt-20" onClick={() => setPalette(false)}>
+          <div role="dialog" aria-modal="true" aria-label="Go to view" className="panel rise w-full max-w-md p-3" onClick={(e) => e.stopPropagation()}>
+            <label>Go to<input autoFocus value={paletteQ} onChange={(e) => setPaletteQ(e.target.value)} placeholder="Type a view name…" /></label>
+            <div className="mt-2 grid gap-1">
+              {props.views.filter((v) => v.label.toLowerCase().includes(paletteQ.toLowerCase())).map((v) => (
+                <button key={v.id} className="btn-ghost justify-start" onClick={() => { props.setView(v.id); setPalette(false); setPaletteQ(""); }}>{v.label}</button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
       {!online && (
         <div className="no-print flex items-center justify-center gap-2 bg-amber-100 px-4 py-2 text-sm text-amber-900" role="status">
           <WifiOff size={16} /> You are offline. The app shell is available; new entries need a connection in Supabase mode. Demo data stays in this browser.
@@ -182,7 +201,7 @@ export function Shell(props: {
           Demo mode — fictional seed data, everything stays in this browser (localStorage). Set Supabase env vars for real accounts. Signed in as {props.userLabel}.
         </div>
       )}
-      <main className="mx-auto max-w-6xl px-4 py-5">{props.children}</main>
+      <main className="mx-auto max-w-6xl px-4 py-5 pb-24 sm:pb-8">{props.children}</main>
       <footer className="no-print mx-auto max-w-6xl px-4 pb-8 text-center text-xs text-slate-500">
         ORBIS — Your Financial Universe. Recording a payment or transfer does not move bank funds. Balances are user-recorded, not live bank balances.
       </footer>
@@ -197,6 +216,7 @@ export function AuthGate(props: { appName: string; children: (user: { id: string
   const [email, setEmail] = useState(""); const [password, setPassword] = useState("");
   const [msg, setMsg] = useState(""); const [busy, setBusy] = useState(false);
   const [demoName, setDemoName] = useState("");
+  const [checking, setChecking] = useState(SUPABASE_MODE);
 
   useEffect(() => {
     if (!SUPABASE_MODE) {
@@ -207,14 +227,19 @@ export function AuthGate(props: { appName: string; children: (user: { id: string
     const sb = supabaseBrowserClient(); if (!sb) return;
     sb.auth.getUser().then(({ data }) => {
       if (data.user) setUser({ id: data.user.id, email: data.user.email ?? "" });
-    });
+    }).catch(() => undefined).finally(() => setChecking(false));
     const { data: sub } = sb.auth.onAuthStateChange((_e, session) => {
-      setUser(session?.user ? { id: session.user.id, email: session.user.email ?? "" } : null);
+      setUser(session?.user ? { id: session.user.id, email: session.user.email ?? "" } : null); setChecking(false);
     });
     return () => sub.subscription.unsubscribe();
   }, []);
 
   if (user) return <>{props.children(user)}</>;
+  if (checking) return (
+    <main className="flex min-h-screen flex-col items-center justify-center px-4" style={{ background: "var(--navy)" }} role="status" aria-label="Checking session">
+      <OrbitLogo size={44} /><p className="mt-3 text-sm text-slate-300">Checking session…</p>
+      <div className="skeleton mt-4 h-2 w-40" aria-hidden="true" />
+    </main>);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault(); setBusy(true); setMsg("");
@@ -241,11 +266,11 @@ export function AuthGate(props: { appName: string; children: (user: { id: string
   };
 
   return (
-    <main className="flex min-h-screen flex-col items-center justify-center bg-midnight px-4 py-10 text-white">
+    <main className="flex min-h-screen flex-col items-center justify-center px-4 py-10 text-white" style={{background:"var(--navy)"}}>
       <div className="mb-4 w-full max-w-sm"><TestEnvironmentBanner /></div>
-      <form onSubmit={submit} className="w-full max-w-sm rounded-3xl bg-slate-900 p-6 shadow-xl">
+      <form onSubmit={submit} className="rise w-full max-w-sm rounded-2xl border border-slate-700 bg-slate-900/80 p-6 shadow-xl">
         <div className="mb-4 flex items-center gap-3"><OrbitLogo size={40} />
-          <div><h1 className="text-xl font-bold">{props.appName}</h1><p className="text-xs text-slate-400">ORBIS — Your Financial Universe</p></div>
+          <div><h1 className="font-display text-2xl font-semibold">{props.appName}</h1><p className="text-xs text-slate-400">ORBIS — Your Financial Universe</p></div>
         </div>
         {SUPABASE_MODE ? (
           <>

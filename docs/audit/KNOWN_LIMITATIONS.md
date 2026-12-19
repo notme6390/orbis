@@ -1,4 +1,42 @@
-# ORBIS — Known Limitations (updated 17 December 2026)
+# ORBIS — Known Limitations (updated 18 December 2026)
+
+## Update 2026-12-18 — Directive 007A implemented locally (supersedes carried-forward list below)
+- Direct PDF, credit-note reversal, customer info: implemented + unit/SQL
+  verified (84/84 tests; embedded-Postgres migration checks). Migration 8
+  NOT yet applied to orbis-dev; live/preview verification pending.
+- Playwright suite added (56 tests listed) but **never executed green**
+  (browser download blocked in sandbox); mobile E2E still unverified.
+- Thermal hardware + GST verification still outstanding/not claimed.
+- See DIRECTIVE_007A_REPORT.md for full remaining list.
+
+## Update 2026-12-18 — Directive 006 conditionally CLOSED (supersedes 006 header below)
+- Partial POS refunds & credit notes: implemented, migration
+  `20261218000100_pos_partial_refunds.sql` applied to orbis-dev ("Success",
+  run once), live acceptance **36/36**, unit tests **59/59**, CI #115 green
+  on remote head `3c20117`, preview E2E PASS (INV-000004/000005).
+  See DIRECTIVE_006_FINAL_REPORT.md. PR #1 still unmerged; Directive 006
+  NOT in PR #1 (separate `feature/pos-partial-refunds` branch; separate PR
+  to `audit-fixes-full` to be prepared, not merged without Suhail approval).
+- Carried forward: direct PDF generation (browser print-to-PDF + HTML only),
+  credit-note reversal, customer information, mobile E2E, thermal printer
+  hardware, GST verification before commercial use, remaining browser
+  regression coverage. Full classification: DIRECTIVE_007_GAP_ANALYSIS.md.
+- `npm audit` blocked locally (registry 403, not a pass); CI audit gate is
+  authority and green on latest verified head.
+- Disposable `orbis-schema-test` deletion still needs Suhail explicit
+  confirmation. Production/demos unchanged; Vercel Hobby non-commercial.
+
+## Update 2026-12-18 (Directive 006)
+- Partial POS refunds + credit notes implemented on
+  `feature/pos-partial-refunds` (57/57 unit tests; migration verified on
+  embedded Postgres). NOT yet applied to orbis-dev, not deployed, PR #1
+  still unmerged. Live concurrent-refund acceptance, preview E2E,
+  screenshots and CI on the branch are pending approval.
+- Inventory policy changed: refunds (full and partial) no longer restock
+  by default; only resellable-confirmed units restock.
+- GST credit-note compliance NOT claimed. Credit-note void/reversal not
+  implemented. Customer identity not captured on orders/credit notes.
+- npm audit still blocked locally (CI gate is the authority).
 
 ## Update 2026-12-17 (supersedes stale items below)
 - SQL HAS run live: orbis-dev + fresh orbis-schema-test, acceptance 35/35 both.
@@ -75,3 +113,16 @@ Honest list. Nothing here is dressed up; "unverified" means exactly that.
 - Business-day cutoff/timezone parity between demo and SQL, Supabase-mode POS
   reporting data loading, and report-date timezone generation remain open for
   the DB-validation phase. Default timezone per Decision 06: Asia/Kolkata.
+
+## Directive 007B.1 additions (2026-12-18)
+- Staff invitations: link workflow only — no automated email delivery;
+  link shown once, share privately. Staff directory shows user IDs in
+  Supabase mode (no profile/email join yet).
+- Suppliers: no purchase orders/payables/balances until 007B.2; history =
+  recorded expenses only.
+- Tax-inclusive pricing is arithmetic only — GST compliance not claimed.
+- Offline POS and 007B.2 inventory/profitability are design-only;
+  no offline financial writes.
+- Migrations 9 and 10 not yet applied to orbis-dev; RLS for new tables
+  verified by policy inspection + RPC checks locally, live JWT
+  verification pending.

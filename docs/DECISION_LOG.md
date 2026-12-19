@@ -159,3 +159,28 @@ authorization; migrations 1–5 applied, then fix-forward
 approved pending PM review; preview deployments require Suhail's
 authorization (Decision 09); partial POS refunds are the next milestone
 (Decision 03).
+
+## 2026-12-18 — PM Directive 006 partial refunds implemented (local)
+Directive 005 closed; freeze lifted only for partial POS refunds & credit
+notes on `feature/pos-partial-refunds`. Decisions applied: cumulative
+round-half-up allocation from original snapshots with exact final
+remainder; default NO restock for full and partial refunds (resellable
+confirmation only); credit notes `CN-000001` workspace series with
+configurable period key; owner/admin/manager only, cashier denied in UI,
+RPC and RLS reads; finalized refund records immutable. GST compliance not
+claimed. Migration not yet applied to orbis-dev; merge/production remain
+NOT approved.
+
+## 2026-12-18 — Directive 006 conditionally closed; Directive 007 preparation
+PM accepted 59/59 tests, 36/36 live acceptance, 7 migrations, CI #115,
+partial-refund E2E, concurrency, exact reconciliation, credit notes,
+inventory controls. Carried forward (not waived): direct PDF generation,
+credit-note reversal, customer information, mobile E2E, thermal printer
+testing, GST verification before commercial use, remaining browser
+regression coverage. Housekeeping: limitations/status updated, dependency
+audit verified via CI authority (local audit blocked, not a pass),
+separate PR `feature/pos-partial-refunds` → `audit-fixes-full` to be
+prepared, PR #1 merge production implications documented in
+`docs/audit/DIRECTIVE_007_GAP_ANALYSIS.md` §7. Gap analysis prepared for
+PM review; no major implementation, merge, production deployment, paid
+infrastructure, or destructive DB change without approval.

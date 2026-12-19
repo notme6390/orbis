@@ -1,10 +1,17 @@
 # ORBIS — Partial POS Refunds Plan (Decision 03)
 
-**Status: design only. Implementation deferred** until DB validation
-(Decision 02) passes for the current full-order refund (`pos_refund_order` in
-unapplied migration `20261216000100_audit_fixes.sql`). Approved by PM for the
-next milestone after that validation. **GST compliance is not claimed** by
-this design; tax handling below is arithmetic allocation, not statutory advice.
+**Status: IMPLEMENTED 2026-12-18 (PM Directive 006)** on branch
+`feature/pos-partial-refunds`: domain logic + unit tests, migration
+`20261218000100_pos_partial_refunds.sql` (`pos_refunds`, `pos_refund_items`,
+`credit_notes`, `pos_credit_note_sequences`, `pos_refund_partial` RPC,
+`pos_refund_order` wrapper with no-restock default), POS refund workflow UI,
+credit-note view/print/download, refund/tax reporting. Results:
+[PARTIAL_REFUNDS_TEST_RESULTS.md](PARTIAL_REFUNDS_TEST_RESULTS.md);
+credit notes: [CREDIT_NOTE_SPECIFICATION.md](CREDIT_NOTE_SPECIFICATION.md).
+Migration not yet applied to orbis-dev; live acceptance + preview E2E
+pending approval. **GST compliance is not claimed**; tax handling is
+arithmetic allocation, not statutory advice. The original design below is
+preserved for history.
 
 ## Current state
 Full-order refund only: restocks, marks payment refunded, credits invoice,

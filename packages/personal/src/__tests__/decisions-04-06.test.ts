@@ -3,7 +3,7 @@ import {
   emptyLedger, seedCategories, createAccountWithOpening, postTransaction,
   createWorkspace, migrateLegacyDebts, recordDebtPayment, netWorth,
   backfillLegacyFingerprints, upsertBudget, createGoal, addGoalContribution,
-  createRecurringItem, markRecurringPaid, advanceDate, dateInTimezone,
+  createRecurringItem, markRecurringPaid, advanceDate, dateInTimezone, lastBusinessDates,
   assertValidDate, accountBalance, type LedgerState,
 } from "../index";
 
@@ -166,5 +166,19 @@ describe("Decision 06.9/06.11 timezone + invalid inputs", () => {
     expect(() => assertValidDate("2026-02-30")).toThrow(/real calendar/);
     expect(advanceDate("2027-01-31", "monthly")).toBe("2027-02-28");
     expect(advanceDate("2028-01-31", "monthly")).toBe("2028-02-29");
+  });
+  it("lastBusinessDates: 7 distinct consecutive dates across DST (report grouping)", () => {
+    // US spring-forward 2026-03-08; fixed-24h subtraction duplicates a date.
+    const spring = lastBusinessDates(7, "America/New_York", new Date("2026-03-10T04:30:00Z"));
+    expect(spring).toEqual(["2026-03-04","2026-03-05","2026-03-06","2026-03-07",
+      "2026-03-08","2026-03-09","2026-03-10"]);
+    expect(new Set(spring).size).toBe(7);
+    // Fall-back 2026-11-01 and month/year boundaries, IST.
+    expect(lastBusinessDates(7, "America/New_York", new Date("2026-11-03T05:30:00Z")))
+      .toEqual(["2026-10-28","2026-10-29","2026-10-30","2026-10-31",
+        "2026-11-01","2026-11-02","2026-11-03"]);
+    expect(lastBusinessDates(7, "Asia/Kolkata", new Date("2027-01-02T20:00:00Z")))
+      .toEqual(["2026-12-28","2026-12-29","2026-12-30","2026-12-31",
+        "2027-01-01","2027-01-02","2027-01-03"]);
   });
 });

@@ -6,6 +6,8 @@ export const tokens = {
   slate: "#556158", blue: "#1D4ED8", coffee: "#9A5B13",
   paper: "#F7F4EE", surface: "#FFFDF8", border: "#E0D6C2",
 } as const;
+/** 010.6 rectangular geometry (mirrors CSS vars in globals.css). */
+export const radius = { nav: 0, badge: 2, control: 4, dialog: 6 } as const;
 export const appAccents = { money: "#0B7A55", pos: "#9A5B13", one: "#1D4ED8" } as const;
 
 export function OrbitLogo({ size = 36, accent = tokens.emerald }: { size?: number; accent?: string }) {
@@ -37,7 +39,7 @@ export function StatusStamp({ status }: { status: string }) {
   const tone = /paid|sent|active|complete|received|approved/.test(key) ? "var(--pos)"
     : /refund|void|cancel|overdue|failed|rejected/.test(key) ? "var(--neg)"
     : /partial|pending|draft|held|low/.test(key) ? "var(--warn)" : "var(--text-muted)";
-  return <span className="font-mono2 inline-block rounded border px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-widest" style={{ color: tone, borderColor: tone }}>{status}</span>;
+  return <span className="font-mono2 inline-block rounded-[2px] border px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-widest" style={{ color: tone, borderColor: tone }}>{status}</span>;
 }
 export function Skeleton({ label = "Loading", rows = 3 }: { label?: string; rows?: number }) {
   return <div role="status" aria-label={label} className="space-y-3 p-2">
@@ -74,14 +76,14 @@ export function Dialog({ open, title, onClose, children }: { open: boolean; titl
   }, [open, onClose]);
   if (!open) return null;
   return <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 p-3 sm:items-center" onClick={onClose}>
-    <div ref={ref} role="dialog" aria-modal="true" aria-label={title} className="panel rise max-h-[90vh] w-full max-w-lg overflow-auto p-5" onClick={(e)=>e.stopPropagation()}>
+    <div ref={ref} role="dialog" aria-modal="true" aria-label={title} className="panel rise max-h-[90vh] w-full max-w-lg overflow-auto p-5" style={{borderRadius:"var(--r-dialog)"}} onClick={(e)=>e.stopPropagation()}>
       <div className="mb-3 flex items-center justify-between"><h2 className="font-display text-xl font-semibold">{title}</h2>
       <button className="btn-ghost" onClick={onClose} aria-label="Close dialog">✕</button></div>{children}</div></div>;
 }
 
 export function Stat({ label, value, sub, tone }: { label: string; value: string; sub?: string; tone?: "pos" | "neg" }) {
   return (
-    <Card>
+    <Card className="accent-top">
       <p className="muted text-[11px] font-semibold uppercase tracking-widest">{label}</p>
       <p className={`font-display tnum mt-1 text-[28px] font-semibold leading-tight ${tone === "pos" ? "text-[var(--pos)]" : tone === "neg" ? "text-[var(--neg)]" : ""}`}>{tone==="pos"?"▲ ":tone==="neg"?"▼ ":""}{value}</p>
       {sub ? <p className="muted mt-1 text-xs">{sub}</p> : null}
@@ -103,9 +105,9 @@ export function ProgressBar({ percent, label }: { percent: number | null; label:
   const over = percent !== null && percent >= 100;
   return (
     <div>
-      <div className="h-2.5 w-full overflow-hidden rounded-full bg-[var(--surface-2)]" role="progressbar"
+      <div className="h-2 w-full overflow-hidden rounded-[2px] bg-[var(--surface-2)]" role="progressbar"
         aria-label={label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct)}>
-        <div className={`h-full rounded-full ${over ? "bg-[var(--neg)]" : pct >= 80 ? "bg-[var(--warn)]" : "bg-[var(--accent)]"}`} style={{ width: `${pct}%` }} />
+        <div className={`h-full rounded-[2px] ${over ? "bg-[var(--neg)]" : pct >= 80 ? "bg-[var(--warn)]" : "bg-[var(--accent)]"}`} style={{ width: `${pct}%` }} />
       </div>
     </div>
   );
@@ -114,6 +116,10 @@ export function ProgressBar({ percent, label }: { percent: number | null; label:
 /** Accessible bar chart (SVG) with a data table for screen readers / audit. */
 export function BarChart({ title, data }: { title: string; data: { label: string; value: number; display: string }[] }) {
   const max = Math.max(1, ...data.map((d) => Math.abs(d.value)));
+  // 010.8: negative values diverge from a zero axis (never drawn as
+  // positive-length bars from the left); positive-only charts get a track.
+  const diverging = data.some((d) => d.value < 0);
+  const axisX = diverging ? 178 : 110, half = diverging ? 66 : 140;
   return (
     <figure>
       <figcaption className="mb-2 text-sm font-semibold">{title}</figcaption>
@@ -121,15 +127,16 @@ export function BarChart({ title, data }: { title: string; data: { label: string
         <>
           <svg viewBox={`0 0 320 ${Math.max(40, data.length * 34)}`} className="w-full" role="img"
             aria-label={`${title}: ${data.map((d) => `${d.label} ${d.display}`).join(", ")}`}>
-            {data.map((d, i) => (
+            {diverging && <line x1={axisX} y1="0" x2={axisX} y2={data.length * 34} stroke="var(--border)" strokeWidth="1" />}
+            {data.map((d, i) => { const w = Math.max(2, (Math.abs(d.value) / max) * half); return (
               <g key={d.label}>
                 <text x="0" y={i * 34 + 14} fontSize="11" fill="currentColor">{d.label.slice(0, 16)}</text>
-                <rect x="110" y={i * 34 + 4} height="14" rx="4"
-                  width={Math.max(2, (Math.abs(d.value) / max) * 140)}
+                {!diverging && <rect x={axisX} y={i * 34 + 4} height="14" rx="2" width={half} fill="var(--surface-2)" />}
+                <rect x={d.value < 0 ? axisX - w : axisX} y={i * 34 + 4} height="14" rx="2"
+                  width={w}
                   fill={d.value < 0 ? "var(--neg)" : "var(--accent)"} />
-                <text x="256" y={i * 34 + 14} fontSize="11" fill="currentColor">{d.display}</text>
-              </g>
-            ))}
+                <text x="318" y={i * 34 + 14} textAnchor="end" fontSize="11" fontWeight="600" fill="currentColor">{d.display}</text>
+              </g> ); })}
           </svg>
           <details className="muted mt-1 text-xs">
             <summary className="cursor-pointer">Data table</summary>

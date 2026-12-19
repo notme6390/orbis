@@ -30,16 +30,29 @@ export async function navTo(page: Page, label: string): Promise<void> {
   // aria-current on Checkout). Nav clicks are idempotent setView calls,
   // so re-click until aria-current actually moves; the assertion itself
   // is unchanged and still required.
+  // Activate a nav button. The Next dev overlay / dev-tools indicator
+  // (nextjs-portal, fixed bottom-left) sits over the first mobile
+  // bottom-nav item (POS "Dashboard"), intercepting pointer events;
+  // force:true only skips Playwright's hit-target check — the mouse
+  // events still land on the overlay, so aria-current never moves.
+  // Keyboard activation (focus + Enter) is a real button activation
+  // that bypasses hit-testing entirely.
+  const activate = async (target: Locator) => {
+    try {
+      await target.click({ timeout: 1_500 });
+    } catch {
+      await target.focus();
+      await page.keyboard.press("Enter");
+    }
+  };
   await expect(async () => {
     if ((await button.getAttribute("aria-current")) !== "page") {
       // Mobile bottom nav keeps non-primary views behind "More".
       if (!(await button.isVisible().catch(() => false))) {
         const more = nav.getByRole("button", { name: "More", exact: true });
-        if (await more.isVisible().catch(() => false)) await more.click({ timeout: 2_000 }).catch(() => more.click({ force: true }));
+        if (await more.isVisible().catch(() => false)) await activate(more);
       }
-      // Next dev overlay (nextjs-portal) can intercept mobile bottom-nav
-      // clicks; force click still dispatches a real click on the button.
-      await button.click({ timeout: 2_000 }).catch(() => button.click({ force: true }));
+      await activate(button);
     }
     await expect(button).toHaveAttribute("aria-current", "page", { timeout: 2_000 });
   }).toPass({ timeout: 10_000 });

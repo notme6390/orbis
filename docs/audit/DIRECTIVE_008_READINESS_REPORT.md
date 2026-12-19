@@ -10,9 +10,9 @@ untouched.** Every gate below needs separate PM + Suhail approval.
 
 | Area | Evidence |
 |---|---|
-| Unit tests | **149/149** (17 files, incl. 9 Stage C) |
+| Unit tests | **156/156** (17 files, incl. 9 Stage C) |
 | Typecheck / lint / build | Money, POS, One all pass; lint `--max-warnings=0`; e2e tsconfig pass |
-| Embedded Postgres | Migrations 1-15 ALL PASS (Stage A/B/C scripts; PGlite caveat: RLS is live-only, RPC role checks via mocked `auth.uid()`) |
+| Embedded Postgres | Migrations 1-16 ALL PASS (Stage A/B/C scripts; PGlite caveat: RLS is live-only, RPC role checks via mocked `auth.uid()`) |
 | Migration 14 | `20261219000300_directive_007b2_stage_b_closure.sql`, 1,015 lines, md5 `f0c61127d653041cb9a99f28deda8057`, applied **once** to orbis-dev |
 | Live acceptance (mig 14) | **46/46 PASS, run `mxthhwt3`** (uncosted pool, count snapshot, archive RPC, unified wastage) |
 | Migration 15 | `20261219000400_directive_007b2_stage_c.sql`, 396 lines, md5 `16152162b54497a62eabf0f067b76672`, applied **once** to orbis-dev |
@@ -34,7 +34,7 @@ last values recorded in repo docs, not live readings.
 | #2 | `audit-fixes-full` ← `feature/pos-partial-refunds` | Directive 006 partial refunds + credit notes | 7 | Head `3c20117`, CI #115 green, live 36/36, preview E2E PASS | Preview only; retarget if #1 lands first. |
 | #3 | `feature/pos-partial-refunds` ← `feature/007a-reliability` | Directive 007A PDF, credit-note reversal, customers, Playwright | 8 | Head `0f66764`, CI #157 green, unit 84/84, Playwright 50 pass/6 skip, live 37/37 | Preview only. |
 | #4 | `feature/007a-reliability` ← `feature/007b-business-operations` | 007B.1 suppliers/staff/tax-inclusive + ORB-008..013 | 9-11 | Head `c74903e`, CI #216/#219 green, auth e2e pass, live 43/43 | Preview only. |
-| #5 | `feature/007b-business-operations` ← `feature/007b2-inventory` | 007B.2 Stages A+B+closure+C: inventory, procurement, WAC, recipes/COGS, profitability, P&L, ageing | 12-15 | Mig 12 live 44/44 (`mxtdgy95`), mig 13 live 45/45 (`mxtggrpb`), mig 14 live 46/46 (`mxthhwt3`), mig 15 live 47/47 (`mxtiqvqs`), unit 149/149; Stage C head upload/CI/preview **unverified** | Preview only. Largest surface; fresh-install gap (§3) sits here. |
+| #5 | `feature/007b-business-operations` ← `feature/007b2-inventory` | 007B.2 Stages A+B+closure+C: inventory, procurement, WAC, recipes/COGS, profitability, P&L, ageing | 12-15 | Mig 12 live 44/44 (`mxtdgy95`), mig 13 live 45/45 (`mxtggrpb`), mig 14 live 46/46 (`mxthhwt3`), mig 15 live 47/47 (`mxtiqvqs`), unit 156/156; Stage C head upload/CI/preview **unverified** | Preview only. Largest surface; fresh-install gap (§3) sits here. |
 
 Rules: strictly sequential stack (each branch contains all prior
 work). Merge bottom-up only with PM + Suhail approval per merge,
@@ -159,10 +159,18 @@ P3
 
 Ready for Directive 008 **planning/review**: Stage C is implemented
 and live-verified on orbis-dev (migrations 14/15, live 46/46
-`mxthhwt3` → 47/47 `mxtiqvqs`, unit 149/149). **Not ready to merge
+`mxthhwt3` → 47/47 `mxtiqvqs`, unit 156/156). **Not ready to merge
 or deploy**: D1 (fresh install), D2 (Stage C CI/preview), D3
 (banner) and the per-PR approvals in §2 remain open, and D12/D18
 gate any commercial/production claim. Recommended Directive 008
 order: (1) verify Stage C head + CI + batched previews incl.
 ORB-019; (2) approved fresh-install run §3; (3) PM decisions on
 D4/D11; (4) only then stack-merge decision, PR #1 last.
+
+
+## Directive 008.1 update (2026-12-19)
+- PR #5 head `b3d041b`, CI build + PR e2e-auth green, e2e 54 pass/6 skip/1 fail (selector fix Task 1).
+- Migration 16 applied once, md5 `81b192f76c25b78cdf6d3acc22cb3228`.
+- **Live 52/52 run `mxtyrrp6`** incl dedicated ORB-020..024: by_product/by_category/CSV reconcile, P&L basis N/A incomplete, ageing gross/outstanding/advances separated, refund COGS columns, valuation known/uncosted.
+- Fresh-install: `orbis-schema-test` (ysmspulzmnfmccfrfdnd) migrations 1-6 only; clean 1-16 needs applying 7-16 (non-destructive, approval-gated) then schema compare; no reset/deletion done.
+- ORB-019 pending preview quota. No merge/production.

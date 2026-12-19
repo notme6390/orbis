@@ -6,7 +6,7 @@ import {
   accountBalance, totalBalance, netWorth, monthlyFlows, currentMonthIST, todayIST,
   prevMonth, nextMonth, emptyLedger, type LedgerState,
 } from "@orbis/personal";
-import { Card, Stat, EmptyState, BarChart, Skeleton, StatusStamp } from "@orbis/ui";
+import { Card, Stat, EmptyState, BarChart, Skeleton, StatusStamp, NoticeBanner } from "@orbis/ui";
 import { Orbit, Wallet, BriefcaseBusiness, ArrowLeftRight, History as HistoryIcon, Scale, Settings as SettingsIcon } from "lucide-react";
 import { Shell, AuthGate, useLocalState, useFormIdempotencyKey, usePromptIdempotencyKeys, download, signOut, SUPABASE_MODE } from "@/lib/shell";
 import { demoSeed, BIZ_WS, PER_WS, type OneAppState } from "@/lib/seed";
@@ -137,8 +137,8 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
     <Shell appName="Orbis One" tagline="Unified Financial Ecosystem" accent="#1D4ED8" views={views}
       view={effectiveView} setView={setView} userLabel={`${user.email} (${state.role})`} onSignOut={signOut}
       layout="sidebar" icons={VIEW_ICONS}>
-      {error && <p className="mb-4 rounded-[4px] border border-red-300 bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950 dark:text-red-200" role="alert">{error}</p>}
-      {notice && <p className="mb-4 rounded-[4px] border border-emerald-300 bg-emerald-50 p-3 text-sm text-emerald-700 dark:bg-emerald-950 dark:text-emerald-200" role="status">{notice}</p>}
+      {error && <NoticeBanner kind="error">{error}</NoticeBanner>}
+      {notice && <NoticeBanner kind="notice">{notice}</NoticeBanner>}
       <div className="mb-2 flex flex-wrap items-end justify-between gap-x-4 gap-y-1.5 sm:mb-3">
         <div className="min-w-0">
           <p className="eyebrow">Orbis One · {month}</p>

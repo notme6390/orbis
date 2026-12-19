@@ -46,6 +46,12 @@ export function Skeleton({ label = "Loading", rows = 3 }: { label?: string; rows
     <div className="skeleton h-8 w-2/5" />{Array.from({length:rows}).map((_,i)=><div key={i} className="skeleton h-16 w-full" />)}
     <span className="sr-only">{label}…</span></div>;
 }
+/** Shared success/error banner (010.23): one markup/role contract all apps. */
+export function NoticeBanner({ kind, children }: { kind: "error" | "notice"; children: React.ReactNode }) {
+  return kind === "error"
+    ? <p className="mb-4 rounded-[4px] border border-red-300 bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950 dark:text-red-200" role="alert">{children}</p>
+    : <p className="mb-4 rounded-[4px] border border-emerald-300 bg-emerald-50 p-3 text-sm text-emerald-700 dark:bg-emerald-950 dark:text-emerald-200" role="status">{children}</p>;
+}
 export function ErrorState({ title, hint, onRetry }: { title: string; hint?: string; onRetry?: () => void }) {
   return <div role="alert" className="panel p-6 text-center" style={{borderColor:"var(--neg)"}}>
     <p className="font-semibold text-[var(--neg)]">{title}</p>{hint ? <p className="muted mt-1 text-sm">{hint}</p> : null}

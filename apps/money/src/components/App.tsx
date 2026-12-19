@@ -10,7 +10,7 @@ import {
   migrateLegacyDebts, monthlyEquivalentPaise, parseTransactionImportRow, planTransactionImport,
   type RecurringFrequency,
 } from "@orbis/personal";
-import { Card, Stat, EmptyState, ProgressBar, BarChart, Skeleton, StatusStamp } from "@orbis/ui";
+import { Card, Stat, EmptyState, ProgressBar, BarChart, Skeleton, StatusStamp, NoticeBanner } from "@orbis/ui";
 import { LayoutDashboard, ArrowLeftRight, Landmark, Wallet, Target, Receipt, CreditCard, TrendingUp, ArrowUpDown, Settings as SettingsIcon } from "lucide-react";
 import { Shell, AuthGate, useLocalState, useFormIdempotencyKey, usePromptIdempotencyKeys, download, signOut, SUPABASE_MODE } from "@/lib/shell";
 import { demoSeed, WORKSPACE_ID } from "@/lib/seed";
@@ -86,8 +86,8 @@ function MoneyApp({ user }: { user: { id: string; email: string } }) {
   return (
     <Shell appName="Orbis Money" tagline="Intelligent Personal Finance" views={VIEWS} view={view} setView={setView}
       userLabel={user.email} onSignOut={signOut} layout="sidebar" icons={VIEW_ICONS}>
-      {error && <p className="mb-4 rounded-[4px] border border-red-300 bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950 dark:text-red-200" role="alert">{error}</p>}
-      {notice && <p className="mb-4 rounded-[4px] border border-emerald-300 bg-emerald-50 p-3 text-sm text-emerald-700 dark:bg-emerald-950 dark:text-emerald-200" role="status">{notice}</p>}
+      {error && <NoticeBanner kind="error">{error}</NoticeBanner>}
+      {notice && <NoticeBanner kind="notice">{notice}</NoticeBanner>}
 
       <div className="mb-3 flex flex-wrap items-end justify-between gap-x-4 gap-y-2">
         <div className="min-w-0">

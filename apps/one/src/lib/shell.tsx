@@ -273,9 +273,10 @@ export function AuthGate(props: { appName: string; children: (user: { id: string
       return;
     }
     const sb = supabaseBrowserClient(); if (!sb) return;
-    sb.auth.getUser().then(({ data }) => {
+    sb.auth.getUser().then(({ data, error }) => {
       if (data.user) setUser({ id: data.user.id, email: data.user.email ?? "" });
-    }).catch(() => undefined).finally(() => setChecking(false));
+      else if (error && error.name !== "AuthSessionMissingError") setMsg("Session could not be verified (expired or network failure). Sign in again.");
+    }).catch(() => setMsg("Session could not be verified — check your connection and sign in again.")).finally(() => setChecking(false));
     const { data: sub } = sb.auth.onAuthStateChange((_e, session) => {
       setUser(session?.user ? { id: session.user.id, email: session.user.email ?? "" } : null); setChecking(false);
     });

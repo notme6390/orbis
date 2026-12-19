@@ -1,5 +1,14 @@
 # ORBIS — Known Limitations (updated 18 December 2026)
 
+## Update 2026-12-18 — Directive 007A implemented locally (supersedes carried-forward list below)
+- Direct PDF, credit-note reversal, customer info: implemented + unit/SQL
+  verified (84/84 tests; embedded-Postgres migration checks). Migration 8
+  NOT yet applied to orbis-dev; live/preview verification pending.
+- Playwright suite added (56 tests listed) but **never executed green**
+  (browser download blocked in sandbox); mobile E2E still unverified.
+- Thermal hardware + GST verification still outstanding/not claimed.
+- See DIRECTIVE_007A_REPORT.md for full remaining list.
+
 ## Update 2026-12-18 — Directive 006 conditionally CLOSED (supersedes 006 header below)
 - Partial POS refunds & credit notes: implemented, migration
   `20261218000100_pos_partial_refunds.sql` applied to orbis-dev ("Success",
@@ -104,3 +113,16 @@ Honest list. Nothing here is dressed up; "unverified" means exactly that.
 - Business-day cutoff/timezone parity between demo and SQL, Supabase-mode POS
   reporting data loading, and report-date timezone generation remain open for
   the DB-validation phase. Default timezone per Decision 06: Asia/Kolkata.
+
+## Directive 007B.1 additions (2026-12-18)
+- Staff invitations: link workflow only — no automated email delivery;
+  link shown once, share privately. Staff directory shows user IDs in
+  Supabase mode (no profile/email join yet).
+- Suppliers: no purchase orders/payables/balances until 007B.2; history =
+  recorded expenses only.
+- Tax-inclusive pricing is arithmetic only — GST compliance not claimed.
+- Offline POS and 007B.2 inventory/profitability are design-only;
+  no offline financial writes.
+- Migrations 9 and 10 not yet applied to orbis-dev; RLS for new tables
+  verified by policy inspection + RPC checks locally, live JWT
+  verification pending.

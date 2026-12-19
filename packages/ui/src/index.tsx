@@ -83,3 +83,27 @@ export function BarChart({ title, data }: { title: string; data: { label: string
     </figure>
   );
 }
+
+/**
+ * Privacy-conscious structured error logging (Directive 007B.1 Phase 5).
+ * Logs only an error code/class and a redacted message: emails, UUIDs,
+ * long digit runs and token-like strings are stripped so financial data,
+ * invitation tokens and credentials never reach console/log sinks.
+ * No external telemetry is sent.
+ */
+export function redactForLog(text: string): string {
+  return text
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+/g, "[email]")
+    .replace(/[0-9a-f]{8}-[0-9a-f-]{27,}/gi, "[id]")
+    .replace(/\b[0-9a-f]{32,}\b/gi, "[token]")
+    .replace(/\d{6,}/g, "[number]")
+    .slice(0, 300);
+}
+export function logError(scope: string, err: unknown): void {
+  const message = err instanceof Error ? err.message : "unknown error";
+  const code = (err as { code?: string } | null)?.code;
+  console.error(JSON.stringify({
+    level: "error", scope, code: code ?? null,
+    message: redactForLog(message), at: new Date().toISOString(),
+  }));
+}

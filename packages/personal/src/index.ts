@@ -15,7 +15,7 @@ export type AccountType = "cash" | "bank" | "wallet" | "savings" | "credit_card"
 export type TxnType =
   | "opening" | "income" | "expense" | "transfer" | "refund" | "reversal"
   | "owner_draw_out" | "owner_draw_in" | "owner_contribution_out" | "owner_contribution_in"
-  | "sale" | "business_expense" | "debt_payment" | "sale_refund";
+  | "sale" | "business_expense" | "debt_payment" | "sale_refund" | "supplier_payment";
 
 export interface FinancialAccount {
   id: string; workspaceId: string; name: string; type: AccountType;
@@ -57,6 +57,10 @@ export interface RecurringItem {
   id: string; workspaceId: string; name: string; kind: "bill" | "subscription" | "income";
   amountPaise: Paise; categoryId: string | null; accountId: string | null;
   frequency: RecurringFrequency; nextDueOn: string; lastPaidOn: string | null; archivedAt: string | null;
+  /** Intended day-of-month (ORB-009). Optional for legacy items: when absent,
+   * the day of nextDueOn is the anchor. Preserved across clamped months so
+   * 31 Jan -> 28 Feb -> 31 Mar instead of drifting to the 28th forever. */
+  anchorDay?: number;
 }
 export interface Debt {
   id: string; workspaceId: string; name: string; lender: string;
@@ -574,6 +578,7 @@ export function monthlyFlows(state: LedgerState, workspaceId: string, month: str
     else if (EXTERNAL_OUT.includes(t.type)) expense += -e.amountPaise;
     else if (t.type === "refund") expense -= e.amountPaise;
     else if (t.type === "sale_refund") income += e.amountPaise; // negative entry on refund date (ORB-007)
+    else if (t.type === "supplier_payment") expense += -e.amountPaise; // 007B.2: external cash outflow once; NOT operating expense (categorySpending excludes it)
     else if (t.type === "debt_payment") {
       // Only the interest portion is an expense (ORB-001); count it once,
       // on the payment-account entry (negative), not the liability entry.
@@ -586,6 +591,7 @@ export function monthlyFlows(state: LedgerState, workspaceId: string, month: str
       else if (EXTERNAL_OUT.includes(orig.type)) expense += -e.amountPaise; // positive entry reduces expense
       else if (orig.type === "refund") expense -= e.amountPaise;
       else if (orig.type === "sale_refund") income += e.amountPaise;
+      else if (orig.type === "supplier_payment") expense += -e.amountPaise;
       else if (orig.type === "debt_payment" && e.amountPaise > 0) expense -= orig.interestPaise ?? 0;
     }
   }
@@ -713,15 +719,22 @@ export function nextMonth(month: string): string {
   const d = new Date(Date.UTC(y, m, 1));
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
 }
-export function advanceDate(date: string, frequency: RecurringFrequency): string {
+export function advanceDate(date: string, frequency: RecurringFrequency, anchorDay?: number): string {
   assertValidDate(date);
   assertRecurringFrequency(frequency);
+  if (anchorDay !== undefined
+    && (!Number.isInteger(anchorDay) || anchorDay < 1 || anchorDay > 31)) {
+    throw new Error(`Invalid anchor day: ${anchorDay}`);
+  }
   const d = new Date(date + "T00:00:00Z");
   if (frequency === "weekly") { d.setUTCDate(d.getUTCDate() + 7); return d.toISOString().slice(0, 10); }
-  // Clamp to month end: 31 Jan + 1 month = 28/29 Feb, never 3 Mar;
-  // 30 Nov + 1 quarter = 28 Feb (29 Feb in a leap year).
+  // Clamp to the target month end, but aim at the anchor day (ORB-009):
+  // 31 Jan + 1 month = 28/29 Feb, and the next advance returns to 31 Mar;
+  // 30 Nov + 1 quarter = 28 Feb (29 Feb leap), then 30 May;
+  // 29 Feb yearly = 28 Feb in non-leap years, back to 29 Feb in leap years.
+  // Without an anchor (legacy items) the current day is the anchor.
   const months = frequency === "monthly" ? 1 : frequency === "quarterly" ? 3 : 12;
-  const day = d.getUTCDate();
+  const day = anchorDay ?? d.getUTCDate();
   d.setUTCMonth(d.getUTCMonth() + months, 1);
   const lastDay = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate();
   d.setUTCDate(Math.min(day, lastDay));
@@ -1004,6 +1017,7 @@ export function createRecurringItem(
     id: uid("rec"), workspaceId: input.workspaceId, name: input.name.trim(), kind: input.kind,
     amountPaise: input.amountPaise, categoryId: input.categoryId, accountId: input.accountId,
     frequency: input.frequency, nextDueOn: input.nextDueOn, lastPaidOn: null, archivedAt: null,
+    anchorDay: Number(input.nextDueOn.slice(8, 10)),
   };
   next.recurring.push(item);
   audit(next, input.workspaceId, input.actorId, "recurring.create", "recurring_item", item.id, item.name);
@@ -1043,7 +1057,8 @@ export function markRecurringPaid(
     const r = recovered.recurring.find((x) => x.id === item.id)!;
     r.lastPaidOn = item.lastPaidOn && item.lastPaidOn > existing.occurredOn
       ? item.lastPaidOn : existing.occurredOn;
-    r.nextDueOn = advanceDate(item.nextDueOn, item.frequency);
+    r.anchorDay = item.anchorDay ?? Number(item.nextDueOn.slice(8, 10));
+    r.nextDueOn = advanceDate(item.nextDueOn, item.frequency, r.anchorDay);
     audit(recovered, input.workspaceId, input.actorId, "recurring.paid.recovered", "recurring_item", item.id, item.name);
     return { state: recovered, duplicate: true };
   }
@@ -1056,7 +1071,8 @@ export function markRecurringPaid(
   const next = clone(posted.state);
   const r = next.recurring.find((x) => x.id === item.id)!;
   r.lastPaidOn = input.paidOn;
-  r.nextDueOn = advanceDate(item.nextDueOn, item.frequency);
+  r.anchorDay = item.anchorDay ?? Number(item.nextDueOn.slice(8, 10));
+  r.nextDueOn = advanceDate(item.nextDueOn, item.frequency, r.anchorDay);
   audit(next, input.workspaceId, input.actorId, "recurring.paid", "recurring_item", item.id, item.name);
   return { state: next, duplicate: false };
 }
@@ -1090,9 +1106,104 @@ export function parseTransactionImportRow(cells: string[]): TransactionImportRow
  * Import idempotency key. Account and category are part of the identity:
  * the same row imported into a different account/category is a different
  * posting, not a payload-mismatch error against the first import.
+ * Occurrence 1 keeps the plain key (compatible with earlier imports);
+ * identical rows beyond the first carry a `#n` suffix (ORB-010) so a file
+ * containing the same row twice imports both, while a re-import of that
+ * file still recognises both as duplicates.
  */
-export function transactionImportKey(accountId: string, row: TransactionImportRow): string {
-  return `import:${accountId}:${row.date}:${row.type}:${row.description}:${row.category.toLowerCase()}:${row.amountPaise}`;
+export function transactionImportKey(accountId: string, row: TransactionImportRow, occurrence = 1): string {
+  if (!Number.isInteger(occurrence) || occurrence < 1) {
+    throw new Error(`Invalid import occurrence: ${occurrence}`);
+  }
+  const base = `import:${accountId}:${row.date}:${row.type}:${row.description}:${row.category.toLowerCase()}:${row.amountPaise}`;
+  return occurrence === 1 ? base : `${base}#${occurrence}`;
+}
+
+/**
+ * Pre-007A import keys (ORB-010): `import:date:type:description:amountPaise`
+ * — no account, no category, and the description was the raw cell, so an
+ * empty description produced `...::amount` while the posted description
+ * fell back to "Imported". Both spellings are candidates, which is
+ * inherently ambiguous: a row literally described "Imported" and a row
+ * with an empty description share a legacy identity, and a legacy key
+ * cannot distinguish account/category. Matching is therefore conservative
+ * (a legacy match counts as already imported).
+ */
+export function legacyTransactionImportKeys(
+  row: TransactionImportRow, rawDescription?: string,
+): string[] {
+  const descriptions = new Set<string>([row.description]);
+  if (rawDescription !== undefined) descriptions.add(rawDescription);
+  if (row.description === "Imported") descriptions.add("");
+  if (rawDescription !== undefined && rawDescription.trim() === "") descriptions.add("Imported");
+  return [...descriptions].map(
+    (d) => `import:${row.date}:${row.type}:${d}:${row.amountPaise}`);
+}
+
+export interface TransactionImportPlanEntry {
+  row: TransactionImportRow;
+  /** 1-based position of this row among identical rows in the file. */
+  occurrence: number;
+  duplicate: boolean;
+  /** Idempotency key to post with; null when the row is a duplicate. */
+  key: string | null;
+}
+
+/**
+ * Plan a CSV import occurrence-aware (ORB-010). Existing postings are
+ * counted per identical-row identity across BOTH key generations: the
+ * current account/category key (plain and `#n` occurrence forms) and the
+ * legacy pre-007A keys. The first `existingCount` identical rows in the
+ * file are duplicates; any beyond that are genuinely new postings (so a
+ * file with two identical rows imports both the first time, neither on
+ * re-import, and a later file with three imports exactly one more).
+ */
+export function planTransactionImport(
+  existingKeys: Iterable<string>,
+  accountId: string,
+  rows: (TransactionImportRow & { rawDescription?: string })[],
+): TransactionImportPlanEntry[] {
+  const existing = [...existingKeys];
+  const existingSet = new Set(existing);
+  // First pass: union the legacy candidates of every identical row (raw
+  // descriptions may differ in whitespace / empty-vs-"Imported" spelling).
+  const legacyByBase = new Map<string, Set<string>>();
+  for (const row of rows) {
+    const base = transactionImportKey(accountId, row);
+    const set = legacyByBase.get(base) ?? new Set<string>();
+    for (const k of legacyTransactionImportKeys(row, row.rawDescription)) set.add(k);
+    legacyByBase.set(base, set);
+  }
+  const groups = new Map<string, { existingCount: number; seenInFile: number; assigned: number }>();
+  return rows.map((row) => {
+    const base = transactionImportKey(accountId, row);
+    let group = groups.get(base);
+    if (!group) {
+      const legacy = [...(legacyByBase.get(base) ?? [])];
+      const isMatch = (key: string) =>
+        key === base || legacy.includes(key)
+        || [base, ...legacy].some((b) => {
+          if (!key.startsWith(`${b}#`)) return false;
+          const n = Number(key.slice(b.length + 1));
+          return Number.isInteger(n) && n >= 2;
+        });
+      group = { existingCount: existing.filter(isMatch).length, seenInFile: 0, assigned: 0 };
+      groups.set(base, group);
+    }
+    group.seenInFile += 1;
+    const occurrence = group.seenInFile;
+    if (occurrence <= group.existingCount) {
+      return { row, occurrence, duplicate: true, key: null };
+    }
+    // Next occurrence number after everything already posted; bump past
+    // any orphaned `#n` key so the assigned key is never already in use.
+    let n = group.existingCount + group.assigned + 1;
+    while (existingSet.has(transactionImportKey(accountId, row, n))) n += 1;
+    group.assigned += 1;
+    const key = transactionImportKey(accountId, row, n);
+    existingSet.add(key);
+    return { row, occurrence, duplicate: false, key };
+  });
 }
 
 // ---------- Legacy demo debt migration (Decision 05) ----------

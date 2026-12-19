@@ -2,7 +2,8 @@ import { describe, it, expect } from "vitest";
 import {
   checkout, refundPartial, reverseCreditNote, createCustomer, searchCustomers,
   customerHistory, deleteCustomer, exportCustomersCsv, remainingRefundable,
-  dailySales, invoicePdf, creditNotePdf, renderPdf,
+  dailySales, posSalesReport, refundReportEntries, posTaxSummary,
+  reconciliationSummary, invoicePdf, creditNotePdf, renderPdf,
   type PosState, type PosProduct,
 } from "../index";
 import {
@@ -166,5 +167,112 @@ describe("007A credit-note reversal", () => {
     expect(accountBalance(v.ledger, r.accId)).toBe(21000);
     expect(v.pos.products[0].stockQty).toBe(8);
     expect(v.ledger.audit.some((a) => a.action === "pos.credit_note_reversed")).toBe(true);
+  });
+
+  // Reconciliation vs settlement (ORB-008..013 verification): sale 21000 on
+  // 12-15, partial refund 10500 (cash, restocked) on 12-16, reversal 12-17.
+  const reports = (pos: PosState) => ({
+    saleDay: dailySales(pos, WS, "2026-12-15"),
+    refundDay: dailySales(pos, WS, "2026-12-16"),
+    reversalDay: dailySales(pos, WS, "2026-12-17"),
+    period: posSalesReport(pos, WS, "2026-12-01", "2026-12-31"),
+    refundEntries: refundReportEntries(pos, WS, "2026-12-01", "2026-12-31"),
+    tax: posTaxSummary(pos, WS, "2026-12-01", "2026-12-31"),
+  });
+
+  it("document_only reconciliation: cash, ledger, reports and refundable all unchanged", () => {
+    const r = refunded();
+    const before = reports(r.pos);
+    expect(before.period).toMatchObject({ grossPaise: 21000, refundsPaise: 10500, netPaise: 10500 });
+    expect(before.refundDay.byMethod.cash).toBe(-10500);
+    // Settlement inputs must be ignored entirely: no settlement occurs.
+    const v = reverseCreditNote(r.pos, r.ledger, { refundId: r.refund.id,
+      mode: "document_only", reason: "Void for reissue", actorId: "mgr", role: "manager",
+      businessDate: "2026-12-17", idempotencyKey: "rev-doc",
+      settlementAccountId: r.accId, settlementMethod: "upi", removeRestockedStock: true });
+    expect(v.reversal).toMatchObject({ amountPaise: 10500, ledgerAmountPaise: 0,
+      ledgerTransactionId: null, settlementAccountId: null, settlementMethod: null,
+      stockRemovedQuantity: 0 });
+    expect(accountBalance(v.ledger, r.accId)).toBe(10500);
+    expect(v.ledger.transactions).toHaveLength(r.ledger.transactions.length);
+    expect(v.ledger.entries).toHaveLength(r.ledger.entries.length);
+    expect(v.pos.products[0].stockQty).toBe(9);
+    // Reports identical to pre-reversal: refund still effective everywhere.
+    expect(reports(v.pos)).toEqual(before);
+    expect(v.pos.orders[0]).toMatchObject({ status: "partially_refunded", refundedPaise: 10500 });
+    expect(v.pos.invoices[0].status).toBe("partially_credited");
+    expect(v.pos.payments[0].status).toBe("partially_refunded");
+    // Refundable is NOT restored: only the unrefunded unit remains, so the
+    // voided document cannot be used to refund the same unit twice.
+    const rem = remainingRefundable(v.pos, v.pos.orders[0]);
+    expect(rem.remainingPaise).toBe(10500);
+    expect(rem.perItem[0].remainingQuantity).toBe(1);
+    expect(() => refundPartial(v.pos, v.ledger, { orderId: r.orderId,
+      selections: [{ productId: "p1", quantity: 2 }], reason: "again",
+      actorId: "mgr", role: "manager", businessDate: "2026-12-17",
+      ledgerAccountId: r.accId, idempotencyKey: "r-double" })).toThrow(/only 1 refundable/);
+    const rec = reconciliationSummary(v.ledger, WS);
+    expect(rec).toMatchObject({ balanced: true, closingNetWorthPaise: 10500 });
+    expect(rec.externalInPaise).toBe(before.period.netPaise);
+  });
+
+  it("payout_never_made reconciliation: original settlement restored, reports exclude refund", () => {
+    const r = refunded();
+    // A different stated account must not divert the correction: it mirrors
+    // the original refund settlement (cash account) exactly.
+    const other = createAccountWithOpening(r.ledger, { workspaceId: WS, name: "Bank",
+      type: "bank", openingPaise: 0, openingOn: "2026-12-01", actorId: "owner",
+      idempotencyKey: "open-bank" });
+    const v = reverseCreditNote(r.pos, other.state, { refundId: r.refund.id,
+      mode: "payout_never_made", reason: "Cash never left", actorId: "mgr",
+      role: "manager", businessDate: "2026-12-17", idempotencyKey: "rev-payout",
+      settlementAccountId: other.account.id, removeRestockedStock: true });
+    expect(v.reversal).toMatchObject({ ledgerAmountPaise: 10500,
+      settlementAccountId: r.accId, settlementMethod: "cash", stockRemovedQuantity: 1 });
+    expect(accountBalance(v.ledger, r.accId)).toBe(21000);
+    expect(accountBalance(v.ledger, other.account.id)).toBe(0);
+    const rep = reports(v.pos);
+    expect(rep.period).toMatchObject({ grossPaise: 21000, refundsPaise: 0,
+      refundCount: 0, netPaise: 21000, taxPaise: 1000 });
+    expect(rep.period.byMethod.cash).toBe(21000);
+    expect(rep.refundDay).toMatchObject({ refundsPaise: 0, netPaise: 0 });
+    expect(rep.reversalDay).toMatchObject({ grossPaise: 0, refundsPaise: 0, netPaise: 0 });
+    expect(rep.refundEntries).toEqual([]);
+    expect(rep.tax).toEqual([{ taxBps: 500, grossTaxPaise: 1000, refundTaxPaise: 0, netTaxPaise: 1000 }]);
+    // Period report net reconciles to ledger balance/flows (effective basis:
+    // the reversed refund is excluded, not re-dated to the reversal day).
+    const rec = reconciliationSummary(v.ledger, WS);
+    expect(rec).toMatchObject({ balanced: true, closingNetWorthPaise: 21000 });
+    expect(rec.externalInPaise).toBe(rep.period.netPaise);
+    expect(remainingRefundable(v.pos, v.pos.orders[0]).remainingPaise).toBe(21000);
+  });
+
+  it("repayment_received reconciliation: stated account/method credited, reports exclude refund", () => {
+    const r = refunded();
+    const other = createAccountWithOpening(r.ledger, { workspaceId: WS, name: "Bank",
+      type: "bank", openingPaise: 0, openingOn: "2026-12-01", actorId: "owner",
+      idempotencyKey: "open-bank" });
+    const v = reverseCreditNote(r.pos, other.state, { refundId: r.refund.id,
+      mode: "repayment_received", reason: "Customer repaid by UPI, took item",
+      actorId: "mgr", role: "manager", businessDate: "2026-12-17",
+      idempotencyKey: "rev-repay", settlementAccountId: other.account.id,
+      settlementMethod: "upi", removeRestockedStock: true });
+    expect(v.reversal).toMatchObject({ ledgerAmountPaise: 10500,
+      settlementAccountId: other.account.id, settlementMethod: "upi",
+      stockRemovedQuantity: 1 });
+    // Cash stays at the post-refund balance; repayment lands in Bank.
+    expect(accountBalance(v.ledger, r.accId)).toBe(10500);
+    expect(accountBalance(v.ledger, other.account.id)).toBe(10500);
+    const rep = reports(v.pos);
+    expect(rep.period).toMatchObject({ grossPaise: 21000, refundsPaise: 0,
+      refundCount: 0, netPaise: 21000, taxPaise: 1000 });
+    expect(rep.refundEntries).toEqual([]);
+    expect(rep.tax[0]).toMatchObject({ refundTaxPaise: 0, netTaxPaise: 1000 });
+    const rec = reconciliationSummary(v.ledger, WS);
+    expect(rec).toMatchObject({ balanced: true, closingNetWorthPaise: 21000 });
+    expect(rec.externalInPaise).toBe(rep.period.netPaise);
+    expect(v.pos.orders[0]).toMatchObject({ status: "completed", refundedPaise: 0 });
+    expect(v.pos.invoices[0].status).toBe("issued");
+    expect(remainingRefundable(v.pos, v.pos.orders[0]).remainingPaise).toBe(21000);
   });
 });

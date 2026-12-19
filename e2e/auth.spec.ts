@@ -16,7 +16,17 @@ import { expect, signOut, test } from "./fixtures/test";
  * skipped unless E2E_SUPABASE_MODE=1 with env-based credentials for a
  * fictional test account (E2E_EMAIL / E2E_PASSWORD) — never real user
  * credentials, never committed. See e2e/fixtures/env.ts.
+ *
+ * ORB-008: in Supabase mode trace/screenshot/video are OFF for these specs
+ * (overriding playwright.config.ts) — a trace or screenshot of the auth
+ * gate could carry the typed password or a session token into CI
+ * artifacts. Demo mode keeps the config defaults for debugging.
  */
+test.use(
+  supabaseMode
+    ? { trace: "off", screenshot: "off", video: "off" }
+    : { trace: "on-first-retry", screenshot: "only-on-failure" },
+);
 
 test.describe("demo auth gate (default local mode)", () => {
   test.skip(supabaseMode, "Supabase mode: demo gate is not shown");

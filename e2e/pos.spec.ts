@@ -148,20 +148,20 @@ test.describe("Orbis POS core", () => {
 
     await navTo(page, "Products");
     await page.getByLabel("Name", { exact: true }).fill(product);
-    await page.getByLabel("Price excl. tax (₹)").fill("99");
+    await page.getByLabel("Price (₹)").fill("99");
     await page.getByLabel("Stock qty (blank = untracked)").fill("5");
     await page.getByRole("button", { name: "Add product" }).click();
     await expectNotice(page, "Product added.");
     await expect(page.locator("tr").filter({ hasText: product })).toBeVisible();
 
-    const catCard = page.locator("section").filter({ hasText: "Categories & suppliers" });
-    await catCard.getByLabel("New category").fill(category);
-    await catCard.getByRole("button", { name: "Add", exact: true }).first().click();
+    await page.getByLabel("New category").fill(category);
+    await page.getByRole("button", { name: "Add", exact: true }).click();
     await expectNotice(page, "Category added.");
-    await catCard.getByLabel("New supplier").fill(supplier);
-    await catCard.getByRole("button", { name: "Add", exact: true }).nth(1).click();
+    await navTo(page, "Suppliers");
+    await page.getByLabel("Name", { exact: true }).fill(supplier);
+    await page.getByRole("button", { name: "Add supplier" }).click();
     await expectNotice(page, "Supplier added.");
-    await expect(catCard).toContainText(supplier);
+    await expect(page.getByText(supplier)).toBeVisible();
 
     // New product is sellable from Checkout search.
     await navTo(page, "Checkout");
@@ -288,5 +288,158 @@ test.describe("Orbis POS failure paths", () => {
     await page.goto("/");
     await signOut(page);
     await expect(page.getByText(/Demo mode: no Supabase project is configured/)).toBeVisible();
+  });
+
+  test("007B suppliers CRUD, archive, cashier has no Suppliers nav", async ({ page }) => {
+    await page.goto("/");
+    await navTo(page, "Suppliers");
+    await expect(page.getByRole("heading", { name: "Suppliers" })).toBeVisible();
+    await expect(page.getByText("Demo Dairy Supplier")).toBeVisible();
+    const name = marker("Supplier");
+    await page.getByLabel("Name", { exact: true }).fill(name);
+    await page.getByLabel("Category").fill("produce");
+    await page.getByRole("button", { name: "Add supplier" }).click();
+    await expectNotice(page, /Supplier added/);
+    await expect(page.getByText(name)).toBeVisible();
+    const row = page.locator("li").filter({ hasText: name });
+    await row.getByRole("button", { name: "Archive" }).click();
+    await expectNotice(page, /Supplier archived/);
+    await expect(page.getByText(name)).toBeHidden();
+    await page.getByRole("button", { name: "cashier", exact: true }).click();
+    const nav = page.getByRole("navigation", { name: "Main" });
+    await expect(nav.getByRole("button", { name: "Suppliers", exact: true })).toBeHidden();
+  });
+
+  test("007B staff invitation link workflow in Settings", async ({ page }) => {
+    await page.goto("/");
+    await navTo(page, "Settings & Staff");
+    await expect(page.getByRole("heading", { name: "Staff & roles" })).toBeVisible();
+    await expect(page.getByText("owner@demo.invalid")).toBeVisible();
+    await page.getByLabel("Invite email").fill("newcashier@example.com");
+    await page.getByLabel("Invite role").selectOption("cashier");
+    await page.getByRole("button", { name: "Create invitation" }).click();
+    await expectNotice(page, /Invitation created/);
+    await expect(page.getByText(/Invitation link \(shown once/)).toBeVisible();
+    await expect(page.getByText(/newcashier@example\.com \(cashier\)/)).toBeVisible();
+  });
+
+  test("007B tax-inclusive product: Rs105 incl 5% totals Rs105", async ({ page }) => {
+    await page.goto("/");
+    await navTo(page, "Products");
+    const name = marker("Inclusive");
+    await page.getByLabel("Name", { exact: true }).fill(name);
+    await page.getByLabel("Price (₹)").fill("105");
+    await page.getByLabel("Tax %").fill("5");
+    await page.getByLabel("Pricing mode").selectOption("tax_inclusive");
+    await page.getByRole("button", { name: "Add product" }).click();
+    await expectNotice(page, /Product added/);
+    await navTo(page, "Checkout");
+    await addToCart(page, name);
+    await expect(page.locator("dl div").filter({ has: page.getByText("Total", { exact: true }) }).getByText("₹105", { exact: true })).toBeVisible();
+    await expect(page.getByText("Tax", { exact: true })).toBeVisible();
+    await completeSale(page);
+    await expect(page.getByText(/Invoice INV-0001/)).toBeVisible();
+  });
+
+  test("007B.2 Stage B inventory item + goods receipt + payable", async ({ page }) => {
+    await page.goto("/");
+    await navTo(page, "Inventory");
+    await expect(page.getByRole("heading", { name: /Inventory \(007B\.2 Stage B\)/ })).toBeVisible();
+    const name = marker("Milk");
+    await page.getByLabel("Item name").fill(name);
+    await page.getByRole("button", { name: "Add item" }).click();
+    await expectNotice(page, /Inventory item added/);
+    await page.getByLabel("Item 1", { exact: true }).selectOption({ label: name });
+    await page.getByLabel("Supplier", { exact: true }).selectOption({ label: "Demo Dairy Supplier" });
+    await page.getByLabel("Quantity", { exact: true }).fill("20");
+    await page.getByLabel("Purchase unit").fill("l");
+    await page.getByLabel("Price per unit (₹)").fill("65");
+    await page.getByRole("button", { name: "Post goods receipt" }).click();
+    await expectNotice(page, /Goods receipt posted/);
+    await expect(page.getByText(/20,000 ml/)).toBeVisible();
+    await expect(page.getByText(/outstanding ₹1,300/)).toBeVisible();
+    await page.getByRole("button", { name: "cashier", exact: true }).click();
+    const nav = page.getByRole("navigation", { name: "Main" });
+    await expect(nav.getByRole("button", { name: "Inventory", exact: true })).toBeHidden();
+  });
+
+  test("007B.2 Stage B recipes, wastage, cutover; cashier has no Inventory nav", async ({ page }) => {
+    await page.goto("/");
+    await navTo(page, "Inventory");
+    await expect(page.getByRole("heading", { name: /Inventory \(007B\.2 Stage B\)/ })).toBeVisible();
+    // Seeded active Cappuccino recipe: Fixture-A theoretical cost ₹28.45.
+    await expect(page.getByRole("heading", { name: "Recipes" })).toBeVisible();
+    const cappuccino = page.locator("li").filter({ hasText: "Cappuccino v1" });
+    await expect(cappuccino).toContainText("active");
+    await expect(cappuccino).toContainText(/theoretical cost ₹28\.45\/unit/);
+    await expect(cappuccino).toContainText(/est\. margin/);
+    // Create + activate a draft recipe for Espresso (100 ml milk).
+    await page.getByLabel("Recipe product").selectOption({ label: "Espresso" });
+    await page.getByLabel("Ingredient 1", { exact: true }).selectOption({ label: "Milk (ml)" });
+    await page.getByLabel(/Ingredient 1 amount/).fill("100");
+    await page.getByRole("button", { name: "Create recipe draft" }).click();
+    await expectNotice(page, /Recipe draft created/);
+    const espresso = page.locator("li").filter({ hasText: "Espresso v1" });
+    await expect(espresso).toContainText("draft");
+    await espresso.getByRole("button", { name: "Activate" }).click();
+    await expectNotice(page, /Recipe activated/);
+    await expect(espresso).toContainText("active");
+    // Wastage 500 ml milk at ₹65/L = ₹32.50, reported separately from COGS.
+    await page.getByLabel("Wastage ingredient").selectOption({ label: "Milk (ml)" });
+    await page.getByLabel(/Wastage amount/).fill("500");
+    await page.getByLabel("Wastage reason").fill("e2e spoiled");
+    await page.getByRole("button", { name: "Post wastage" }).click();
+    await expectNotice(page, /Wastage posted/);
+    await expect(page.getByText(/Total wastage cost/)).toBeVisible();
+    await expect(page.getByText("₹32.50").first()).toBeVisible();
+    await expect(page.getByText(/24,500 ml/).first()).toBeVisible(); // seeded 25,000 - 500
+    // ORB-018 cutover: legacy tracked products become direct inventory.
+    const cutoverDialog = acceptNextDialog(page);
+    await page.getByRole("button", { name: "Migrate product stock to inventory" }).click();
+    expect(await cutoverDialog).toContain("exactly once");
+    await expectNotice(page, /Stock cutover finished/);
+    await expect(page.getByText(/Cutover: \d+ migrated/)).toBeVisible();
+    await navTo(page, "Products");
+    const sandwich = page.locator("tr").filter({ hasText: "Veg Sandwich" });
+    await expect(sandwich).toContainText("direct");
+    // Cashier: no Inventory/Suppliers nav, no costing column on Products.
+    await page.getByRole("button", { name: "cashier", exact: true }).click();
+    const nav = page.getByRole("navigation", { name: "Main" });
+    await expect(nav.getByRole("button", { name: "Inventory", exact: true })).toBeHidden();
+    await expect(nav.getByRole("button", { name: "Suppliers", exact: true })).toBeHidden();
+    await expect(page.getByRole("columnheader", { name: "Costing" })).toBeHidden();
+  });
+
+  test("007B.2 Stage C profitability report + multi-line PO", async ({ page }) => {
+    await page.goto("/");
+    await navTo(page, "Reports");
+    await expect(page.getByRole("heading", { name: /Profitability \(Stage C\)/ })).toBeVisible();
+    await expect(page.getByText(/Fully-costed profit uses/)).toBeVisible();
+    await expect(page.getByRole("button", { name: "Export profitability CSV" })).toBeVisible();
+    await navTo(page, "Inventory");
+    await page.getByLabel("PO vendor").selectOption({ label: "Demo Dairy Supplier" });
+    await page.getByLabel("PO ingredient 1").selectOption({ label: "Milk (ml)" });
+    await page.getByLabel("PO amount").first().fill("10");
+    await page.getByLabel("PO price (₹ per PO unit)").first().fill("65");
+    await page.getByRole("button", { name: "Add PO line" }).click();
+    await page.getByLabel("PO ingredient 2").selectOption({ label: "Coffee Beans (g)" });
+    await page.getByLabel("PO amount", { exact: true }).nth(1).fill("1");
+    // exact: "PO unit" is a substring of the "PO price (₹ per PO unit)"
+    // label, so a loose match fills line 1's price with "kg" instead.
+    await page.getByLabel("PO unit", { exact: true }).nth(1).fill("kg");
+    await page.getByLabel("PO price (₹ per PO unit)").nth(1).fill("800");
+    await page.getByRole("button", { name: "Create purchase order" }).click();
+    await expectNotice(page, /Purchase order created and sent/);
+    // The PO itself must exist and persist, not just the notice: sent
+    // status, both lines at full ordered quantity, nothing received.
+    const po = page.locator("li").filter({ hasText: "PO-000001" });
+    await expect(po).toContainText("sent");
+    await expect(po).toContainText("Demo Dairy Supplier");
+    await expect(po).toContainText(/Milk: received 0 of 10,000/);
+    await expect(po).toContainText(/Coffee Beans: received 0 of 1,000/);
+    await page.reload();
+    await navTo(page, "Inventory");
+    await expect(page.locator("li").filter({ hasText: "PO-000001" }))
+      .toContainText(/Coffee Beans: received 0 of 1,000/);
   });
 });

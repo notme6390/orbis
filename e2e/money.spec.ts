@@ -243,13 +243,17 @@ test.describe("Orbis Money core", () => {
     await expect(page.getByText(/Preview: 4 row\(s\)/)).toBeVisible();
     const alertDialog = acceptNextDialog(page);
     await page.getByRole("button", { name: "Import these rows" }).click();
-    // 1 imported, 1 duplicate skipped, 1 invalid row reported.
-    expect(await alertDialog).toContain("Imported 1 row(s), skipped 1 duplicate(s), 1 error(s)");
+    // ORB-010: identical rows in one file are legitimate and both import;
+    // re-importing the same file skips both as duplicates.
+    expect(await alertDialog).toContain("Imported 2 row(s), 1 error(s) listed below");
+    const alertDialog2 = acceptNextDialog(page);
+    await page.getByRole("button", { name: "Import these rows" }).click();
+    expect(await alertDialog2).toContain("Imported 0 row(s), skipped 2 duplicate(s), 1 error(s) listed below");
 
     await searchTransactions(page, desc);
     await expect(
       page.locator("li").filter({ hasText: desc }).filter({ hasNotText: "-bad" }),
-    ).toHaveCount(1);
+    ).toHaveCount(2);
   });
 });
 

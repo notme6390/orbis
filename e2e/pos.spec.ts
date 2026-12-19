@@ -326,10 +326,9 @@ test.describe("Orbis POS failure paths", () => {
     await page.goto("/");
     await navTo(page, "Settings & Staff");
     await expect(page.getByRole("heading", { name: "Staff & roles" })).toBeVisible();
-    // Scope to the demo notice: the sidebar footer repeats the signed-in
-    // email, so an unscoped text locator is a strict-mode violation.
-    await expect(page.getByRole("note", { name: "Demo mode notice" })
-      .getByText(/owner@demo\.invalid/)).toBeVisible();
+    // Owner appears in the staff directory list (not the demo notice).
+    await expect(page.getByRole("main").getByRole("listitem")
+      .filter({ hasText: "owner@demo.invalid" })).toBeVisible();
     await page.getByLabel("Invite email").fill("newcashier@example.com");
     await page.getByLabel("Invite role").selectOption("cashier");
     await page.getByRole("button", { name: "Create invitation" }).click();

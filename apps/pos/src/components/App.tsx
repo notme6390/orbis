@@ -28,7 +28,7 @@ import {
   dateInTimezone, currentMonthInTimezone, lastBusinessDates, emptyLedger,
   type LedgerState,
 } from "@orbis/personal";
-import { Card, Stat, EmptyState, BarChart, Skeleton } from "@orbis/ui";
+import { Card, Stat, EmptyState, BarChart, Skeleton, NoticeBanner } from "@orbis/ui";
 import { LayoutDashboard, ShoppingCart, ReceiptText, Package, Users, Truck, Boxes, Wallet, BarChart3, Settings as SettingsIcon } from "lucide-react";
 import { Shell, AuthGate, useLocalState, useFormIdempotencyKey, usePromptIdempotencyKeys, download, signOut, SUPABASE_MODE } from "@/lib/shell";
 import { demoSeed, BIZ_WS, type PosAppState } from "@/lib/seed";
@@ -487,7 +487,17 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
   };
   const apply = (next: PosAppState) => { if (!SUPABASE_MODE) setLocal(next); };
 
-  if (!hydrated || !state) return <main className="mx-auto max-w-3xl p-8"><p className="eyebrow mb-3">Loading Orbis POS…</p><Skeleton label="Loading Orbis POS" rows={4} /></main>;
+  if (!hydrated || !state) return (
+      <main className="mx-auto max-w-3xl p-8">
+        <p className="eyebrow mb-3">Loading Orbis POS…</p>
+        {error ? (
+          <div role="alert" className="rounded-[4px] border border-red-500/40 bg-red-500/10 p-4">
+            <p className="text-sm font-semibold">Could not load your workspace.</p>
+            <p className="mt-1 text-sm">{error}</p>
+            <button type="button" className="btn mt-3" onClick={() => { setError(""); void reload(); }}>Retry</button>
+          </div>
+        ) : <Skeleton label="Loading Orbis POS" rows={4} />}
+      </main>);
   const ws = workspaceId;
   const isCashier = state.role === "cashier";
   const visibleViews = isCashier
@@ -500,8 +510,8 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
   return (
     <Shell appName="Orbis POS" tagline="Smart Business Management" accent="#B45309" views={visibleViews} view={effectiveView} setView={setView}
       userLabel={`${user.email} (${state.role})`} onSignOut={signOut} layout="sidebar" icons={VIEW_ICONS}>
-      {error && <p className="mb-4 rounded-[4px] border border-red-300 bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950 dark:text-red-200" role="alert">{error}</p>}
-      {notice && <p className="mb-4 rounded-[4px] border border-emerald-300 bg-emerald-50 p-3 text-sm text-emerald-700 dark:bg-emerald-950 dark:text-emerald-200" role="status">{notice}</p>}
+      {error && <NoticeBanner kind="error">{error}</NoticeBanner>}
+      {notice && <NoticeBanner kind="notice">{notice}</NoticeBanner>}
       <div className="no-print mb-2 flex flex-nowrap items-center gap-2 overflow-x-auto text-xs sm:mb-4 sm:flex-wrap sm:text-sm">
         <span className="chip bg-slate-200 dark:bg-slate-800">{state.pos.profile.name}</span>
         <span>Acting role:</span>
@@ -647,7 +657,7 @@ function Checkout({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
               <button key={p.id} onClick={() => add(p.id)}
                 className="product-tile">
                 <span className="block font-semibold leading-snug">{p.name}</span>
-                <span className="font-display mt-1 block text-xl font-semibold tabular-nums">{formatINR(p.pricePaise)}<span className="ml-1 align-middle font-sans text-xs font-normal text-slate-500"> {(p.pricingMode ?? state.pos.profile.defaultPricingMode ?? "tax_exclusive") === "tax_inclusive" ? "incl." : "+"} {(p.taxBps / 100).toFixed(p.taxBps % 100 ? 2 : 0)}% tax</span></span>
+                <span className="font-display mt-1 block text-xl font-semibold tabular-nums">{formatINR(p.pricePaise)}<span className="block whitespace-nowrap font-sans text-xs font-normal text-slate-500"> {(p.pricingMode ?? state.pos.profile.defaultPricingMode ?? "tax_exclusive") === "tax_inclusive" ? "incl." : "+"} {(p.taxBps / 100).toFixed(p.taxBps % 100 ? 2 : 0)}% tax</span></span>
                 {p.stockQty !== null && <span className={`block text-xs ${p.stockQty <= 5 ? "font-semibold text-red-600" : "text-slate-500"}`}>Stock: {p.stockQty}</span>}
               </button>))}
           </div>)}
@@ -694,6 +704,7 @@ function Checkout({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
               {accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
             </select></div>
         </div>
+        <p className="mt-2 text-xs text-slate-500">Prices/tax are recalculated from product records at checkout — client totals are never trusted in Supabase mode (pos_checkout RPC).</p>
         </div>
         <div className="cart-footer">{totals && (
           <dl className="mt-4 space-y-1 border-t border-slate-200 pt-3 text-sm dark:border-slate-800">
@@ -709,7 +720,7 @@ function Checkout({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
           <button className="btn-ghost" disabled={!cart.length} onClick={hold}>Hold</button>
           <button className="btn-ghost" disabled={!cart.length} onClick={() => setCart([])}>Clear</button>
         </div>
-        </div><p className="mt-2 text-xs text-slate-500">Prices/tax are recalculated from product records at checkout — client totals are never trusted in Supabase mode (pos_checkout RPC).</p>
+        </div>
         {lastInvoice && <InvoiceView invoice={lastInvoice} />}
       </Card>
       {cart.length > 0 && totals && (
@@ -1181,7 +1192,7 @@ function Products({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
       <Card>
         <h2 className="mb-3 font-semibold">Products</h2>
         <div className="overflow-x-auto"><table className="w-full text-sm">
-          <thead><tr className="text-left text-slate-500"><th className="py-1">Name</th><th>Category</th><th>Price</th><th>Tax</th><th>Stock</th>{state.role !== "cashier" && <th>Costing</th>}<th>Available</th><th></th></tr></thead>
+          <thead><tr className="text-left text-slate-500"><th className="py-1">Name</th><th>Category</th><th>Price</th><th>Tax</th><th>Stock</th>{state.role !== "cashier" && <th>Costing</th>}<th>Available</th><th><span className="sr-only">Actions</span></th></tr></thead>
           <tbody>{state.pos.products.filter((p) => p.workspaceId === ws).map((p) => (
             <tr key={p.id} className={`border-t border-slate-100 dark:border-slate-800 ${p.archivedAt ? "opacity-50" : ""}`}>
               <td className="py-1 font-medium">{p.name}{p.archivedAt ? " (archived)" : ""}</td>

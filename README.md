@@ -19,7 +19,7 @@ Designed and coordinated by Suhail PM — MCA Student. AI-assisted development d
 | Orbis POS (amber) | Café checkout, invoices, partial refunds/credit notes, inventory/recipes/WAC, suppliers/procurement, profitability | https://orbis-pos.vercel.app |
 | Orbis One (blue) | Consolidated personal+business, owner draws/contributions eliminated, reconciliation | https://orbis-one-psi.vercel.app |
 
-Demos are demo-mode, no real payments/banking/data. Merging PR #1 would redeploy them — not done in 013A.
+Public demos use fictional data stored locally in your browser. No real banking or payment processing is provided.
 
 ## Screenshots
 ![Money dashboard](assets/screenshots/money/dashboard-1440-light.png)

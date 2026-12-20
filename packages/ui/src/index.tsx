@@ -112,7 +112,7 @@ export function Stat({ label, value, sub, tone }: { label: string; value: string
   return (
     <Card className="accent-top">
       <p className="muted text-[11px] font-semibold uppercase tracking-widest">{label}</p>
-      <p className={`font-display tnum mt-1 text-[28px] font-semibold leading-tight ${tone === "pos" ? "text-[var(--pos)]" : tone === "neg" ? "text-[var(--neg)]" : ""}`}>{tone==="pos"?"▲ ":tone==="neg"?"▼ ":""}{value}</p>
+      <p className={`font-display tnum mt-1 whitespace-nowrap text-[clamp(20px,6vw,28px)] font-semibold leading-tight ${tone === "pos" ? "text-[var(--pos)]" : tone === "neg" ? "text-[var(--neg)]" : ""}`}>{tone==="pos"?"▲ ":tone==="neg"?"▼ ":""}{value}</p>
       {sub ? <p className="muted mt-1 text-xs">{sub}</p> : null}
     </Card>
   );
@@ -146,7 +146,7 @@ export function BarChart({ title, data }: { title: string; data: { label: string
   // 010.8: negative values diverge from a zero axis (never drawn as
   // positive-length bars from the left); positive-only charts get a track.
   const diverging = data.some((d) => d.value < 0);
-  const axisX = diverging ? 178 : 110, half = diverging ? 66 : 140;
+  const axisX = diverging ? 168 : 100, half = diverging ? 56 : 92;
   return (
     <figure>
       <figcaption className="mb-2 text-sm font-semibold">{title}</figcaption>

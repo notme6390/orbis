@@ -10,7 +10,7 @@ import {
   migrateLegacyDebts, monthlyEquivalentPaise, parseTransactionImportRow, planTransactionImport,
   type RecurringFrequency,
 } from "@orbis/personal";
-import { Card, Stat, EmptyState, ProgressBar, BarChart, Skeleton, StatusStamp } from "@orbis/ui";
+import { Card, Stat, EmptyState, ProgressBar, BarChart, Skeleton, StatusStamp, NoticeBanner } from "@orbis/ui";
 import { LayoutDashboard, ArrowLeftRight, Landmark, Wallet, Target, Receipt, CreditCard, TrendingUp, ArrowUpDown, Settings as SettingsIcon } from "lucide-react";
 import { Shell, AuthGate, useLocalState, useFormIdempotencyKey, usePromptIdempotencyKeys, download, signOut, SUPABASE_MODE } from "@/lib/shell";
 import { demoSeed, WORKSPACE_ID } from "@/lib/seed";
@@ -74,7 +74,17 @@ function MoneyApp({ user }: { user: { id: string; email: string } }) {
   };
 
   if (!hydrated || !state) {
-    return <main className="mx-auto max-w-3xl p-8"><p className="eyebrow mb-3">Loading Orbis Money…</p><Skeleton label="Loading Orbis Money" rows={4} /></main>;
+    return (
+      <main className="mx-auto max-w-3xl p-8">
+        <p className="eyebrow mb-3">Loading Orbis Money…</p>
+        {error ? (
+          <div role="alert" className="rounded-[4px] border border-red-500/40 bg-red-500/10 p-4">
+            <p className="text-sm font-semibold">Could not load your workspace.</p>
+            <p className="mt-1 text-sm">{error}</p>
+            <button type="button" className="btn mt-3" onClick={() => { setError(""); void reload(); }}>Retry</button>
+          </div>
+        ) : <Skeleton label="Loading Orbis Money" rows={4} />}
+      </main>);
   }
   const ws = workspaceId;
   const metrics = dashboardMetrics(state, ws, month);
@@ -86,8 +96,8 @@ function MoneyApp({ user }: { user: { id: string; email: string } }) {
   return (
     <Shell appName="Orbis Money" tagline="Intelligent Personal Finance" views={VIEWS} view={view} setView={setView}
       userLabel={user.email} onSignOut={signOut} layout="sidebar" icons={VIEW_ICONS}>
-      {error && <p className="mb-4 rounded-[4px] border border-red-300 bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950 dark:text-red-200" role="alert">{error}</p>}
-      {notice && <p className="mb-4 rounded-[4px] border border-emerald-300 bg-emerald-50 p-3 text-sm text-emerald-700 dark:bg-emerald-950 dark:text-emerald-200" role="status">{notice}</p>}
+      {error && <NoticeBanner kind="error">{error}</NoticeBanner>}
+      {notice && <NoticeBanner kind="notice">{notice}</NoticeBanner>}
 
       <div className="mb-3 flex flex-wrap items-end justify-between gap-x-4 gap-y-2">
         <div className="min-w-0">
@@ -98,7 +108,7 @@ function MoneyApp({ user }: { user: { id: string; email: string } }) {
         <div className="panel no-print flex items-center gap-1.5 px-2 py-1.5">
           <button className="btn-ghost !min-h-[44px] !px-2.5" onClick={() => setMonth(prevMonth(month))} aria-label="Previous month">‹</button>
           <label className="sr-only" htmlFor="month">Month</label>
-          <input id="month" type="month" value={month} onChange={(e) => setMonth(e.target.value)} className="!w-[10.5rem]" />
+          <input id="month" type="month" value={month} onChange={(e) => setMonth(e.target.value)} className="!min-h-[44px] !w-[11.25rem] !px-2.5" />
           <button className="btn-ghost !min-h-[44px] !px-2.5" onClick={() => setMonth(nextMonth(month))} aria-label="Next month">›</button>
           <span className="hidden pr-1 text-xs text-slate-500 md:inline">Reporting month<br />(Asia/Kolkata dates)</span>
         </div>

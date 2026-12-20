@@ -23,11 +23,39 @@ export function marker(prefix: string): string {
 
 /** Click a main-nav view button (scoped to the nav landmark). */
 export async function navTo(page: Page, label: string): Promise<void> {
-  const button = page
-    .getByRole("navigation", { name: "Main" })
-    .getByRole("button", { name: label, exact: true });
-  await button.click();
-  await expect(button).toHaveAttribute("aria-current", "page");
+  const nav = page.getByRole("navigation", { name: "Main" });
+  const button = nav.getByRole("button", { name: label, exact: true });
+  // A click that lands before React hydration finishes is lost (the POS
+  // shell renders Checkout first, so a lost "Dashboard" click left
+  // aria-current on Checkout). Nav clicks are idempotent setView calls,
+  // so re-click until aria-current actually moves; the assertion itself
+  // is unchanged and still required.
+  // Activate a nav button. The Next dev overlay / dev-tools indicator
+  // (nextjs-portal, fixed bottom-left) sits over the first mobile
+  // bottom-nav item (POS "Dashboard"), intercepting pointer events;
+  // force:true only skips Playwright's hit-target check — the mouse
+  // events still land on the overlay, so aria-current never moves.
+  // Keyboard activation (focus + Enter) is a real button activation
+  // that bypasses hit-testing entirely.
+  const activate = async (target: Locator) => {
+    try {
+      await target.click({ timeout: 1_500 });
+    } catch {
+      await target.focus();
+      await page.keyboard.press("Enter");
+    }
+  };
+  await expect(async () => {
+    if ((await button.getAttribute("aria-current")) !== "page") {
+      // Mobile bottom nav keeps non-primary views behind "More".
+      if (!(await button.isVisible().catch(() => false))) {
+        const more = nav.getByRole("button", { name: "More", exact: true });
+        if (await more.isVisible().catch(() => false)) await activate(more);
+      }
+      await activate(button);
+    }
+    await expect(button).toHaveAttribute("aria-current", "page", { timeout: 2_000 });
+  }).toPass({ timeout: 10_000 });
 }
 
 /** Success notice (role=status in the shell). Offline banner is also
@@ -116,7 +144,7 @@ export async function enterApp(page: Page, appKey: AppKey): Promise<void> {
     await demoButton.click();
   }
   await expect(shell).toBeVisible();
-  await expect(page.getByText(app.name).first()).toBeVisible();
+  await expect(page.getByRole("heading", { name: app.name }).first()).toBeVisible();
   await expect(
     page.getByText(supabaseMode ? "Supabase mode" : "Demo mode", { exact: true }),
   ).toBeVisible();

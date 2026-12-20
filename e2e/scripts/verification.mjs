@@ -81,12 +81,15 @@ async function navTo(page, label) {
 }
 
 async function shot(page, app, view, vp, theme, suffix = "") {
-  const file = `${app.key}/${slug(view)}-${vp.id}-${theme}${suffix}.png`;
+  let file = `${app.key}/${slug(view)}-${vp.id}-${theme}${suffix}.png`;
+  if (register.screenshots.some((x) => x.file === file)) file = file.replace(".png", "-again.png"); // ORB-084 unique files
   await mkdir(path.join(OUT, "screenshots", app.key), { recursive: true });
   const overflow = await page.evaluate(() =>
     Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth));
   await page.screenshot({ path: path.join(OUT, "screenshots", file), fullPage: false });
-  register.screenshots.push({ file, app: app.key, view, viewport: vp.id, theme, overflowPx: overflow, sha: SHA });
+  const clipped = await page.evaluate(() => [...document.querySelectorAll("button,input,select,a")].filter((el) => { const r = el.getBoundingClientRect(); const st = getComputedStyle(el); return r.width > 0 && st.visibility !== "hidden" && (r.right > innerWidth + 1 || r.left < -1) && !el.closest("[class*=overflow-x-auto]"); }).slice(0,5).map((el) => (el.getAttribute("aria-label") || el.textContent || el.tagName).trim().slice(0,40)));
+  register.screenshots.push({ file, app: app.key, view, viewport: vp.id, theme, overflowPx: overflow, clipped, sha: SHA });
+  if (clipped.length) register.failures.push(`${file}: clipped controls ${clipped.join(", ")}`);
   if (overflow > 1) register.failures.push(`${file}: page-level horizontal overflow ${overflow}px`);
   return file;
 }

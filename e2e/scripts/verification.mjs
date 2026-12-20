@@ -192,26 +192,47 @@ try {
       await context.close();
     }
 
-    // PWA manifest + service worker (ORB-061/073), production build.
+    // PWA manifest + service worker lifecycle (ORB-061/073), production build.
+    // Enter demo first (Shell mounts), then bounded-wait for registration to
+    // activate, reload for controller, and check the offline shell. A null
+    // registration after the wait is a FAIL, not BLOCKED.
     {
       const { context, page } = await newPage(browser, VIEWPORTS[4], "light");
       try {
-        await page.goto(app.url + "/", { waitUntil: "domcontentloaded" });
+        await enterDemo(page, app);
         const pwa = await page.evaluate(async () => {
           const link = document.querySelector('link[rel="manifest"]');
           const manifest = link ? await (await fetch(link.href)).json().catch(() => null) : null;
-          const reg = "serviceWorker" in navigator
-            ? await navigator.serviceWorker.getRegistration().catch(() => null) : null;
-          return { manifestHref: link?.getAttribute("href") || null, manifest,
-            swScope: reg?.scope || null, swState: reg?.active?.state || reg?.installing?.state || null };
+          let reg = null, error = null;
+          if ("serviceWorker" in navigator) {
+            try {
+              reg = await navigator.serviceWorker.ready;
+            } catch (e) { error = String(e); }
+          }
+          return { manifest, error,
+            swScope: reg?.scope || null,
+            swState: reg?.active?.state || reg?.installing?.state || reg?.waiting?.state || null,
+            scriptURL: reg?.active?.scriptURL || reg?.installing?.scriptURL || null };
         });
         const icons = (pwa.manifest?.icons || []).map((i) => `${i.sizes}:${i.purpose || "any"}`);
         const ok = pwa.manifest && icons.some((i) => i.startsWith("192")) &&
           icons.some((i) => i.startsWith("512")) && icons.some((i) => i.includes("maskable"));
         check(`pwa-manifest-${app.key}`, ok ? "PASS" : "FAIL",
           `name=${pwa.manifest?.name} display=${pwa.manifest?.display} icons=${icons.join(",")}`);
-        check(`pwa-sw-${app.key}`, pwa.swScope ? "PASS" : "BLOCKED",
-          `scope=${pwa.swScope} state=${pwa.swState} (registration may need reload/interaction)`);
+        await page.reload({ waitUntil: "domcontentloaded" });
+        const controlled = await page.waitForFunction(
+          () => !!navigator.serviceWorker?.controller, null, { timeout: 15_000 }
+        ).then(() => true).catch(() => false);
+        check(`pwa-sw-${app.key}`, pwa.swScope && controlled ? "PASS" : "FAIL",
+          `scope=${pwa.swScope} state=${pwa.swState} script=${pwa.scriptURL} controllerAfterReload=${controlled} error=${pwa.error}`);
+        // Offline shell: navigation falls back to precached static shell only.
+        await context.setOffline(true);
+        await page.reload({ waitUntil: "domcontentloaded" }).catch(() => {});
+        await page.waitForTimeout(1_000);
+        const offlineText = await page.locator("body").innerText().catch(() => "");
+        check(`pwa-offline-shell-${app.key}`, offlineText.includes("ORBIS") ? "PASS" : "FAIL",
+          `offline reload rendered shell=${offlineText.includes("ORBIS")} (static shell only, no financial data cached)`);
+        await context.setOffline(false);
       } catch (e) { check(`pwa-${app.key}`, "FAIL", e.message); }
       await context.close();
     }

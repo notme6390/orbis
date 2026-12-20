@@ -68,21 +68,92 @@ test.describe("Supabase auth (env-gated, fictional test account)", () => {
   );
 
   for (const key of APP_KEYS) {
-    test(`${APPS[key].name}: sign in, session persists, sign out`, async ({ page }) => {
+    test(`${APPS[key].name}: sign in, session persists, sign out`, async ({ page }, testInfo) => {
+      // ORB-070 timing evidence (sanitized durations only, no credentials):
+      // nav renders only after AuthGate session check AND the app's remote
+      // workspace fetch, so record both legs separately.
+      const t0 = Date.now();
       await page.goto(`${APPS[key].url}/`);
       await page.getByLabel("Email").fill(authEmail);
       await page.getByLabel("Password").fill(authPassword);
+      const tSubmit = Date.now();
       await page.getByRole("button", { name: "Sign in", exact: true }).click();
       await expect(page.getByRole("navigation", { name: "Main" })).toBeVisible();
+      testInfo.annotations.push({ type: "auth-timing", description:
+        `${key} goto-to-form=${tSubmit - t0}ms signin-to-nav=${Date.now() - tSubmit}ms` });
       await expect(page.getByText("Supabase mode", { exact: true })).toBeVisible();
 
+      const tReload = Date.now();
       await page.reload();
       await expect(page.getByRole("navigation", { name: "Main" })).toBeVisible();
+      testInfo.annotations.push({ type: "auth-timing", description:
+        `${key} reload-to-nav=${Date.now() - tReload}ms` });
 
       await signOut(page);
       await page.reload();
       await expect(page.getByRole("button", { name: "Sign in", exact: true })).toBeVisible();
       await expect(page.getByRole("navigation", { name: "Main" })).toBeHidden();
+      // Browser back after sign-out must not restore protected navigation.
+      await page.goBack().catch(() => {});
+      await expect(page.getByRole("navigation", { name: "Main" })).toBeHidden();
+    });
+  }
+
+  // ORB-056: controlled auth-transport failure + recovery via route
+  // interception (mocked transport, real app code, fictional identity).
+  // Note: with no stored session getUser() resolves locally
+  // (AuthSessionMissingError) without a network call, so intercepting
+  // /auth/v1/user on a fresh context exercises nothing — intercept the
+  // sign-in token request instead, which is a genuine network path.
+  for (const key of APP_KEYS) {
+    test(`${APPS[key].name}: network failure at sign-in, then recovery`, async ({ page }) => {
+      await page.route("**/auth/v1/token*", (route) => route.abort("connectionrefused"));
+      await page.goto(`${APPS[key].url}/`);
+      await page.getByLabel("Email").fill(authEmail);
+      await page.getByLabel("Password").fill(authPassword);
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
+      await expect(page.getByRole("status")).toBeVisible();
+      await expect(page.getByRole("navigation", { name: "Main" })).toBeHidden();
+      await page.unroute("**/auth/v1/token*");
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
+      await expect(page.getByRole("navigation", { name: "Main" })).toBeVisible();
+    });
+
+    test(`${APPS[key].name}: session endpoints fail on reload — no infinite checking`, async ({ page }) => {
+      await page.goto(`${APPS[key].url}/`);
+      await page.getByLabel("Email").fill(authEmail);
+      await page.getByLabel("Password").fill(authPassword);
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
+      await expect(page.getByRole("navigation", { name: "Main" })).toBeVisible();
+      // Expired/unreachable session validation on reload: the app must
+      // settle (gate or workspace), never hang on "Checking session…",
+      // and must not flash protected nav before settling.
+      await page.route("**/auth/v1/user*", (route) => route.fulfill({
+        status: 401, contentType: "application/json",
+        body: JSON.stringify({ code: 401, msg: "invalid JWT: token is expired" }),
+      }));
+      await page.route("**/auth/v1/token*", (route) => route.abort("connectionrefused"));
+      await page.reload();
+      await expect(page.getByText("Checking session…")).toBeHidden();
+      // Settled states: workspace (nav), gate (Sign in), or the
+      // loading-error screen with Retry — workspace load also calls
+      // getUser(), so the intercepted 401 lands there (010.32). All
+      // three prove no infinite "Checking session…".
+      const nav = page.getByRole("navigation", { name: "Main" });
+      const signIn = page.getByRole("button", { name: "Sign in", exact: true });
+      const retry = page.getByRole("button", { name: "Retry", exact: true });
+      await expect(nav.or(signIn).or(retry).first()).toBeVisible();
+      // Recovery once connectivity returns (ORB-056 E).
+      await page.unroute("**/auth/v1/user*");
+      await page.unroute("**/auth/v1/token*");
+      if (await retry.isVisible()) {
+        await retry.click();
+      } else if (await signIn.isVisible()) {
+        await page.getByLabel("Email").fill(authEmail);
+        await page.getByLabel("Password").fill(authPassword);
+        await signIn.click();
+      }
+      await expect(nav).toBeVisible();
     });
   }
 

@@ -33,6 +33,7 @@ test.describe("Orbis POS core", () => {
   test("@smoke checkout shows fictional café seed, empty cart, no page errors", async ({ page }) => {
     const errors = trackPageErrors(page);
     await page.goto("/");
+    await expect(page).toHaveTitle("Orbis POS — ORBIS");
     await expect(page.getByText("Demo mode", { exact: true })).toBeVisible();
     await expect(page.getByText("Demo Café (fictional)").first()).toBeVisible();
     await expect(page.getByRole("button", { name: /^Cappuccino / })).toBeVisible();

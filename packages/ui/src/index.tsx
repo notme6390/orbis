@@ -70,20 +70,41 @@ export function MoneyText({ paise, signed=false, className="" }: { paise: number
   const arrow = signed && paise!==0 ? (paise>0 ? "▲ " : "▼ ") : "";
   return <span className={`tnum ${tone} ${className}`}>{arrow}{formatINR(paise)}</span>;
 }
-/** Accessible dialog: Esc closes, focus moves in and returns, labelled. */
+/** Stage 6: session-verification failure message; anonymous is silent. */
+export function sessionFailureMessage(errorName: string | null | undefined): string | null {
+  if (!errorName || errorName === "AuthSessionMissingError") return null;
+  return "Session could not be verified (expired or network failure). Sign in again.";
+}
+/** Stage 6: focus-trap wrap index for Tab/Shift+Tab inside a dialog. */
+export function nextFocusIndex(count: number, current: number, shift: boolean): number {
+  if (count <= 0) return -1;
+  if (current < 0) return shift ? count - 1 : 0;
+  return (current + (shift ? -1 : 1) + count) % count;
+}
+/** Accessible dialog: Esc closes, Tab trapped, focus moves in and returns. */
 export function Dialog({ open, title, onClose, children }: { open: boolean; title: string; onClose: () => void; children: React.ReactNode }) {
   const ref = React.useRef<HTMLDivElement>(null);
+  const titleId = React.useId();
   React.useEffect(() => {
     if (!open) return; const prev = document.activeElement as HTMLElement|null;
     ref.current?.querySelector<HTMLElement>("button,input,select,textarea,[tabindex]")?.focus();
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+      if (e.key === "Tab" && ref.current) {
+        const els = Array.from(ref.current.querySelectorAll<HTMLElement>("button:not(:disabled),input,select,textarea,a[href],[tabindex]:not([tabindex='-1'])")).filter((el) => el.offsetParent !== null);
+        const idx = els.indexOf(document.activeElement as HTMLElement);
+        if (idx === -1 || (e.shiftKey && idx === 0) || (!e.shiftKey && idx === els.length - 1)) {
+          e.preventDefault(); els[nextFocusIndex(els.length, idx, e.shiftKey)]?.focus();
+        }
+      }
+    };
     document.addEventListener("keydown", onKey);
     return () => { document.removeEventListener("keydown", onKey); prev?.focus?.(); };
   }, [open, onClose]);
   if (!open) return null;
   return <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 p-3 sm:items-center" onClick={onClose}>
-    <div ref={ref} role="dialog" aria-modal="true" aria-label={title} className="panel rise max-h-[90vh] w-full max-w-lg overflow-auto p-5" style={{borderRadius:"var(--r-dialog)"}} onClick={(e)=>e.stopPropagation()}>
-      <div className="mb-3 flex items-center justify-between"><h2 className="font-display text-xl font-semibold">{title}</h2>
+    <div ref={ref} role="dialog" aria-modal="true" aria-labelledby={titleId} className="panel rise max-h-[90dvh] w-full max-w-lg overflow-auto p-5" style={{borderRadius:"var(--r-dialog)"}} onClick={(e)=>e.stopPropagation()}>
+      <div className="mb-3 flex items-center justify-between"><h2 id={titleId} className="font-display text-xl font-semibold">{title}</h2>
       <button className="btn-ghost" onClick={onClose} aria-label="Close dialog">✕</button></div>{children}</div></div>;
 }
 
@@ -91,7 +112,7 @@ export function Stat({ label, value, sub, tone }: { label: string; value: string
   return (
     <Card className="accent-top">
       <p className="muted text-[11px] font-semibold uppercase tracking-widest">{label}</p>
-      <p className={`font-display tnum mt-1 text-[28px] font-semibold leading-tight ${tone === "pos" ? "text-[var(--pos)]" : tone === "neg" ? "text-[var(--neg)]" : ""}`}>{tone==="pos"?"▲ ":tone==="neg"?"▼ ":""}{value}</p>
+      <p className={`font-display tnum mt-1 whitespace-nowrap text-[clamp(20px,6vw,28px)] font-semibold leading-tight ${tone === "pos" ? "text-[var(--pos)]" : tone === "neg" ? "text-[var(--neg)]" : ""}`}>{tone==="pos"?"▲ ":tone==="neg"?"▼ ":""}{value}</p>
       {sub ? <p className="muted mt-1 text-xs">{sub}</p> : null}
     </Card>
   );
@@ -125,7 +146,7 @@ export function BarChart({ title, data }: { title: string; data: { label: string
   // 010.8: negative values diverge from a zero axis (never drawn as
   // positive-length bars from the left); positive-only charts get a track.
   const diverging = data.some((d) => d.value < 0);
-  const axisX = diverging ? 178 : 110, half = diverging ? 66 : 140;
+  const axisX = diverging ? 168 : 100, half = diverging ? 56 : 92;
   return (
     <figure>
       <figcaption className="mb-2 text-sm font-semibold">{title}</figcaption>

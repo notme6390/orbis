@@ -6,8 +6,8 @@
 // - Any request with an Authorization header, any non-GET, any cross-origin
 //   request, and any /api, /auth or Supabase path bypasses the worker
 //   entirely (network only, nothing stored).
-const CACHE = "orbis-shell-v2";
-const SHELL = ["/", "/manifest.webmanifest", "/icon.svg"];
+const CACHE = "orbis-shell-v3";
+const SHELL = ["/", "/manifest.webmanifest", "/icon.svg", "/icon-192.png", "/icon-512.png", "/icon-maskable-512.png"];
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
 });

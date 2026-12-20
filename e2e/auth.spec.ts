@@ -135,10 +135,25 @@ test.describe("Supabase auth (env-gated, fictional test account)", () => {
       await page.route("**/auth/v1/token*", (route) => route.abort("connectionrefused"));
       await page.reload();
       await expect(page.getByText("Checking session…")).toBeHidden();
-      await expect(
-        page.getByRole("navigation", { name: "Main" })
-          .or(page.getByRole("button", { name: "Sign in", exact: true })).first(),
-      ).toBeVisible();
+      // Settled states: workspace (nav), gate (Sign in), or the
+      // loading-error screen with Retry — workspace load also calls
+      // getUser(), so the intercepted 401 lands there (010.32). All
+      // three prove no infinite "Checking session…".
+      const nav = page.getByRole("navigation", { name: "Main" });
+      const signIn = page.getByRole("button", { name: "Sign in", exact: true });
+      const retry = page.getByRole("button", { name: "Retry", exact: true });
+      await expect(nav.or(signIn).or(retry).first()).toBeVisible();
+      // Recovery once connectivity returns (ORB-056 E).
+      await page.unroute("**/auth/v1/user*");
+      await page.unroute("**/auth/v1/token*");
+      if (await retry.isVisible()) {
+        await retry.click();
+      } else if (await signIn.isVisible()) {
+        await page.getByLabel("Email").fill(authEmail);
+        await page.getByLabel("Password").fill(authPassword);
+        await signIn.click();
+      }
+      await expect(nav).toBeVisible();
     });
   }
 

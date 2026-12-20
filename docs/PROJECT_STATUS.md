@@ -1,4 +1,68 @@
+**Directive 008 ORB-020..024 implemented locally (2026-12-19), branch
+`feature/007b2-inventory`:** reporting parity (SQL by_product/by_category
+full rows), incomplete P&L net profit N/A, supplier ageing separation,
+refund COGS tests, turnover N/A rules. Migration 16
+`20261219000500_directive_008_reporting.sql` (341 lines, md5
+`81b192f76c25b78cdf6d3acc22cb3228`) embedded-verified 1-16 ALL PASS,
+NOT yet applied to orbis-dev. Unit **156/156**, typecheck/lint pass.
+No merge/production. See `docs/audit/DIRECTIVE_008_VERIFICATION.md`.
+
+**Directive 007B.2 Stage C implemented locally (2026-12-19), branch
+`feature/007b2-inventory`:** profitability matched-population reporting,
+inventory analytics/turnover, supplier ageing CSV, owner/admin
+management P&L, stock-count observation, multi-line PO/receipt UI.
+Migration 15 `20261219000400_directive_007b2_stage_c.sql` (396 lines,
+md5 `16152162b54497a62eabf0f067b76672`) applied once to orbis-dev;
+live acceptance **47/47 PASS run `mxtiqvqs`**. Unit **149/149**,
+typecheck/lint/build all apps pass, embedded 1-15 ALL PASS. Stage B
+closure: migration 14 applied once, live **46/46** run `mxthhwt3`,
+PR #5 remote head `984e6aa`, CI green (Vercel quota). Stage C head
+upload/CI/preview to verify live. ORB-019 pending. Fresh-install
+beyond migration 6 unproven; plan + approval gate in
+`docs/audit/DIRECTIVE_008_READINESS_REPORT.md`. No merge/production.
+See `docs/audit/DIRECTIVE_007B2_STAGE_C_VERIFICATION.md`.
+
+**Directive 007B.2 Stage B closure corrections (2026-12-19), branch
+`feature/007b2-inventory`:** migration 13 applied once, live **45/45**
+(run `mxtggrpb`), PR #5 remote head `3478df0`. Closure: count-time
+snapshot variance, uncosted pool + known-COGS/coverage, recipe-restock
+rejection parity, archived cutover parity, unified wastage kinds,
+recipe-archive RPC + active-archive guard. Migration 14
+`20261219000300_directive_007b2_stage_b_closure.sql` (1,015 lines, md5
+`f0c61127d653041cb9a99f28deda8057`) NOT yet applied; live 46th check
+added. Unit **140/140**, typecheck/lint pass, embedded 1–14 ALL PASS.
+Stage C plan only (`DIRECTIVE_007B2_STAGE_C_PLAN.md`), awaiting PM
+authorization. ORB-019 pending. No merge/production.
+
+**Directive 007B.2 Stage B implemented locally, uncommitted (2026-12-19),
+branch `feature/007b2-inventory`:** recipes/versioning, checkout
+consumption + COGS snapshots (direct/recipe/untracked/legacy), wastage,
+stock counts, ORB-018 legacy cutover, ORB-014/015/016 corrections,
+ORB-017 procurement UI (PO create/send, receive-against-PO incl. partial,
+supplier returns, ageing/advances), POS Inventory Stage B UI + demo seed
+recipe, Products costing badge (cashier-hidden). Unit **129/129**
+(14 new Stage B), embedded-Postgres migration 13 ALL PASS (as reported),
+live-acceptance 45th check + Playwright Stage B spec added (typechecked,
+not executed locally). Migration 13
+`20261219000200_directive_007b2_stage_b.sql` (1,608 lines) NOT yet applied
+to orbis-dev; live 45 pending that apply. Stage A closed out: PR #5,
+CI green (Vercel rate-limited), migration 12 applied once, live 44/44
+(run `mxtdgy95`). ORB-019 + Money banner pending. No merge/production.
+See `docs/audit/DIRECTIVE_007B2_STAGE_B_VERIFICATION.md`.
+
 # ORBIS — Project Status
+
+**Directive 007B.2 Phase 0 + Stage A implemented locally (2026-12-19),
+branch `feature/007b2-inventory`:** inventory subledger (items/units/
+conversions/opening/movements/adjustments/counts/low-stock), procurement
+(PO/receipts/partial+over-receipt/payables/ageing/returns/reversals/
+owner-approved advances), perpetual WAC, POS Inventory tab. Unit 115/115,
+embedded-Postgres all 12 migrations PASS, Fixtures 1/2 exact. Migration 12
+`20261219000100_directive_007b2_stage_a.sql` NOT yet applied to orbis-dev;
+live acceptance check added (44). Stage B not started — PM review first.
+See `docs/audit/DIRECTIVE_007B2_STAGE_A_VERIFICATION.md`. 007B.1 closed:
+PR #4 head c74903e, CI green, auth e2e pass, migrations 9-11 applied,
+live 43/43.
 
 **Directive 007B.1 implemented locally (2026-12-18), branch
 `feature/007b-business-operations`** (stacked on 007A + ORB-008..013
@@ -176,3 +240,5 @@ succeeded; counts match orbis-dev (24 tables, RLS 24, 30 functions,
 Deletion of the disposable project needs Suhail's final confirmation.
 Phases D (connected previews) and E (E2E) authorized, pending execution.
 No merge, no production, no paid resources, demos/Zylocart unchanged.
+
+Status: consolidated candidate on audit-fixes-full, PR #1 open/unmerged, live 52/52 mxvgvwwj, unit 164/164. Not published.

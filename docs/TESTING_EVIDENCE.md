@@ -22,3 +22,5 @@ as a pass.
   high/critical).
 - Still open: physical-device PWA behaviour, thermal printing, GST/statutory
   compliance, commercial hosting, offline writes, backup/account-deletion.
+RC 2354762 (audit-fixes-full); workflow commit ab924c2; live 52/52 run mxvgvwwj, Actions https://github.com/notme6390/orbis/actions/runs/50591395102; PR #1 open/unmerged; unit 164/164; e2e 58 passed/12 env skips; auth 10 passed/1 flaky/4 skipped at 8997e30 (POS timing, no session loss observed); axe 45 scans 0 confirmed violations; Lighthouse Money 96/POS 95/One 96, 2 valid of 3 attempts each (run2 NO_FCP), LCP ~2.71-2.86s demo-entry, above 2.5s objective; audit 0 vulnerabilities at Stage7 head.
+Main unchanged; audit-fixes-full workflow head ab924c2 = RC 2354762 + workflow only.

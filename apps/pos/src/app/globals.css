@@ -68,6 +68,7 @@ input[type="month"],input[type="date"]{font-variant-numeric:tabular-nums}
 /* 010.13 counter checkout: compact sidebar range, persistent payable footer */
 .cart-lines{overflow-y:auto;max-height:38vh}
 .cart-footer{background:var(--surface);padding-top:8px;border-top:2px solid var(--accent)}
+@media(min-width:1024px){.cart-footer{position:sticky;bottom:0;z-index:20;padding-bottom:12px;box-shadow:0 -8px 16px rgba(12,26,36,.12)}}
 @media(min-width:1024px) and (max-width:1279px){.product-tile{min-height:88px;padding:10px}.cart-rail{top:64px;max-height:calc(100vh - 80px)}}
 @media(max-width:639px){.product-tile{min-height:84px;padding:10px}}
 .section-head{border-left:3px solid var(--accent);padding-left:8px}

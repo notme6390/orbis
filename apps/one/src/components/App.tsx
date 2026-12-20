@@ -121,7 +121,17 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
   };
   const apply = (next: OneAppState) => { if (!SUPABASE_MODE) setLocal(next); };
 
-  if (!hydrated || !state) return <main className="mx-auto max-w-3xl p-8"><p className="eyebrow mb-3">Loading Orbis One…</p><Skeleton label="Loading Orbis One" rows={4} /></main>;
+  if (!hydrated || !state) return (
+      <main className="mx-auto max-w-3xl p-8">
+        <p className="eyebrow mb-3">Loading Orbis One…</p>
+        {error ? (
+          <div role="alert" className="rounded-[4px] border border-red-500/40 bg-red-500/10 p-4">
+            <p className="text-sm font-semibold">Could not load your workspace.</p>
+            <p className="mt-1 text-sm">{error}</p>
+            <button type="button" className="btn mt-3" onClick={() => { setError(""); void reload(); }}>Retry</button>
+          </div>
+        ) : <Skeleton label="Loading Orbis One" rows={4} />}
+      </main>);
   const isOwner = state.role === "owner";
   const bizCash = totalBalance(state.ledger, bizWs);
   const perCash = totalBalance(state.ledger, perWs);
@@ -148,12 +158,12 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
         <div className="panel no-print flex items-center gap-1 px-1.5 py-1">
           <button className="btn-ghost !min-h-[44px] !px-2.5" onClick={() => setMonth(prevMonth(month))} aria-label="Previous month">‹</button>
           <label className="sr-only" htmlFor="month">Month</label>
-          <input id="month" type="month" aria-label="Month" value={month} onChange={(e) => setMonth(e.target.value)} className="!min-h-[44px] !w-[8.75rem] !px-2 sm:!w-[10.5rem]" />
+          <input id="month" type="month" aria-label="Month" value={month} onChange={(e) => setMonth(e.target.value)} className="!min-h-[44px] !w-[11.25rem] !px-2.5" />
           <button className="btn-ghost !min-h-[44px] !px-2.5" onClick={() => setMonth(nextMonth(month))} aria-label="Next month">›</button>
           <span className="hidden pr-1 text-xs text-slate-500 md:inline">Reporting month<br />(Asia/Kolkata dates)</span>
         </div>
       </div>
-      <div className="no-print -mx-1 mb-3 flex items-center gap-1.5 overflow-x-auto px-1 pb-1 text-xs sm:mb-4 sm:flex-wrap sm:gap-2 sm:overflow-visible sm:text-sm" aria-label="Workspace and acting role">
+      <div className="no-print -mx-1 mb-3 flex flex-wrap items-center gap-1.5 px-1 pb-1 text-xs sm:mb-4 sm:gap-2 sm:text-sm" aria-label="Workspace and acting role">
         <span className="chip shrink-0" style={{ borderTop: "3px solid #9A5B13" }}>{state.businessName}</span>
         <span aria-hidden="true" className="font-display text-base">+</span>
         <span className="chip shrink-0" style={{ borderTop: "3px solid #0B7A55" }}>Personal</span>
@@ -189,7 +199,7 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
             </div>
           </section>
           <p className="panel flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2 text-xs sm:text-sm" role="note">
-            <span className="font-bold uppercase tracking-wider" style={{ color: "#1D4ED8" }}>Owner transfers ≠ income</span>
+            <span className="font-bold uppercase tracking-wider" style={{ color: "var(--accent)" }}>Owner transfers ≠ income</span>
             <span>Draws <strong className="tabular-nums">{formatINR(state.groups.filter((g) => g.kind === "draw" && g.status === "posted").reduce((a, g) => a + g.amountPaise, 0))}</strong></span>
             <span>Contributions <strong className="tabular-nums">{formatINR(state.groups.filter((g) => g.kind === "contribution" && g.status === "posted").reduce((a, g) => a + g.amountPaise, 0))}</strong></span>
             <span className="muted">eliminated from external receipts/outflows below — consolidated cash changes only from external flows.</span>
@@ -489,7 +499,7 @@ function History({ state, bizWs, perWs }: { state: OneAppState; bizWs: string; p
               <span className="min-w-0 pl-2"><span className={`chip mr-2 ${isBiz ? "bg-amber-100 text-amber-900" : "bg-emerald-100 text-emerald-900"}`}>
                 {isBiz ? "◆ Business" : "● Personal"}</span>
                 <span className="mr-2"><StatusStamp status={typeLabel} /></span>{t.description}
-                {isOwnerFlow && <span className="ml-2 text-[11px] font-bold uppercase tracking-wider" style={{ color: "#1D4ED8" }}>owner transfer · eliminated</span>}
+                {isOwnerFlow && <span className="ml-2 text-[11px] font-bold uppercase tracking-wider" style={{ color: "var(--accent)" }}>owner transfer · eliminated</span>}
                 <span className="block text-xs text-slate-500">{t.occurredOn}{t.status === "reversed" ? " · reversed" : ""}</span></span>
               <span className="shrink-0 text-right font-semibold tabular-nums">{state.ledger.entries.filter((e) => e.transactionId === t.id)
                 .map((e) => <span key={e.id} className="block" style={{ color: e.amountPaise < 0 ? "var(--neg)" : "var(--pos)" }}>{accName(e.accountId)} {formatINR(e.amountPaise, { sign: true })}</span>)}</span>

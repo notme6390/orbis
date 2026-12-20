@@ -233,7 +233,7 @@ export function Shell(props: {
         {sidebar && (
           <div className="mt-auto hidden border-t border-slate-800 px-5 py-4 lg:block">
             <p className="truncate text-xs text-slate-300">{props.userLabel}</p>
-            <p className="mt-1 text-[11px] uppercase tracking-widest text-slate-500">ORBIS · Observatory</p>
+            <p className="mt-1 text-[11px] uppercase tracking-widest text-slate-400">ORBIS · Observatory</p>
           </div>
         )}
       </header>
@@ -294,6 +294,9 @@ export function AuthGate(props: { appName: string; children: (user: { id: string
   const [checking, setChecking] = useState(SUPABASE_MODE);
 
   useEffect(() => {
+    // Register the offline shell on the auth screen too (installability);
+    // Shell re-registering later is a no-op. Shell-only precache, no data.
+    if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => undefined);
     if (!SUPABASE_MODE) {
       const saved = localStorage.getItem("orbis-demo-user");
       if (saved) setUser(JSON.parse(saved));

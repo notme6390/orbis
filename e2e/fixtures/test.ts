@@ -144,7 +144,7 @@ export async function enterApp(page: Page, appKey: AppKey): Promise<void> {
     await demoButton.click();
   }
   await expect(shell).toBeVisible();
-  await expect(page.getByText(app.name).first()).toBeVisible();
+  await expect(page.getByRole("heading", { name: app.name }).first()).toBeVisible();
   await expect(
     page.getByText(supabaseMode ? "Supabase mode" : "Demo mode", { exact: true }),
   ).toBeVisible();

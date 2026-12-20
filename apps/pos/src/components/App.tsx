@@ -487,7 +487,17 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
   };
   const apply = (next: PosAppState) => { if (!SUPABASE_MODE) setLocal(next); };
 
-  if (!hydrated || !state) return <main className="mx-auto max-w-3xl p-8"><p className="eyebrow mb-3">Loading Orbis POS…</p><Skeleton label="Loading Orbis POS" rows={4} /></main>;
+  if (!hydrated || !state) return (
+      <main className="mx-auto max-w-3xl p-8">
+        <p className="eyebrow mb-3">Loading Orbis POS…</p>
+        {error ? (
+          <div role="alert" className="rounded-[4px] border border-red-500/40 bg-red-500/10 p-4">
+            <p className="text-sm font-semibold">Could not load your workspace.</p>
+            <p className="mt-1 text-sm">{error}</p>
+            <button type="button" className="btn mt-3" onClick={() => { setError(""); void reload(); }}>Retry</button>
+          </div>
+        ) : <Skeleton label="Loading Orbis POS" rows={4} />}
+      </main>);
   const ws = workspaceId;
   const isCashier = state.role === "cashier";
   const visibleViews = isCashier

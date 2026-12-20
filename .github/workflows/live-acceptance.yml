@@ -9,9 +9,12 @@ jobs:
   live:
     runs-on: ubuntu-latest
     steps:
+      # No ref pin: actions/checkout cannot fetch an abbreviated SHA
+      # (2354762). Default checkout is the triggering audit-fixes-full
+      # commit, i.e. RC 2354762 plus this workflow file only.
       - uses: actions/checkout@v4
-        with:
-          ref: 2354762
+      - name: Record tested source SHA
+        run: 'echo "Tested source (github.sha): $GITHUB_SHA"'
       - uses: actions/setup-node@v4
         with:
           node-version: 20

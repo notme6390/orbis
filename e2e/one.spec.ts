@@ -21,6 +21,7 @@ test.describe("Orbis One core", () => {
   test("@smoke consolidated overview shows both workspaces, no page errors", async ({ page }) => {
     const errors = trackPageErrors(page);
     await page.goto("/");
+    await expect(page).toHaveTitle("Orbis One — ORBIS");
     await expect(page.getByText("Demo mode", { exact: true })).toBeVisible();
     await expect(page.getByText("Business cash", { exact: true })).toBeVisible();
     await expect(page.getByText("Personal cash", { exact: true })).toBeVisible();

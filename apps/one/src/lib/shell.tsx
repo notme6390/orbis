@@ -1,6 +1,6 @@
 "use client";
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { OrbitLogo, logError } from "@orbis/ui";
+import { OrbitLogo, logError, nextFocusIndex, sessionFailureMessage } from "@orbis/ui";
 import { supabaseBrowserClient, isSupabaseConfigured } from "@orbis/db";
 import { Moon, Sun, LogOut, WifiOff } from "lucide-react";
 
@@ -134,10 +134,30 @@ export function Shell(props: {
   const [online, setOnline] = useState(true);
   const [palette, setPalette] = useState(false); const [paletteQ, setPaletteQ] = useState("");
   const [moreOpen, setMoreOpen] = useState(false);
+  const paletteRef = useRef<HTMLDivElement>(null);
+  const paletteInputRef = useRef<HTMLInputElement>(null);
+  const paletteReturn = useRef<HTMLElement | null>(null);
+  const mainRef = useRef<HTMLElement>(null);
+  const prevView = useRef(props.view);
+  // Stage 6: SPA view change moves focus to main (SR/keyboard context).
+  // Compare values, not a first-run flag: StrictMode double-invokes effects
+  // in dev, and a flag would focus main on initial load, stealing the first
+  // Tab from the skip link.
+  useEffect(() => {
+    if (prevView.current === props.view) return;
+    prevView.current = props.view;
+    mainRef.current?.focus({ preventScroll: true });
+    window.scrollTo({ top: 0 });
+  }, [props.view]);
+  // Explicit focus on open (autoFocus alone is unreliable when the dialog
+  // mounts from a click/keyboard toggle): keyboard/SR users land in "Go to".
+  useEffect(() => { if (palette) paletteInputRef.current?.focus(); }, [palette]);
+  const openPalette = () => { paletteReturn.current = document.activeElement as HTMLElement; setPalette(true); };
+  const closePalette = () => { setPalette(false); paletteReturn.current?.focus?.(); };
   const sidebar = props.layout === "sidebar";
   useEffect(() => { const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); setPalette((v) => !v); }
-      if (e.key === "Escape") { setPalette(false); setMoreOpen(false); } };
+      if (e.key === "Escape") { setPalette(false); setMoreOpen(false); paletteReturn.current?.focus?.(); } };
     document.addEventListener("keydown", onKey); return () => document.removeEventListener("keydown", onKey); }, []);
   useEffect(() => {
     const saved = localStorage.getItem("orbis-theme");
@@ -157,7 +177,7 @@ export function Shell(props: {
   const currentLabel = props.views.find((v) => v.id === props.view)?.label ?? "";
   const controls = (darkBg: boolean) => (
     <>
-      <button className={`btn-ghost hidden min-h-[44px] px-2 py-1 text-xs sm:inline-flex ${darkBg ? "!border-slate-600 !text-slate-200" : ""}`} onClick={() => setPalette(true)} aria-label="⌘K Open navigation palette">⌘K</button>
+      <button className={`btn-ghost hidden min-h-[44px] px-2 py-1 text-xs sm:inline-flex ${darkBg ? "!border-slate-600 !text-slate-200" : ""}`} onClick={openPalette} aria-label="⌘K Open navigation palette">⌘K</button>
       <span className={`chip shrink-0 whitespace-nowrap ${SUPABASE_MODE ? "bg-blue-600 text-white" : "bg-amber-500 text-slate-900"}`}>
         {SUPABASE_MODE ? "Supabase mode" : "Demo mode"}
       </span>
@@ -173,7 +193,7 @@ export function Shell(props: {
     const active = props.view === v.id;
     const primary = i < 4;
     return (
-      <button key={v.id} onClick={() => go(v.id)} aria-current={active ? "page" : undefined}
+      <button key={v.id} type="button" onClick={() => go(v.id)} aria-current={active ? "page" : undefined}
         className={`${sidebar && !primary && !moreOpen ? "max-lg:hidden " : ""}flex min-h-[48px] items-center justify-center gap-1 px-2 py-2 text-[11px] font-semibold lg:min-h-[44px] lg:justify-start lg:gap-3 lg:px-3 lg:text-sm ${sidebar ? "flex-col lg:flex-row" : "whitespace-nowrap"}`}
         style={active
           ? { background: "rgba(255,255,255,.12)", color: "#fff", boxShadow: "inset 3px 0 0 var(--accent)" }
@@ -188,10 +208,11 @@ export function Shell(props: {
       <header className={`no-print z-30 text-white ${sidebar
         ? "sticky top-0 lg:fixed lg:inset-y-0 lg:left-0 lg:flex lg:w-[264px] lg:flex-col"
         : "sticky top-0"}`} style={{ background: "var(--navy)", borderRadius: "var(--r-nav)" }}>
-        <div className={`flex items-center gap-3 px-4 py-2 lg:py-3 ${sidebar ? "lg:border-b lg:border-slate-800 lg:px-5 lg:py-5" : "mx-auto max-w-6xl"}`}>
+        <a href="#main-content" className="skip-link">Skip to main content</a>
+        <div className={`flex items-center gap-2 px-3 py-1 sm:gap-3 sm:px-4 lg:py-3 ${sidebar ? "lg:border-b lg:border-slate-800 lg:px-5 lg:py-5" : "mx-auto max-w-6xl"}`}>
           <OrbitLogo size={34} accent={props.accent} />
           <div className="min-w-0 flex-1">
-            <h1 className="font-display truncate text-lg font-semibold leading-tight">{props.appName}</h1>
+            <h1 className="font-display truncate text-base font-semibold lg:text-lg leading-tight">{props.appName}</h1>
             <p className="truncate text-xs text-slate-300 max-lg:hidden">{props.tagline}</p>
           </div>
           {!sidebar && controls(true)}
@@ -202,7 +223,7 @@ export function Shell(props: {
           style={{ background: "var(--navy)", borderRadius: "var(--r-nav)" }}>
           {navButtons}
           {sidebar && (
-            <button onClick={() => setMoreOpen((v) => !v)} aria-expanded={moreOpen}
+            <button type="button" onClick={() => setMoreOpen((v) => !v)} aria-expanded={moreOpen} aria-label={moreOpen ? "Close more navigation" : "More navigation"}
               className="flex min-h-[48px] flex-col items-center justify-center gap-1 px-2 py-2 text-[11px] font-semibold text-slate-300 lg:hidden">
               <span aria-hidden="true" className="text-base leading-none">{moreOpen ? "✕" : "•••"}</span>
               <span>{moreOpen ? "Close" : "More"}</span>
@@ -212,23 +233,28 @@ export function Shell(props: {
         {sidebar && (
           <div className="mt-auto hidden border-t border-slate-800 px-5 py-4 lg:block">
             <p className="truncate text-xs text-slate-300">{props.userLabel}</p>
-            <p className="mt-1 text-[11px] uppercase tracking-widest text-slate-500">ORBIS · Observatory</p>
+            <p className="mt-1 text-[11px] uppercase tracking-widest text-slate-400">ORBIS · Observatory</p>
           </div>
         )}
       </header>
       <div className={sidebar ? "lg:pl-[264px]" : ""}>
+        <section aria-label="Environment and workspace status">
         <TestEnvironmentBanner />
         {sidebar && (
-          <div className="no-print sticky top-[50px] z-20 flex items-center justify-between border-b px-4 py-0 sm:px-6 lg:top-0 lg:py-1"
+          <div className="no-print sticky top-[42px] z-20 flex items-center justify-between border-b px-4 py-0 sm:px-6 lg:top-0 lg:py-1"
             style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
-            <p className="eyebrow">{currentLabel}</p>
-            <div className="flex items-center gap-2" style={{ color: "var(--text)" }}>{controls(false)}</div>
+            <p className="eyebrow min-w-0 truncate">{currentLabel}</p>
+            <div className="flex shrink-0 items-center gap-2" style={{ color: "var(--text)" }}>{controls(false)}</div>
           </div>
         )}
         {palette && (
-          <div className="no-print fixed inset-0 z-50 flex items-start justify-center bg-black/50 p-3 pt-20" onClick={() => setPalette(false)}>
-            <div role="dialog" aria-modal="true" aria-label="Go to view" className="panel rise w-full max-w-md p-3" style={{ borderRadius: "var(--r-dialog)" }} onClick={(e) => e.stopPropagation()}>
-              <label>Go to<input autoFocus value={paletteQ} onChange={(e) => setPaletteQ(e.target.value)} placeholder="Type a view name…" /></label>
+          <div className="no-print fixed inset-0 z-50 flex items-start justify-center bg-black/50 p-3 pt-[10dvh]" onClick={closePalette}>
+            <div ref={paletteRef} role="dialog" aria-modal="true" aria-label="Navigation palette" className="panel rise max-h-[80dvh] w-full max-w-md overflow-auto p-3" style={{ borderRadius: "var(--r-dialog)" }} onClick={(e) => e.stopPropagation()}
+              onKeyDown={(e) => { if (e.key !== "Tab" || !paletteRef.current) return;
+                const els = Array.from(paletteRef.current.querySelectorAll<HTMLElement>("button:not(:disabled),input")).filter((el) => el.offsetParent !== null);
+                const idx = els.indexOf(document.activeElement as HTMLElement);
+                if (idx === -1 || (e.shiftKey && idx === 0) || (!e.shiftKey && idx === els.length - 1)) { e.preventDefault(); els[nextFocusIndex(els.length, idx, e.shiftKey)]?.focus(); } }}>
+              <label htmlFor="palette-go-to">Go to<input id="palette-go-to" ref={paletteInputRef} value={paletteQ} onChange={(e) => setPaletteQ(e.target.value)} placeholder="Type a view name…" /></label>
               <div className="mt-2 grid gap-1">
                 {props.views.filter((v) => v.label.toLowerCase().includes(paletteQ.toLowerCase())).map((v) => (
                   <button key={v.id} className="btn-ghost justify-start" onClick={() => { go(v.id); setPalette(false); setPaletteQ(""); }}>{v.label}</button>
@@ -247,7 +273,8 @@ export function Shell(props: {
             Demo mode — fictional seed data, everything stays in this browser (localStorage). Set Supabase env vars for real accounts. Signed in as {props.userLabel}.
           </aside>
         )}
-        <main className={`mx-auto px-4 pb-[calc(5.5rem+env(safe-area-inset-bottom))] pt-4 sm:px-6 lg:py-5 lg:pb-10 ${sidebar ? "max-w-[1240px]" : "max-w-6xl sm:pb-8"}`}>{props.children}</main>
+        </section>
+        <main id="main-content" ref={mainRef} tabIndex={-1} className={`mx-auto px-4 pb-[calc(5.5rem+env(safe-area-inset-bottom))] pt-4 sm:px-6 lg:py-5 lg:pb-10 ${sidebar ? "max-w-[1240px]" : "max-w-6xl sm:pb-8"}`}>{props.children}</main>
         <footer className={`no-print mx-auto px-4 pb-24 text-center text-xs text-slate-500 lg:pb-8 ${sidebar ? "max-w-[1240px]" : "max-w-6xl"}`}>
           ORBIS — Your Financial Universe. Recording a payment or transfer does not move bank funds. Balances are user-recorded, not live bank balances.
         </footer>
@@ -267,15 +294,19 @@ export function AuthGate(props: { appName: string; children: (user: { id: string
   const [checking, setChecking] = useState(SUPABASE_MODE);
 
   useEffect(() => {
+    // Register the offline shell on the auth screen too (installability);
+    // Shell re-registering later is a no-op. Shell-only precache, no data.
+    if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => undefined);
     if (!SUPABASE_MODE) {
       const saved = localStorage.getItem("orbis-demo-user");
       if (saved) setUser(JSON.parse(saved));
       return;
     }
     const sb = supabaseBrowserClient(); if (!sb) return;
-    sb.auth.getUser().then(({ data }) => {
+    sb.auth.getUser().then(({ data, error }) => {
       if (data.user) setUser({ id: data.user.id, email: data.user.email ?? "" });
-    }).catch(() => undefined).finally(() => setChecking(false));
+      else { const m = sessionFailureMessage(error?.name); if (m) setMsg(m); }
+    }).catch(() => setMsg("Session could not be verified — check your connection and sign in again.")).finally(() => setChecking(false));
     const { data: sub } = sb.auth.onAuthStateChange((_e, session) => {
       setUser(session?.user ? { id: session.user.id, email: session.user.email ?? "" } : null); setChecking(false);
     });
@@ -354,7 +385,7 @@ export function AuthGate(props: { appName: string; children: (user: { id: string
             <button className="btn mt-5 w-full justify-center" disabled={busy}>Enter demo workspace</button>
           </>
         )}
-        {msg && <p className="mt-3 text-sm text-amber-200" role="status">{msg}</p>}
+        {msg && <p className="mt-3 text-sm text-amber-200" role="status" aria-live="polite">{msg}</p>}
         <p className="mt-4 border-t border-slate-700 pt-3 text-xs text-slate-400">We never ask for bank passwords, OTPs, card numbers, CVVs or UPI PINs.</p>
       </form>
       </div>

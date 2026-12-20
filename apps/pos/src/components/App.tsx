@@ -657,7 +657,7 @@ function Checkout({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
               <button key={p.id} onClick={() => add(p.id)}
                 className="product-tile">
                 <span className="block font-semibold leading-snug">{p.name}</span>
-                <span className="font-display mt-1 block text-xl font-semibold tabular-nums">{formatINR(p.pricePaise)}<span className="ml-1 align-middle font-sans text-xs font-normal text-slate-500"> {(p.pricingMode ?? state.pos.profile.defaultPricingMode ?? "tax_exclusive") === "tax_inclusive" ? "incl." : "+"} {(p.taxBps / 100).toFixed(p.taxBps % 100 ? 2 : 0)}% tax</span></span>
+                <span className="font-display mt-1 block text-xl font-semibold tabular-nums">{formatINR(p.pricePaise)}<span className="block whitespace-nowrap font-sans text-xs font-normal text-slate-500"> {(p.pricingMode ?? state.pos.profile.defaultPricingMode ?? "tax_exclusive") === "tax_inclusive" ? "incl." : "+"} {(p.taxBps / 100).toFixed(p.taxBps % 100 ? 2 : 0)}% tax</span></span>
                 {p.stockQty !== null && <span className={`block text-xs ${p.stockQty <= 5 ? "font-semibold text-red-600" : "text-slate-500"}`}>Stock: {p.stockQty}</span>}
               </button>))}
           </div>)}

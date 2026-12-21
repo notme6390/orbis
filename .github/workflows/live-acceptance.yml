@@ -1,0 +1,27 @@
+name: Live acceptance (012B)
+on:
+  push:
+    branches: [audit-fixes-full]
+    paths: [".github/workflows/live-acceptance.yml"]
+permissions:
+  contents: read
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    steps:
+      # No ref pin: actions/checkout cannot fetch an abbreviated SHA
+      # (2354762). Default checkout is the triggering audit-fixes-full
+      # commit, i.e. RC 2354762 plus this workflow file only.
+      - uses: actions/checkout@v4
+      - name: Record tested source SHA
+        run: 'echo "Tested source (github.sha): $GITHUB_SHA"'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - name: Live acceptance against orbis-dev (fictional data)
+        env:
+          SUPABASE_URL: ${{ secrets.ORBIS_E2E_SUPABASE_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.ORBIS_E2E_SUPABASE_PUBLISHABLE_KEY }}
+        run: node supabase/tests/acceptance-live.mjs

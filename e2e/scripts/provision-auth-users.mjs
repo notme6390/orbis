@@ -1,0 +1,97 @@
+#!/usr/bin/env node
+/**
+ * ORB-008: provision fictional Supabase auth accounts for the CI auth-e2e job.
+ *
+ * Creates ONE fictional account in-job via the Supabase Auth signup API
+ * (publishable/anon key only — never a service-role key), verifies a real
+ * password sign-in round-trip, and generates (but does not create) the
+ * register-flow account plus a wrong password. Credentials are generated
+ * per run, masked with ::add-mask::, and handed to later steps only via
+ * $GITHUB_ENV. They are never committed, never printed unmasked, and the
+ * account is fictional (@example.com) on a non-production project.
+ *
+ * Env in:  ORBIS_E2E_SUPABASE_URL, ORBIS_E2E_SUPABASE_PUBLISHABLE_KEY
+ *          (GitHub secrets of the same names; see .github/workflows/ci.yml)
+ * Env out (via $GITHUB_ENV): E2E_EMAIL, E2E_PASSWORD,
+ *          E2E_REGISTER_EMAIL, E2E_REGISTER_PASSWORD, E2E_WRONG_PASSWORD
+ *
+ * Requires email confirmation OFF on the test project (fictional users
+ * only, as on orbis-dev); otherwise signup returns no session and this
+ * fails loudly instead of letting the UI specs fail mysteriously.
+ * Accounts accumulate per run by design (unique per run/attempt); prune
+ * the fictional e2e users on the test project periodically.
+ */
+import { appendFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+
+const url = (process.env.ORBIS_E2E_SUPABASE_URL || "").replace(/\/$/, "");
+const key = process.env.ORBIS_E2E_SUPABASE_PUBLISHABLE_KEY || "";
+if (!url || !key) {
+  console.error("ORBIS_E2E_SUPABASE_URL / ORBIS_E2E_SUPABASE_PUBLISHABLE_KEY not set");
+  process.exit(2);
+}
+if (!/^https:\/\//.test(url)) {
+  console.error("ORBIS_E2E_SUPABASE_URL must be https");
+  process.exit(2);
+}
+
+const runTag = `${process.env.GITHUB_RUN_ID || "local"}-${process.env.GITHUB_RUN_ATTEMPT || "1"}-${randomBytes(4).toString("hex")}`;
+const password = () => `${randomBytes(24).toString("base64url")}Aa1!`;
+const creds = {
+  E2E_EMAIL: `orbis-e2e-${runTag}@example.com`,
+  E2E_PASSWORD: password(),
+  E2E_REGISTER_EMAIL: `orbis-e2e-reg-${runTag}@example.com`,
+  E2E_REGISTER_PASSWORD: password(),
+  E2E_WRONG_PASSWORD: password(),
+};
+// Mask before any use so no later step/log line can echo them.
+for (const value of Object.values(creds)) console.log(`::add-mask::${value}`);
+
+async function authPost(path, body) {
+  const res = await fetch(`${url}/auth/v1/${path}`, {
+    method: "POST",
+    headers: { apikey: key, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  return { status: res.status, data };
+}
+// Error detail without echoing the request (email/password) back into logs.
+const errDetail = ({ status, data }) =>
+  `HTTP ${status} ${data.error_code || data.code || ""} ${String(data.msg || data.message || "").slice(0, 160)}`.trim();
+
+const signup = await authPost("signup", { email: creds.E2E_EMAIL, password: creds.E2E_PASSWORD });
+if (signup.status >= 400 || !signup.data.user) {
+  console.error(`Fictional signup failed: ${errDetail(signup)}`);
+  process.exit(1);
+}
+if (!(signup.data.access_token ?? signup.data.session?.access_token)) {
+  console.error(
+    "Signup returned no session — email confirmation appears to be ON for this " +
+      "project. The auth-e2e job needs a non-production project with confirmation " +
+      "off for fictional users (see docs/audit/ORB_008_013_AUTH_E2E.md).",
+  );
+  process.exit(1);
+}
+console.log(`::add-mask::${signup.data.access_token ?? signup.data.session?.access_token}`);
+
+const login = await authPost("token?grant_type=password", {
+  email: creds.E2E_EMAIL,
+  password: creds.E2E_PASSWORD,
+});
+if (login.status >= 400 || !login.data.access_token) {
+  console.error(`Fictional sign-in verification failed: ${errDetail(login)}`);
+  process.exit(1);
+}
+console.log(`::add-mask::${login.data.access_token}`);
+if (login.data.refresh_token) console.log(`::add-mask::${login.data.refresh_token}`);
+
+if (!process.env.GITHUB_ENV) {
+  console.error("GITHUB_ENV not set — refusing to print generated credentials. Run in CI.");
+  process.exit(2);
+}
+appendFileSync(
+  process.env.GITHUB_ENV,
+  Object.entries(creds).map(([k, v]) => `${k}=${v}\n`).join(""),
+);
+console.log("Fictional auth account provisioned and sign-in verified (credentials masked, in $GITHUB_ENV only).");

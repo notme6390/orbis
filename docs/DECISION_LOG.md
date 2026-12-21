@@ -128,3 +128,59 @@ route money through JS `number` arithmetic.
 - Staff visibility of business-side draw amount (ADR-009).
 - Multi-business UI scope; consolidated net worth (deferred — combined cash only).
 - Cashier discount cap default (schema default 0 bp).
+
+## PM Decisions 01–10 (2026-12-16) — preparation phase
+Recorded in full in `docs/audit/PM_DECISIONS.md`. Summary: merge/production
+NOT approved; SQL acceptance (fresh + upgrade, real JWTs, exactly-one-posting
+concurrency) required before merge and NOT YET EXECUTED; partial POS refunds
+approved after DB validation; owner-privacy least-privilege matrix (owner
+full; admin no owner-draw/personal; manager ops + authorized refunds, no
+owner-draw/personal/unrestricted ledger; cashier billing only); debt
+linked-liability approved, capitalized interest deferred; 12-corrections list
+directed (verbatim items to be filed in-repo — not reconstructed) with
+Asia/Kolkata default timezone; branch strategy `audit-fixes`, patch/VS Code,
+PR preferred, no force-push; blocked `npm audit` ≠ pass; preview deployments
+only after DB tests + Suhail authorization; audit deliverables in
+`docs/audit/`. Supabase provisioning approved in principle by PM, awaiting
+Suhail account authorization — not done. Nothing merged/pushed/deployed in
+this phase; Zylocart untouched.
+
+## 2026-12-17 — Repository visibility
+notme6390/orbis was verified public (contrary to the original private choice; no secrets exposed). Founder Suhail PM decided: keep the repository public for portfolio purposes. This supersedes the private-destination requirement for the audit-fixes push; credential scan must still pass before any push.
+
+## 2026-12-17 — ORB-004 database acceptance passed 30/30
+Dedicated free `orbis-dev` Supabase (ap-south-1) provisioned with Suhail's
+authorization; migrations 1–5 applied, then fix-forward
+`20261217000100_pos_checkout_safeupdate.sql` after live acceptance exposed
+`pos_checkout` failing under Supabase `pg_safeupdate`
+(`UPDATE requires a WHERE clause`). Re-run of
+`supabase/tests/acceptance-live.mjs` with genuine JWTs: **30/30 passed**
+(run mxr2m6uk). Merge into `main` and production deployment remain NOT
+approved pending PM review; preview deployments require Suhail's
+authorization (Decision 09); partial POS refunds are the next milestone
+(Decision 03).
+
+## 2026-12-18 — PM Directive 006 partial refunds implemented (local)
+Directive 005 closed; freeze lifted only for partial POS refunds & credit
+notes on `feature/pos-partial-refunds`. Decisions applied: cumulative
+round-half-up allocation from original snapshots with exact final
+remainder; default NO restock for full and partial refunds (resellable
+confirmation only); credit notes `CN-000001` workspace series with
+configurable period key; owner/admin/manager only, cashier denied in UI,
+RPC and RLS reads; finalized refund records immutable. GST compliance not
+claimed. Migration not yet applied to orbis-dev; merge/production remain
+NOT approved.
+
+## 2026-12-18 — Directive 006 conditionally closed; Directive 007 preparation
+PM accepted 59/59 tests, 36/36 live acceptance, 7 migrations, CI #115,
+partial-refund E2E, concurrency, exact reconciliation, credit notes,
+inventory controls. Carried forward (not waived): direct PDF generation,
+credit-note reversal, customer information, mobile E2E, thermal printer
+testing, GST verification before commercial use, remaining browser
+regression coverage. Housekeeping: limitations/status updated, dependency
+audit verified via CI authority (local audit blocked, not a pass),
+separate PR `feature/pos-partial-refunds` → `audit-fixes-full` to be
+prepared, PR #1 merge production implications documented in
+`docs/audit/DIRECTIVE_007_GAP_ANALYSIS.md` §7. Gap analysis prepared for
+PM review; no major implementation, merge, production deployment, paid
+infrastructure, or destructive DB change without approval.

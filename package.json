@@ -1,9 +1,11 @@
 {
   "description": "ORBIS \u2014 Your Financial Universe. Monorepo: Orbis Money, Orbis POS, Orbis One.",
   "devDependencies": {
+    "@playwright/test": "1.66.1",
     "@types/node": "22.18.6",
+    "axe-core": "4.14.1",
     "typescript": "5.9.3",
-    "vitest": "3.2.4"
+    "vitest": "^5.1.2"
   },
   "engines": {
     "node": ">=20"
@@ -17,11 +19,26 @@
     "dev:pos": "npm run dev -w @orbis/pos-app",
     "lint": "npm run lint -w @orbis/money-app && npm run lint -w @orbis/pos-app && npm run lint -w @orbis/one-app",
     "test": "vitest run",
-    "typecheck": "npm run typecheck -w @orbis/money-app && npm run typecheck -w @orbis/pos-app && npm run typecheck -w @orbis/one-app"
+    "typecheck": "npm run typecheck -w @orbis/money-app && npm run typecheck -w @orbis/pos-app && npm run typecheck -w @orbis/one-app",
+    "test:e2e": "playwright test",
+    "test:e2e:money": "playwright test --project=money",
+    "test:e2e:pos": "playwright test --project=pos",
+    "test:e2e:one": "playwright test --project=one",
+    "test:e2e:auth": "playwright test --project=auth",
+    "test:e2e:mobile": "playwright test --project=money-mobile --project=pos-mobile --project=one-mobile",
+    "test:e2e:ui": "playwright test --ui",
+    "test:e2e:report": "playwright show-report",
+    "test:e2e:install": "playwright install chromium",
+    "test:e2e:typecheck": "tsc -p e2e/tsconfig.json"
   },
   "version": "0.1.0",
   "workspaces": [
     "apps/*",
     "packages/*"
-  ]
+  ],
+  "overrides": {
+    "next": {
+      "postcss": "8.5.35"
+    }
+  }
 }

@@ -61,9 +61,13 @@ describe("Orbis Money acceptance fixture", () => {
     state = exp.state;
     state = postTransaction(state, { workspaceId: WS, type: "refund", accountId: aId, categoryId: foodCat, amountPaise: 50000, occurredOn: "2026-12-20", description: "Partial refund", refundOfId: exp.transaction.id, actorId: ACTOR, idempotencyKey: "ref-1" }).state;
     expect(dashboardMetrics(state, WS, "2026-12").expensePaise).toBe(150000);
+    // ORB-003: expense with an active refund cannot be reversed (would double-count).
+    expect(() => reverseTransaction(state, { workspaceId: WS, transactionId: exp.transaction.id, occurredOn: "2026-12-21", reason: "Wrong amount", actorId: ACTOR, idempotencyKey: "rev-blocked" })).toThrow(/active refunds/);
+    const refundTxn = state.transactions.find((t) => t.type === "refund")!;
+    state = reverseTransaction(state, { workspaceId: WS, transactionId: refundTxn.id, occurredOn: "2026-12-21", reason: "Refund returned", actorId: ACTOR, idempotencyKey: "rev-refund" }).state;
     state = reverseTransaction(state, { workspaceId: WS, transactionId: exp.transaction.id, occurredOn: "2026-12-21", reason: "Wrong amount", actorId: ACTOR, idempotencyKey: "rev-1" }).state;
     expect(state.transactions.find((t) => t.id === exp.transaction.id)?.status).toBe("reversed");
-    expect(accountBalance(state, aId)).toBe(1050000); // opening 10,000 + refund 500, expense negated
+    expect(accountBalance(state, aId)).toBe(1000000); // opening only: refund and expense both negated
     expect(() => reverseTransaction(state, { workspaceId: WS, transactionId: exp.transaction.id, occurredOn: "2026-12-22", reason: "again", actorId: ACTOR, idempotencyKey: "rev-2" })).toThrow();
   });
 

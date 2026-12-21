@@ -1,3 +1,27 @@
+# ORBIS — Project Status
+
+**Current status (2026-12-21, Directive 013B.3 verification):**
+Consolidated v1.0.0 Portfolio Edition candidate on `audit-fixes-full`,
+PR #1 (`audit-fixes-full` -> `main`) open and unmerged; merging requires
+separate founder/PM approval and would redeploy the three public demos.
+Repository `notme6390/orbis` is public by the founder's choice for
+portfolio presentation. Migrations 1-16 are applied to the dedicated
+development Supabase project `orbis-dev`; latest live acceptance
+**52/52 (run `mxvgvwwj`)**. GitHub CI at candidate `0646adf`: unit
+164 passed / 0 failed, e2e 58 passed / 12 skipped, auth e2e 10 passed /
+4 skipped / 1 flaky (POS auth timing), dependency audit 0
+vulnerabilities. Premium Observatory UI (Directive 010), stack
+consolidation (011), final quality review (012/012A/012B) and portfolio
+documentation (013A/013B) are integrated on the candidate branch.
+Public demos remain in fictional demo mode; branch previews connect
+only to `orbis-dev`. Not production-ready: clean 1-16 install from an
+empty database, physical-device PWA/thermal printing, GST/statutory
+verification, offline writes and commercial hosting remain open.
+This documentation-only commit also serves as the single controlled
+Vercel preview deployment readiness verification under Directive
+013B.3. Historical entries below are retained as a dated record and
+are superseded where they conflict with this section.
+
 **Directive 008 ORB-020..024 implemented locally (2026-12-19), branch
 `feature/007b2-inventory`:** reporting parity (SQL by_product/by_category
 full rows), incomplete P&L net profit N/A, supplier ageing separation,

@@ -47,14 +47,23 @@ const creds = {
 // Mask before any use so no later step/log line can echo them.
 for (const value of Object.values(creds)) console.log(`::add-mask::${value}`);
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function authPost(path, body) {
-  const res = await fetch(`${url}/auth/v1/${path}`, {
-    method: "POST",
-    headers: { apikey: key, "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  const data = await res.json().catch(() => ({}));
-  return { status: res.status, data };
+  // Bounded retry only for transient rate-limit/server responses from
+  // the shared fictional test project (push+PR runs provision at once).
+  for (let attempt = 1; ; attempt++) {
+    const res = await fetch(`${url}/auth/v1/${path}`, {
+      method: "POST",
+      headers: { apikey: key, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if ((res.status !== 429 && res.status < 500) || attempt >= 4) {
+      return { status: res.status, data };
+    }
+    console.log(`Auth ${path} HTTP ${res.status}; retry ${attempt}/3 after backoff`);
+    await sleep(attempt * 15000);
+  }
 }
 // Error detail without echoing the request (email/password) back into logs.
 const errDetail = ({ status, data }) =>

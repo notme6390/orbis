@@ -94,13 +94,27 @@ jobs:
           mkdir -p verification-artifacts/lighthouse
           export CHROME_PATH="$(find ~/.cache/ms-playwright -type f -name chrome | head -1)"; [ -x "$CHROME_PATH" ] || export CHROME_PATH="$(find ~/.cache/ms-playwright -type f -name headless_shell | head -1)"
           echo "Chrome: $CHROME_PATH"
-          for app in "money 3001" "pos 3002" "one 3003"; do
-            set -- $app
-            for run in $(seq 1 "$RUNS"); do
+          # Directive 016.1: Money (first in the loop) repeatedly returned
+          # NO_FCP while POS/One painted, and Money scored 96 in an earlier
+          # run — an order/cold-start harness effect (first Chrome launch +
+          # longest-idle server after the screenshot step), not an app
+          # paint failure (verification screenshots render Money fine).
+          # Warm every server, health-check with a bounded curl, and
+          # interleave runs across apps so no app systematically absorbs
+          # the cold start. Scores are still whatever Lighthouse measures.
+          for port in 3001 3002 3003; do
+            curl -sf -m 15 "http://127.0.0.1:$port/" > /dev/null \
+              && echo "warm-up OK: port $port" \
+              || echo "::warning::warm-up failed for port $port (server may be down; Lighthouse result will show it)"
+          done
+          for run in $(seq 1 "$RUNS"); do
+            for app in "money 3001" "pos 3002" "one 3003"; do
+              set -- $app
+              curl -sf -m 15 "http://127.0.0.1:$2/" > /dev/null || echo "::warning::$1 server not responding before run $run"
               npx --yes lighthouse@12 "http://127.0.0.1:$2/" \
                 --only-categories=performance,accessibility,best-practices \
                 --output=json --output-path="verification-artifacts/lighthouse/$1-run$run.json" \
-                --chrome-flags="--headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage" --quiet 2>"verification-artifacts/lighthouse/$1-run$run.stderr.log" || { echo "::warning::Lighthouse $1 run $run failed:"; tail -20 "verification-artifacts/lighthouse/$1-run$run.stderr.log"; }
+                --chrome-flags="--headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --no-first-run" --quiet 2>"verification-artifacts/lighthouse/$1-run$run.stderr.log" || { echo "::warning::Lighthouse $1 run $run failed:"; tail -20 "verification-artifacts/lighthouse/$1-run$run.stderr.log"; }
             done
           done
           node e2e/scripts/lighthouse-summary.mjs

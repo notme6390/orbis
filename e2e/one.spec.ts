@@ -132,10 +132,12 @@ test.describe("Orbis One core", () => {
     await expect(nav.getByRole("button", { name: "Reconciliation" })).toBeHidden();
     await expect(page.getByText("Personal cash", { exact: true })).toBeHidden();
     await expect(page.getByText("Combined cash", { exact: true })).toBeHidden();
+    // Directive 014C: no PERSONAL chip in the cashier workspace row.
+    await expect(page.getByText("Personal", { exact: true })).toBeHidden();
 
     await navTo(page, "Settings");
     await expect(page.getByRole("heading", { name: "Settings & privacy" })).toBeVisible();
-    await expect(page.getByText(/Staff \(cashier\) can never see personal balances/)).toBeVisible();
+    await expect(page.getByText(/can never see personal balances/)).toBeVisible();
     // Demo reseed is owner-only.
     await expect(page.getByRole("button", { name: "Delete demo data & reseed" })).toBeHidden();
   });

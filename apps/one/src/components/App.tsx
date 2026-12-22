@@ -1,7 +1,7 @@
 "use client";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { formatINR, parseRupees, toCsv } from "@orbis/money";
-import { postOwnerTransfer, reverseOwnerTransfer, consolidatedExternalFlows, reconciliationSummary, managementPnl, type OwnerTransferGroup, type Role, type PosState } from "@orbis/business";
+import { postOwnerTransfer, reverseOwnerTransfer, consolidatedExternalFlows, reconciliationSummary, managementPnl, canExportCsv, canViewBusinessBalances, canViewManagementPnl, type OwnerTransferGroup, type Role, type PosState } from "@orbis/business";
 import {
   accountBalance, totalBalance, netWorth, monthlyFlows, currentMonthIST, todayIST,
   prevMonth, nextMonth, emptyLedger, type LedgerState,
@@ -46,6 +46,9 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
   const [bizWs, setBizWs] = useState(BIZ_WS); const [perWs, setPerWs] = useState(PER_WS);
   const [error, setError] = useState(""); const [notice, setNotice] = useState("");
   const state = SUPABASE_MODE ? remote : local;
+  // Directive 014C: clear the previous (user, workspaces, role) scope
+  // before refetching so broader data never renders under a narrower role.
+  const loadedScopeRef = useRef<string | null>(null);
 
   const reload = async () => {
     if (!SUPABASE_MODE) return;
@@ -53,15 +56,31 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
       const memberships = await db.loadMemberships();
       const biz = memberships.find((m) => m.type === "business");
       const per = memberships.find((m) => m.type === "personal");
-      if (!biz || !per) throw new Error("Orbis One needs both a personal and a business workspace. Create the business in Orbis POS first.");
-      setBizWs(biz.workspaceId); setPerWs(per.workspaceId);
+      if (!biz) throw new Error("Access revoked or no workspace: this account is not a member of a business workspace. If your access was removed, contact the workspace owner. No new workspace has been created for you. New owners create the business explicitly in Orbis POS first.");
+      // Preserve the real role (Decision 04): only an actual owner gets the
+      // owner views; admin/manager/cashier are staff here.
+      const safeRole: Role = (["owner", "admin", "manager", "cashier"] as const)
+        .includes(biz.role as Role) ? biz.role as Role : "cashier";
+      const isOwnerRole = safeRole === "owner";
+      if (isOwnerRole && !per) throw new Error("Orbis One needs both a personal and a business workspace. Create the business in Orbis POS first.");
+      const nextScope = `${user.id}:${biz.workspaceId}:${isOwnerRole ? per!.workspaceId : "-"}:${safeRole}`;
+      if (loadedScopeRef.current !== null && loadedScopeRef.current !== nextScope) {
+        setRemote(null); setError(""); setNotice("");
+      }
+      loadedScopeRef.current = nextScope;
+      setBizWs(biz.workspaceId); if (per) setPerWs(per.workspaceId);
       const ledger = emptyLedger();
+      // Directive 014C loader scoping: staff (admin/manager/cashier) never
+      // fetch the personal ledger or owner-transfer groups — that data
+      // does not reach the client at all, not merely hidden in the UI.
       ledger.workspaces = [
         { id: biz.workspaceId, type: "business", name: biz.name || "Business", timezone: biz.timezone, archivedAt: biz.archivedAt },
-        { id: per.workspaceId, type: "personal", name: per.name || "Personal", timezone: per.timezone, archivedAt: per.archivedAt },
+        ...(isOwnerRole && per
+          ? [{ id: per.workspaceId, type: "personal" as const, name: per.name || "Personal", timezone: per.timezone, archivedAt: per.archivedAt }]
+          : []),
       ];
-      for (const wsId of [biz.workspaceId, per.workspaceId]) {
-        const t = await db.fetchWorkspaceLedger(wsId);
+      for (const wsId of isOwnerRole && per ? [biz.workspaceId, per.workspaceId] : [biz.workspaceId]) {
+        const t = await db.fetchWorkspaceLedger(wsId, { ledgerRows: safeRole !== "cashier" });
         ledger.accounts.push(...(t.accounts as Record<string, unknown>[]).map((a) => ({
           id: a.id as string, workspaceId: wsId, name: a.name as string,
           type: a.account_type as LedgerState["accounts"][0]["type"],
@@ -92,7 +111,7 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
           accountId: e.account_id as string, amountPaise: Number(e.amount_paise),
         })));
       }
-      const groups = (await db.fetchOwnerGroups() as Record<string, unknown>[]).map((g): OwnerTransferGroup => ({
+      const groups = (!isOwnerRole ? [] : await db.fetchOwnerGroups() as Record<string, unknown>[]).map((g): OwnerTransferGroup => ({
         id: g.id as string, kind: g.kind as "draw" | "contribution",
         classification: g.classification as "drawings" | "capital_introduced",
         actorId: g.actor_id as string,
@@ -105,14 +124,12 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
         reversalOfGroupId: (g.reversal_of_group_id as string | null) ?? null,
         idempotencyKey: g.idempotency_key as string, createdAt: g.created_at as string,
       }));
-      // Preserve the real role (Decision 04): only an actual owner gets the
-      // owner views; admin/manager/cashier are staff here.
-      const safeRole: Role = (["owner", "admin", "manager", "cashier"] as const)
-        .includes(biz.role as Role) ? biz.role as Role : "cashier";
       setRemote({ ledger, groups, role: safeRole, businessName: biz.name || "Business" });
     } catch (e) { setError(e instanceof Error ? e.message : "Failed to load Orbis One data"); }
   };
-  useEffect(() => { void reload(); }, []);
+  useEffect(() => { setRemote(null); loadedScopeRef.current = null; void reload(); },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [user.id]);
 
   const run = async (fn: () => Promise<void> | void, ok?: string) => {
     setError(""); setNotice("");
@@ -140,6 +157,7 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
   const perFlows = consolidated.personal;
   const extIn = consolidated.incomePaise;
   const extOut = consolidated.expensePaise;
+  const scopeKey = `${bizWs}:${isOwner ? perWs : "-"}:${state.role}:${user.id}`;
   const views = isOwner ? VIEWS : VIEWS.filter((v) => ["business", "settings"].includes(v.id));
   const effectiveView = views.some((v) => v.id === view) ? view : "business";
 
@@ -164,16 +182,22 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
         </div>
       </div>
       <div className="no-print -mx-1 mb-3 flex flex-wrap items-center gap-1.5 px-1 pb-1 text-xs sm:mb-4 sm:gap-2 sm:text-sm" aria-label="Workspace and acting role">
-        <span className="chip shrink-0" style={{ borderTop: "3px solid #9A5B13" }}>{state.businessName}</span>
-        <span aria-hidden="true" className="font-display text-base">+</span>
-        <span className="chip shrink-0" style={{ borderTop: "3px solid #0B7A55" }}>Personal</span>
+        <span className="chip min-w-0 max-w-full break-words" title={state.businessName} style={{ borderTop: "3px solid #9A5B13" }}>{state.businessName}</span>
+        {isOwner && <>
+          <span aria-hidden="true" className="font-display text-base">+</span>
+          <span className="chip shrink-0" style={{ borderTop: "3px solid #0B7A55" }}>Personal</span>
+        </>}
         <span className="shrink-0 font-semibold">Acting role:</span>
         {(["owner", "cashier"] as const).map((r) => (
-          <button key={r} disabled={SUPABASE_MODE} onClick={() => apply({ ...state, role: r })}
+          <button key={r} disabled={SUPABASE_MODE} aria-pressed={state.role === r} onClick={() => {
+            setError(""); setNotice("");
+            if (r === "cashier" && !["business", "settings"].includes(view)) setView("business");
+            apply({ ...state, role: r });
+          }}
             className={`chip shrink-0 capitalize ${state.role === r ? "" : "bg-slate-200 dark:bg-slate-800"}`}
             style={state.role === r ? { background: "var(--accent)", color: "var(--accent-ink)" } : undefined}>{r}</button>
         ))}
-        {!isOwner && <span className="shrink-0 text-xs font-medium text-red-600">Staff view: personal data, owner transfers and consolidated totals are hidden.</span>}
+        {!isOwner && <span className="min-w-0 basis-full break-words text-xs font-medium leading-snug text-red-600 sm:basis-auto">Staff view: personal data, owner transfers, consolidated totals, balances and P&amp;L are hidden.</span>}
         {isOwner && <span className="hidden text-xs text-slate-500 sm:inline">Owner view: personal data visible to you only.</span>}
       </div>
 
@@ -217,32 +241,32 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
             { label: "Personal out", value: -perFlows.expensePaise, display: formatINR(perFlows.expensePaise) },
           ]} />
           </div><p className="mt-2 text-xs text-slate-500">Consolidated view is an analytical convenience, not a statutory statement. An owner draw moves cash between workspaces; it is neither business expense nor personal income (sole-proprietor drawings).</p></Card>
-          <ManagementPnlCard state={state} bizWs={bizWs} month={month} />
+          <ManagementPnlCard key={scopeKey} state={state} bizWs={bizWs} month={month} />
         </div>
       )}
       {effectiveView === "personal" && isOwner && (
-        <WorkspaceSummary state={state} ws={perWs} month={month} title="Personal workspace" tone="#0B7A55"
+        <WorkspaceSummary key={scopeKey} state={state} ws={perWs} month={month} title="Personal workspace" tone="#0B7A55"
           note="Full personal module lives in Orbis Money; One shows the summary and transfers." />
       )}
       {effectiveView === "business" && (
-        <WorkspaceSummary state={state} ws={bizWs} month={month} title={`${state.businessName} (business)`} tone="#9A5B13"
+        <WorkspaceSummary key={scopeKey} state={state} ws={bizWs} month={month} title={`${state.businessName} (business)`} tone="#9A5B13"
           note="Billing/checkout lives in Orbis POS (deep-link model); One shows business summary, reports and owner transfers." hideFlows={!isOwner} />
       )}
       {effectiveView === "transfers" && isOwner && (
-        <Transfers state={state} bizWs={bizWs} perWs={perWs} user={user} apply={apply} run={run} />
+        <Transfers key={scopeKey} state={state} bizWs={bizWs} perWs={perWs} user={user} apply={apply} run={run} />
       )}
       {effectiveView === "history" && isOwner && (
-        <History state={state} bizWs={bizWs} perWs={perWs} />
+        <History key={scopeKey} state={state} bizWs={bizWs} perWs={perWs} />
       )}
       {effectiveView === "reconcile" && isOwner && (
-        <Reconcile state={state} bizWs={bizWs} perWs={perWs} month={month} />
+        <Reconcile key={scopeKey} state={state} bizWs={bizWs} perWs={perWs} month={month} />
       )}
       {effectiveView === "settings" && (
         <Card>
           <h2 className="section-head mb-2 font-semibold">Separation & privacy controls</h2>
           <p className="text-sm text-slate-500">
-            One account, two workspaces, strict separation. Staff (cashier) can never see personal balances,
-            owner draws, consolidated aggregates or personal exports — enforced by RLS in Supabase mode
+            One account, two workspaces, strict separation. Staff (admin/manager/cashier) can never see personal balances,
+            business balances, management P&amp;L, owner draws, consolidated aggregates or personal exports — enforced by RLS in Supabase mode
             (owner_transfer_groups requires membership in both workspaces) and by role-gated views here.
             Classification scope: sole proprietor only (drawings / capital introduced). Partnership/company
             treatment, owner loans with interest, salary and distributions are out of scope until separately reviewed.
@@ -261,13 +285,13 @@ function ManagementPnlCard({ state, bizWs, month }: { state: OneAppState; bizWs:
   const fromDate = `${month}-01`;
   const toDate = `${month}-31`;
   useEffect(() => {
-    if (!SUPABASE_MODE) return;
+    if (!SUPABASE_MODE || !canViewManagementPnl(state.role)) return;
     let live = true;
     db.rpcManagementPnl(bizWs, fromDate, toDate)
       .then((r) => { if (live) setRemote(r); }).catch(() => { if (live) setRemote(null); });
     return () => { live = false; };
-  }, [bizWs, fromDate, toDate]);
-  if (state.role !== "owner" && state.role !== "admin") return null;
+  }, [bizWs, fromDate, toDate, state.role]);
+  if (!canViewManagementPnl(state.role)) return null;
   const emptyPos: PosState = { profile: { workspaceId: bizWs, name: state.businessName, address: "",
       phone: "", email: "", taxId: "", currency: "INR", timezone: "Asia/Kolkata",
       receiptFooter: "", invoicePrefix: "INV-", defaultTaxBps: 0 },
@@ -304,7 +328,7 @@ function ManagementPnlCard({ state, bizWs, month }: { state: OneAppState; bizWs:
   return (
     <Card>
       <h2 className="section-head mb-2 font-semibold">Management P&amp;L ({month})</h2>
-      <p className="mb-3 text-xs text-slate-500">Owner/admin only. Supplier payments settle
+      <p className="mb-3 text-xs text-slate-500">Owner only (Directive 014C; profitability and supplier ageing remain manager+ in POS). Supplier payments settle
         liabilities (cash flow, not expense); owner flows are not revenue/opex. Incomplete
         cost coverage propagates — fully-costed profit only. Not statutory/GST.</p>
       {SUPABASE_MODE && !remote
@@ -324,7 +348,10 @@ function WorkspaceSummary({ state, ws, month, title, note, hideFlows, tone }: {
   const flows = monthlyFlows(state.ledger, ws, month);
   const accounts = state.ledger.accounts.filter((a) => a.workspaceId === ws);
   // Decision 04: staff (admin/manager/cashier) never see owner-draw rows.
-  const recent = state.ledger.transactions.filter((t) => t.workspaceId === ws)
+  // Directive 014C: cashiers do not see recent business activity at all;
+  // manager/admin see descriptions/dates without amounts or balances.
+  const recent = state.role === "cashier" ? [] : state.ledger.transactions
+    .filter((t) => t.workspaceId === ws)
     .filter((t) => !hideFlows || !t.type.startsWith("owner_"))
     .sort((a, b) => b.occurredOn.localeCompare(a.occurredOn)).slice(0, 8);
   const isPersonal = tone === "#0B7A55";
@@ -336,8 +363,8 @@ function WorkspaceSummary({ state, ws, month, title, note, hideFlows, tone }: {
         <span className="muted font-medium normal-case tracking-normal">{isPersonal ? "Owner-only in One" : "Café operations workspace"}</span>
       </p>
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        {!hideFlows && <Stat label="Cash (assets)" value={formatINR(totalBalance(state.ledger, ws))} />}
-        {!hideFlows && <Stat label="Net position" value={formatINR(netWorth(state.ledger, ws))} />}
+        {!hideFlows && canViewBusinessBalances(state.role) && <Stat label="Cash (assets)" value={formatINR(totalBalance(state.ledger, ws))} />}
+        {!hideFlows && canViewBusinessBalances(state.role) && <Stat label="Net position" value={formatINR(netWorth(state.ledger, ws))} />}
         {!hideFlows && <Stat label={`External in ${month}`} value={formatINR(flows.incomePaise)} tone="pos" />}
         {!hideFlows && <Stat label={`External out ${month}`} value={formatINR(flows.expensePaise)} tone="neg" />}
       </div>
@@ -345,18 +372,20 @@ function WorkspaceSummary({ state, ws, month, title, note, hideFlows, tone }: {
         <h2 className="mb-2 font-semibold" style={{ borderLeft: `3px solid ${tone}`, paddingLeft: 8 }}>{title} — accounts</h2>
         <ul className="text-sm">{accounts.map((a) => (
           <li key={a.id} className="ledger-row flex justify-between gap-3 px-1 py-1.5"><span>{a.name} ({a.type})</span>
-            {!hideFlows && <span className="font-display text-lg font-semibold tabular-nums">{formatINR(accountBalance(state.ledger, a.id))}</span>}</li>))}</ul>
+            {!hideFlows && canViewBusinessBalances(state.role)
+              ? <span className="font-display text-lg font-semibold tabular-nums">{formatINR(accountBalance(state.ledger, a.id))}</span>
+              : <span className="text-xs text-slate-500">balance owner-only</span>}</li>))}</ul>
         <p className="mt-2 text-xs text-slate-500">{note}</p>
       </Card>
       <Card>
         <h2 className="section-head mb-2 font-semibold">Recent activity</h2>
-        {recent.length === 0 ? <EmptyState title="No transactions yet" /> : (
+        {recent.length === 0 ? <EmptyState title={state.role === "cashier" ? "Recent activity is a manager/owner surface" : "No transactions yet"} /> : (
           <ul className="divide-y divide-slate-100 dark:divide-slate-800">
             {recent.map((t) => (
               <li key={t.id} className="ledger-row flex justify-between gap-3 px-1 py-2 text-sm">
                 <span><span className="mr-2"><StatusStamp status={t.type} /></span>{t.description}
                   <span className="block text-xs text-slate-500">{t.occurredOn}</span></span>
-                <span className="text-right font-semibold tabular-nums">{state.ledger.entries.filter((e) => e.transactionId === t.id).map((e) => formatINR(e.amountPaise, { sign: true })).join(" · ")}</span>
+                {!hideFlows && <span className="text-right font-semibold tabular-nums">{state.ledger.entries.filter((e) => e.transactionId === t.id).map((e) => formatINR(e.amountPaise, { sign: true })).join(" · ")}</span>}
               </li>))}
           </ul>)}
       </Card>
@@ -465,6 +494,7 @@ function History({ state, bizWs, perWs }: { state: OneAppState; bizWs: string; p
     .sort((a, b) => b.occurredOn.localeCompare(a.occurredOn) || b.createdAt.localeCompare(a.createdAt));
   const accName = (id: string) => state.ledger.accounts.find((a) => a.id === id)?.name ?? "Account";
   const exportCsv = () => {
+    if (state.role !== "owner" || !canExportCsv(state.role)) return;
     // One row per ledger entry: summing entries per transaction would
     // export internal transfers / loan proceeds as 0 and an EMI payment
     // as interest-only, hiding the actual account movements.
@@ -501,11 +531,11 @@ function History({ state, bizWs, perWs }: { state: OneAppState; bizWs: string; p
                 <span className="mr-2"><StatusStamp status={typeLabel} /></span>{t.description}
                 {isOwnerFlow && <span className="ml-2 text-[11px] font-bold uppercase tracking-wider" style={{ color: "var(--accent)" }}>owner transfer · eliminated</span>}
                 <span className="block text-xs text-slate-500">{t.occurredOn}{t.status === "reversed" ? " · reversed" : ""}</span></span>
-              <span className="shrink-0 text-right font-semibold tabular-nums">{state.ledger.entries.filter((e) => e.transactionId === t.id)
+              <span className="min-w-0 max-w-[55%] break-words text-right font-semibold tabular-nums">{state.ledger.entries.filter((e) => e.transactionId === t.id)
                 .map((e) => <span key={e.id} className="block" style={{ color: e.amountPaise < 0 ? "var(--neg)" : "var(--pos)" }}>{accName(e.accountId)} {formatINR(e.amountPaise, { sign: true })}</span>)}</span>
             </li>); })}
         </ul>)}
-      <p className="mt-2 text-xs text-slate-500">Export contains only workspaces you may access. Staff exports contain zero personal rows.</p>
+      <p className="mt-2 text-xs text-slate-500">Owner-only export of the workspaces you may access. Staff have no CSV export in Orbis One.</p>
     </Card>
   );
 }
@@ -527,7 +557,7 @@ function Reconcile({ state, bizWs, perWs, month }: { state: OneAppState; bizWs: 
       <Card>
         <h2 className="section-head mb-2 font-semibold">Reconciliation (all-time)</h2>
         <p className="mb-3 text-sm text-slate-500">Identity per workspace: opening + external receipts − external outflows ± owner transfers − unlinked-debt outstanding = closing net position. Consolidated, the owner-transfer term cancels to zero — that cancellation is the elimination check.</p>
-        <p className="muted mb-1 text-xs sm:hidden">Scroll sideways — all columns preserved; workspace column stays pinned.</p><div className="recon-scroll overflow-x-auto" tabIndex={0} aria-label="Reconciliation table, scrollable"><table className="recon-table w-full text-sm">
+        <p className="muted mb-1 text-xs sm:hidden">Scroll sideways — all columns preserved; workspace column stays pinned.</p><div className="recon-scroll table-scroll overflow-x-auto" tabIndex={0} aria-label="Reconciliation table, scrollable"><table className="recon-table w-full text-sm">
           <thead><tr className="text-left text-slate-500"><th className="py-1">Workspace</th><th>Opening</th><th>External in</th><th>External out</th><th>Owner transfers net</th><th>Unlinked debt</th><th>Closing net position</th><th>Balanced</th></tr></thead>
           <tbody>{rows.map(({ label, r }) => (
             <tr key={label} className="border-t border-slate-100 dark:border-slate-800">

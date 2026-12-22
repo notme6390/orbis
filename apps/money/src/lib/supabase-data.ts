@@ -20,7 +20,7 @@ export async function loadPersonalLedger(): Promise<{ workspaceId: string; state
     const w = Array.isArray(m.workspaces) ? m.workspaces[0] : m.workspaces;
     return w?.type === "personal";
   }) as { workspace_id: string; workspaces: { id: string; type: string; name: string; timezone: string | null; archived_at: string | null } | { id: string; type: string; name: string; timezone: string | null; archived_at: string | null }[] } | undefined;
-  if (!personal) throw new Error("No personal workspace found — signup trigger should create one");
+  if (!personal) throw new Error("Access revoked or no workspace: this account has no personal workspace. No new workspace has been created for you; contact support/the workspace owner if access was removed.");
   const workspaceId = personal.workspace_id;
   const [accounts, categories, transactions, entries, budgets, goals, contributions, recurring, debts] = await Promise.all([
     sb.from("financial_accounts").select("*").eq("workspace_id", workspaceId),

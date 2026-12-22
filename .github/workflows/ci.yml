@@ -76,6 +76,11 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # Serialize auth provisioning across push+PR runs: simultaneous
+    # fictional signups against the shared test project rate-limit.
+    concurrency:
+      group: orbis-e2e-auth-provisioning
+      cancel-in-progress: false
     permissions:
       contents: read
     steps:

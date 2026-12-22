@@ -16,8 +16,9 @@
  *          E2E_REGISTER_EMAIL, E2E_REGISTER_PASSWORD, E2E_WRONG_PASSWORD
  *
  * Requires email confirmation OFF on the test project (fictional users
- * only, as on orbis-dev); otherwise signup returns no session and this
- * fails loudly instead of letting the UI specs fail mysteriously.
+ * only, as on orbis-dev). The password sign-in below is the authoritative
+ * check: if confirmation is ON it fails with email_not_confirmed and this
+ * reports that classification instead of letting UI specs fail mysteriously.
  * Accounts accumulate per run by design (unique per run/attempt); prune
  * the fictional e2e users on the test project periodically.
  */
@@ -70,26 +71,40 @@ const errDetail = ({ status, data }) =>
   `HTTP ${status} ${data.error_code || data.code || ""} ${String(data.msg || data.message || "").slice(0, 160)}`.trim();
 
 const signup = await authPost("signup", { email: creds.E2E_EMAIL, password: creds.E2E_PASSWORD });
-if (signup.status >= 400 || !signup.data.user) {
+// GoTrue REST shapes: with confirmation OFF, signup returns a session
+// object with TOP-LEVEL access_token/refresh_token and a nested user;
+// with confirmation ON it returns the user object alone. (The nested
+// session.access_token shape is the supabase-js client wrapper, not REST.)
+const signupUser = signup.data.user ?? (signup.data.id ? signup.data : null);
+if (signup.status >= 400 || !signupUser) {
   console.error(`Fictional signup failed: ${errDetail(signup)}`);
   process.exit(1);
 }
-if (!signup.data.session?.access_token) {
-  console.error(
-    "Signup returned no session — email confirmation appears to be ON for this " +
-      "project. The auth-e2e job needs a non-production project with confirmation " +
-      "off for fictional users (see docs/audit/ORB_008_013_AUTH_E2E.md).",
-  );
-  process.exit(1);
-}
-console.log(`::add-mask::${signup.data.session.access_token}`);
+// Mask any signup session tokens (top-level REST or nested), but do NOT
+// exit when signup carries no session: the password sign-in verification
+// below is authoritative and fails genuinely (email_not_confirmed) if
+// confirmation is ON for this project.
+const signupAccessToken = signup.data.access_token ?? signup.data.session?.access_token;
+const signupRefreshToken = signup.data.refresh_token ?? signup.data.session?.refresh_token;
+if (signupAccessToken) console.log(`::add-mask::${signupAccessToken}`);
+if (signupRefreshToken) console.log(`::add-mask::${signupRefreshToken}`);
 
 const login = await authPost("token?grant_type=password", {
   email: creds.E2E_EMAIL,
   password: creds.E2E_PASSWORD,
 });
 if (login.status >= 400 || !login.data.access_token) {
-  console.error(`Fictional sign-in verification failed: ${errDetail(login)}`);
+  const code = login.data.error_code || login.data.code || "";
+  if (code === "email_not_confirmed") {
+    console.error(
+      `Fictional sign-in verification failed [email_not_confirmed]: ${errDetail(login)} — ` +
+        "email confirmation appears to be ON for this project. The auth-e2e job needs a " +
+        "non-production project with confirmation off for fictional users " +
+        "(see docs/audit/ORB_008_013_AUTH_E2E.md).",
+    );
+  } else {
+    console.error(`Fictional sign-in verification failed: ${errDetail(login)}`);
+  }
   process.exit(1);
 }
 console.log(`::add-mask::${login.data.access_token}`);

@@ -96,3 +96,17 @@ summary{min-height:44px;display:flex;align-items:center}
 .skip-link:focus{top:8px}
 main:focus{outline:none}
 @media(forced-colors:active){.panel,.btn,.btn-ghost,.chip{border:1px solid ButtonText}:focus-visible{outline:3px solid Highlight}}
+
+/* 015B responsive/a11y: long names & large INR wrap instead of clipping
+   (ORB-086/087 residual), wrapped tables keep table layout (ORB-093),
+   checkbox/radio are not full-width text inputs, 44px inline actions. */
+h1,h2,h3,.section-head,.section-title,.chip{overflow-wrap:anywhere}
+.panel p.tnum,.hero-panel p{white-space:normal;overflow-wrap:anywhere}
+input[type="checkbox"],input[type="radio"]{width:20px;height:20px;min-height:20px;padding:0;flex:none;accent-color:var(--accent)}
+label:has(>input[type="checkbox"]),label:has(>input[type="radio"]){min-height:44px}
+button.underline{min-width:44px;padding-inline:8px}
+.table-scroll{max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch}
+.table-scroll>table{display:table}
+.products-table th:first-child,.products-table td:first-child{position:sticky;left:0;background:var(--surface);z-index:1;box-shadow:1px 0 0 var(--border)}
+[id]{scroll-margin-top:120px}
+@media(forced-colors:active){.hero-panel,.product-tile,.section-nav a,.table-scroll{border:1px solid ButtonText}}

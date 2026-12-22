@@ -60,8 +60,8 @@ test.describe("Orbis Money core", () => {
   test("@smoke dashboard shows fictional seed, demo labelling, no page errors", async ({ page }) => {
     const errors = trackPageErrors(page);
     await page.goto("/");
-    await expect(page).toHaveTitle("Orbis Money — ORBIS");
-    await expect(page.getByText("Demo mode", { exact: true })).toBeVisible();
+    await expect(page).toHaveTitle("Orbis Money — Intelligent Personal Finance | ORBIS");
+    await expect(page.getByRole("note", { name: "Demo mode notice" })).toBeVisible();
     await expect(page.getByText(/fictional seed data/)).toBeVisible();
     await expect(page.getByText("Total balance (assets)")).toBeVisible();
     await expect(page.getByText("Net worth", { exact: true })).toBeVisible();

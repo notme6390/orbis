@@ -145,9 +145,15 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
           <div role="alert" className="rounded-[4px] border border-red-500/40 bg-red-500/10 p-4">
             <p className="text-sm font-semibold">Could not load your workspace.</p>
             <p className="mt-1 text-sm">{error}</p>
-            <button type="button" className="btn mt-3" onClick={() => { setError(""); void reload(); }}>Retry</button>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <button type="button" className="btn" onClick={() => { setError(""); void reload(); }}>Retry</button>
+              <button type="button" className="btn-ghost" onClick={() => void signOut()}>Sign out</button>
+            </div>
           </div>
-        ) : <Skeleton label="Loading Orbis One" rows={4} />}
+        ) : (<>
+          <Skeleton label="Loading Orbis One" rows={4} />
+          <button type="button" className="btn-ghost mt-4" onClick={() => void signOut()}>Sign out</button>
+        </>)}
       </main>);
   const isOwner = state.role === "owner";
   const bizCash = totalBalance(state.ledger, bizWs);

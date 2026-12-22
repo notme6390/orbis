@@ -354,6 +354,9 @@ export function AuthGate(props: { appName: string; children: (user: { id: string
     <main className="flex min-h-screen flex-col items-center justify-center px-4" style={{ background: "var(--navy)" }} role="status" aria-label="Checking session">
       <OrbitLogo size={44} /><p className="mt-3 text-sm text-slate-300">Checking session…</p>
       <div className="skeleton mt-4 h-2 w-40" aria-hidden="true" />
+      {/* Escape hatch: if session verification hangs (network), the user
+          can still clear the stored session instead of being trapped. */}
+      <button type="button" className="btn-ghost mt-5 !border-slate-600 !text-slate-200" onClick={() => void signOut()}>Sign out</button>
     </main>);
 
   const submit = async (e: React.FormEvent) => {

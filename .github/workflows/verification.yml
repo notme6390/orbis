@@ -1,20 +1,51 @@
-name: Browser verification (010.31)
+name: Browser verification (010.31 / 016 Phase C)
 
-# ORB-066: manually triggered only — no push/PR trigger, no loops.
 # Production builds in demo mode (fictional seed, Supabase env blanked),
 # Playwright Chromium screenshots/axe/touch + Lighthouse. Evidence is
 # uploaded as a short-retention artifact; nothing is committed back and
 # no Vercel deployment is triggered. See docs/audit/DIRECTIVE_010_31_BROWSER_VERIFICATION.md.
+#
+# Directive 016 Phase C: trigger widened from the retired
+# feature/010-performance-final-polish branch to pull requests, pushes to
+# main, and manual dispatch, so browser verification is a practical CI
+# gate. No secrets, no connected database, no pull_request_target:
+# fork PRs run the same fictional-demo checks with a read-only token.
+#
+# Covered by e2e/scripts/verification.mjs + the Lighthouse step below:
+# local production builds of all three apps; desktop/mobile screenshots
+# (360/390/834/1024x768/1440, light+dark); axe-core scans (critical/
+# serious fail the job); page-level horizontal overflow + clipped
+# controls; touch emulation; PWA manifest + service-worker lifecycle +
+# offline shell; auth-gate capture (desktop+mobile, before demo entry);
+# demo sign-out/back behaviour; Lighthouse performance/accessibility/
+# best-practices (3 runs per app, missing JSON fails the job).
+#
+# Deferred — NOT covered by existing tooling, not faked here:
+# - Keyboard-only traversal / focus order / focus visibility: the script
+#   only presses Enter on the demo-entry button. Needs a dedicated
+#   keyboard walk in verification.mjs (e2e/scripts/**, outside the
+#   workflow-only scope of Phase C).
+# - Auth loading state: the auth gate is screenshotted, but the
+#   session-loading skeleton/transition is not captured; capturing it
+#   reliably needs a script change (route delay + timed capture).
+# - Expired-session / network-recovery: recorded BLOCKED by the script;
+#   belongs to the e2e-auth job in ci.yml with fictional identities.
+# - Physical-device PWA install: manual release gate (script: DEFERRED).
+# - Lighthouse is fetched via `npx --yes lighthouse@12` (major-pinned
+#   only, not in package-lock.json). Pinning it exactly means adding a
+#   devDependency — a package.json change outside Phase C workflow
+#   scope; noted for a follow-up, not silently added here.
 on:
+  workflow_dispatch:
+  pull_request:
   push:
-    branches: [feature/010-performance-final-polish]
-    paths: [".github/workflows/verification.yml", "e2e/scripts/**"]
+    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: browser-verification
+  group: browser-verification-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -91,5 +122,5 @@ jobs:
         with:
           name: browser-verification-${{ github.sha }}
           path: verification-artifacts/
-          retention-days: 14
+          retention-days: 7
           if-no-files-found: warn

@@ -1,6 +1,6 @@
 "use client";
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { OrbitLogo, logError, nextFocusIndex, sessionFailureMessage } from "@orbis/ui";
+import { OrbitLogo, logError, nextFocusIndex, sessionFailureMessage, createAuthGateController } from "@orbis/ui";
 import { supabaseBrowserClient, isSupabaseConfigured } from "@orbis/db";
 import { Moon, Sun, LogOut, WifiOff } from "lucide-react";
 
@@ -132,6 +132,7 @@ export function Shell(props: {
 }) {
   const [dark, setDark] = useState(false);
   const [online, setOnline] = useState(true);
+  const [updateReady, setUpdateReady] = useState(false);
   const [palette, setPalette] = useState(false); const [paletteQ, setPaletteQ] = useState("");
   const [moreOpen, setMoreOpen] = useState(false);
   const paletteRef = useRef<HTMLDivElement>(null);
@@ -165,7 +166,20 @@ export function Shell(props: {
     setDark(isDark); document.documentElement.classList.toggle("dark", isDark);
     const on = () => setOnline(navigator.onLine);
     on(); window.addEventListener("online", on); window.addEventListener("offline", on);
-    if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => undefined);
+    if ("serviceWorker" in navigator) {
+      // Directive 015.1: non-disruptive update notice. Never force a
+      // refresh (active sale / unsaved operation); user applies it.
+      navigator.serviceWorker.register("/sw.js").then((reg) => {
+        reg.addEventListener("updatefound", () => {
+          const worker = reg.installing;
+          worker?.addEventListener("statechange", () => {
+            if (worker.state === "installed" && navigator.serviceWorker.controller) {
+              setUpdateReady(true);
+            }
+          });
+        });
+      }).catch(() => undefined);
+    }
     return () => { window.removeEventListener("online", on); window.removeEventListener("offline", on); };
   }, []);
   const toggleDark = () => {
@@ -178,10 +192,10 @@ export function Shell(props: {
   const controls = (darkBg: boolean) => (
     <>
       <button className={`btn-ghost hidden min-h-[44px] px-2 py-1 text-xs sm:inline-flex ${darkBg ? "!border-slate-600 !text-slate-200" : ""}`} onClick={openPalette} aria-label="⌘K Open navigation palette">⌘K</button>
-      <span className={`chip shrink-0 whitespace-nowrap ${SUPABASE_MODE ? "bg-blue-600 text-white" : "bg-amber-500 text-slate-900"}`}>
+      <span className={`chip shrink-0 whitespace-nowrap max-sm:hidden ${SUPABASE_MODE ? "bg-blue-600 text-white" : "bg-amber-500 text-slate-900"}`}>
         {SUPABASE_MODE ? "Supabase mode" : "Demo mode"}
       </span>
-      <button className={`inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[4px] p-2 ${darkBg ? "text-white hover:bg-slate-800" : "hover:bg-[var(--surface-2)]"}`} style={darkBg ? undefined : { color: "var(--text)" }} onClick={toggleDark} aria-label="Toggle dark mode">
+      <button className={`inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[4px] p-2 ${darkBg ? "text-white hover:bg-slate-800" : "hover:bg-[var(--surface-2)]"}`} style={darkBg ? undefined : { color: "var(--text)" }} onClick={toggleDark} aria-pressed={dark} aria-label="Toggle dark mode">
         {dark ? <Sun size={18} /> : <Moon size={18} />}
       </button>
       {props.onSignOut && (
@@ -194,12 +208,12 @@ export function Shell(props: {
     const primary = i < 4;
     return (
       <button key={v.id} type="button" onClick={() => go(v.id)} aria-current={active ? "page" : undefined}
-        className={`${sidebar && !primary && !moreOpen ? "max-lg:hidden " : ""}flex min-h-[48px] items-center justify-center gap-1 px-2 py-2 text-[11px] font-semibold lg:min-h-[44px] lg:justify-start lg:gap-3 lg:px-3 lg:text-sm ${sidebar ? "flex-col lg:flex-row" : "whitespace-nowrap"}`}
+        className={`${sidebar && !primary && !moreOpen ? "max-lg:hidden " : ""}flex min-h-[48px] min-w-0 items-center justify-center gap-1 px-1 py-2 text-[11px] font-semibold lg:min-h-[44px] lg:justify-start lg:gap-3 lg:px-3 lg:text-sm ${sidebar ? "flex-col lg:flex-row" : "whitespace-nowrap"}`}
         style={active
           ? { background: "rgba(255,255,255,.12)", color: "#fff", boxShadow: "inset 3px 0 0 var(--accent)" }
           : { color: "#CBD5E1" }}>
         {props.icons?.[v.id] ? <span aria-hidden="true" className="inline-flex shrink-0">{props.icons[v.id]}</span> : null}
-        <span>{v.label}</span>
+        <span className="max-w-full break-words text-center leading-tight lg:text-left">{v.label}</span>
       </button>
     );
   });
@@ -241,9 +255,9 @@ export function Shell(props: {
         <section aria-label="Environment and workspace status">
         <TestEnvironmentBanner />
         {sidebar && (
-          <div className="no-print sticky top-[42px] z-20 flex items-center justify-between border-b px-4 py-0 sm:px-6 lg:top-0 lg:py-1"
+          <div className="no-print sticky top-[42px] z-20 flex flex-wrap items-center justify-between gap-x-2 border-b px-4 py-0 sm:px-6 lg:top-0 lg:py-1"
             style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
-            <p className="eyebrow min-w-0 truncate">{currentLabel}</p>
+            <p className="eyebrow min-w-0 flex-1 break-words leading-snug">{currentLabel}</p>
             <div className="flex shrink-0 items-center gap-2" style={{ color: "var(--text)" }}>{controls(false)}</div>
           </div>
         )}
@@ -263,6 +277,13 @@ export function Shell(props: {
             </div>
           </div>
         )}
+        {updateReady && (
+          <div className="no-print flex flex-wrap items-center justify-center gap-2 bg-blue-50 px-3 py-1.5 text-center text-[11px] leading-snug text-blue-900 dark:bg-blue-950 dark:text-blue-100 sm:text-xs" role="status">
+            <span>An ORBIS update is ready. Finish any active sale or unsaved entry first — it will not refresh automatically.</span>
+            <button type="button" className="btn-ghost !min-h-[44px]" onClick={() => window.location.reload()}>Apply update</button>
+            <button type="button" className="btn-ghost !min-h-[44px]" onClick={() => setUpdateReady(false)}>Later</button>
+          </div>
+        )}
         {!online && (
           <div className="no-print flex items-center justify-center gap-2 bg-amber-100 px-3 py-1.5 text-center text-[11px] leading-snug text-amber-900 sm:text-xs" role="status">
             <WifiOff size={16} /> You are offline. The app shell is available; new entries need a connection in Supabase mode. Demo data stays in this browser.
@@ -274,7 +295,7 @@ export function Shell(props: {
           </aside>
         )}
         </section>
-        <main id="main-content" ref={mainRef} tabIndex={-1} className={`mx-auto px-4 pb-[calc(5.5rem+env(safe-area-inset-bottom))] pt-4 sm:px-6 lg:py-5 lg:pb-10 ${sidebar ? "max-w-[1240px]" : "max-w-6xl sm:pb-8"}`}>{props.children}</main>
+        <main id="main-content" ref={mainRef} tabIndex={-1} className={`mx-auto px-4 pb-[calc(7.5rem+env(safe-area-inset-bottom))] pt-4 sm:px-6 lg:py-5 lg:pb-10 ${sidebar ? "max-w-[1240px]" : "max-w-6xl sm:pb-8"}`}>{props.children}</main>
         <footer className={`no-print mx-auto px-4 pb-24 text-center text-xs text-slate-500 lg:pb-8 ${sidebar ? "max-w-[1240px]" : "max-w-6xl"}`}>
           ORBIS — Your Financial Universe. Recording a payment or transfer does not move bank funds. Balances are user-recorded, not live bank balances.
         </footer>
@@ -302,15 +323,30 @@ export function AuthGate(props: { appName: string; children: (user: { id: string
       if (saved) setUser(JSON.parse(saved));
       return;
     }
-    const sb = supabaseBrowserClient(); if (!sb) return;
-    sb.auth.getUser().then(({ data, error }) => {
-      if (data.user) setUser({ id: data.user.id, email: data.user.email ?? "" });
-      else { const m = sessionFailureMessage(error?.name); if (m) setMsg(m); }
-    }).catch(() => setMsg("Session could not be verified — check your connection and sign in again.")).finally(() => setChecking(false));
-    const { data: sub } = sb.auth.onAuthStateChange((_e, session) => {
-      setUser(session?.user ? { id: session.user.id, email: session.user.email ?? "" } : null); setChecking(false);
+    const sb = supabaseBrowserClient();
+    if (!sb) { setChecking(false); return; }
+    // ORB-120 (POS ORB-088/111 model, all three apps): INITIAL_SESSION
+    // replays the locally stored session without server validation, so
+    // it must not mount protected content before getUser() verifies the
+    // token. The shared controller also discards a delayed validation
+    // result if a sign-out or account change landed meanwhile, so a
+    // stale async result cannot restore the previous account.
+    const gate = createAuthGateController((update) => {
+      setUser(update.user); setChecking(update.checking);
+      if (update.message !== undefined) setMsg(update.message);
     });
-    return () => sub.subscription.unsubscribe();
+    const validation = gate.beginValidation();
+    const { data: sub } = sb.auth.onAuthStateChange((event, session) => {
+      gate.authEvent(event, session?.user ? { id: session.user.id, email: session.user.email ?? "" } : null);
+    });
+    sb.auth.getUser()
+      .then(({ data, error }) => gate.validationResolved(
+        validation,
+        data.user ? { id: data.user.id, email: data.user.email ?? "" } : null,
+        sessionFailureMessage(error?.name),
+      ))
+      .catch(() => gate.validationFailed(validation));
+    return () => { gate.dispose(); sub.subscription.unsubscribe(); };
   }, []);
 
   if (user) return <>{props.children(user)}</>;

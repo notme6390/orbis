@@ -1,13 +1,15 @@
 // Local Directive 006 SQL verification (no Supabase needed).
-// Requires @electric-sql/pglite installed somewhere resolvable, e.g.:
-//   mkdir /tmp/pgtest && cd /tmp/pgtest && npm i @electric-sql/pglite
-//   cp supabase/tests/partial-refunds-local.mjs /tmp/pgtest/run.mjs && node /tmp/pgtest/run.mjs
+// Requires @electric-sql/pglite devDependency (npm install).
+// Run from repo root: node supabase/tests/partial-refunds-local.mjs
+// Requires @electric-sql/pglite devDependency (npm install).
 // Applies ALL migrations in order to embedded Postgres with an auth stub,
 // then exercises Tests A/B/D/E, cashier/outsider denial, RLS, immutability,
 // no-restock default and the full-refund wrapper. Fictional data only.
 import { PGlite } from "@electric-sql/pglite";
 import { pgcrypto } from "@electric-sql/pglite/contrib/pgcrypto";
 import fs from "fs";
+import path from "path";
+import { fileURLToPath } from "url";
 const db = new PGlite({ extensions: { pgcrypto } });
 const stub = `
 create role anon; create role authenticated; create role service_role;
@@ -17,9 +19,9 @@ create or replace function auth.uid() returns uuid language sql stable as
 $$ select nullif(current_setting('test.uid', true), '')::uuid $$;
 `;
 await db.exec(stub);
-const dir = "/home/hatch/workspace/orbis/supabase/migrations";
+const dir = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "migrations");
 for (const f of fs.readdirSync(dir).sort()) {
-  try { await db.exec(fs.readFileSync(`${dir}/${f}`, "utf8")); console.log("OK", f); }
+  try { await db.exec(fs.readFileSync(path.join(dir, f), "utf8")); console.log("OK", f); }
   catch (e) { console.log("FAIL", f, e.message); process.exit(1); }
 }
 // ---- fixture: owner/manager/cashier/outsider, business workspace

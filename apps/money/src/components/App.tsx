@@ -755,7 +755,7 @@ function Reports({ state, ws, month, catName, metrics }: {
       </Card>
       <Card>
         <h2 className="section-title mb-2">Income vs expenses — {year}</h2>
-        <div className="overflow-x-auto"><table className="w-full text-sm">
+        <div className="table-scroll overflow-x-auto" tabIndex={0} role="region" aria-label="Income versus expenses by month, scrollable"><table className="w-full text-sm">
           <thead><tr><th className="py-1">Month</th><th className="num">Income</th><th className="num">Expenses</th><th className="num">Savings</th><th className="num">Rate</th></tr></thead>
           <tbody>{months.map((m) => { const f = monthlyFlows(state, ws, m); const sav = f.incomePaise - f.expensePaise;
             return <tr key={m} className="border-t border-slate-100 dark:border-slate-800">

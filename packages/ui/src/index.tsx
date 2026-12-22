@@ -1,5 +1,7 @@
 import React from "react";
 
+export * from "./auth-gate";
+
 /** ORBIS Observatory tokens (010.1). CSS vars in globals.css are runtime source. */
 export const tokens = {
   midnight: "#0C1A24", emerald: "#0B7A55", snow: "#F7F4EE",

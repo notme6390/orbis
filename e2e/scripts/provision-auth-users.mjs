@@ -65,7 +65,7 @@ if (signup.status >= 400 || !signup.data.user) {
   console.error(`Fictional signup failed: ${errDetail(signup)}`);
   process.exit(1);
 }
-if (!(signup.data.access_token ?? signup.data.session?.access_token)) {
+if (!signup.data.session?.access_token) {
   console.error(
     "Signup returned no session — email confirmation appears to be ON for this " +
       "project. The auth-e2e job needs a non-production project with confirmation " +
@@ -73,7 +73,7 @@ if (!(signup.data.access_token ?? signup.data.session?.access_token)) {
   );
   process.exit(1);
 }
-console.log(`::add-mask::${signup.data.access_token ?? signup.data.session?.access_token}`);
+console.log(`::add-mask::${signup.data.session.access_token}`);
 
 const login = await authPost("token?grant_type=password", {
   email: creds.E2E_EMAIL,
@@ -85,6 +85,35 @@ if (login.status >= 400 || !login.data.access_token) {
 }
 console.log(`::add-mask::${login.data.access_token}`);
 if (login.data.refresh_token) console.log(`::add-mask::${login.data.refresh_token}`);
+
+// Directive 015.1/016: POS/One no longer auto-create a business
+// workspace on session load (removed staff must see access-revoked).
+// Provision the fictional account's business workspace explicitly via
+// the create_workspace RPC with its own session (publishable key only),
+// mirroring the explicit first-run creation a real owner performs.
+const wsRes = await fetch(`${url}/rest/v1/rpc/create_workspace`, {
+  method: "POST",
+  headers: {
+    apikey: key,
+    Authorization: `Bearer ${login.data.access_token}`,
+    "Content-Type": "application/json",
+  },
+  body: JSON.stringify({
+    p_type: "business",
+    p_name: "My Business",
+    p_idempotency_key: `e2e-provision-${runTag}`,
+    p_timezone: "Asia/Kolkata",
+  }),
+});
+const wsData = await wsRes.json().catch(() => ({}));
+if (wsRes.status >= 400 || !wsData) {
+  console.error(
+    `Fictional business workspace provisioning failed: HTTP ${wsRes.status} ` +
+      `${wsData.code || ""} ${String(wsData.message || "").slice(0, 160)}`.trim(),
+  );
+  process.exit(1);
+}
+console.log("Fictional business workspace provisioned explicitly (create_workspace RPC).");
 
 if (!process.env.GITHUB_ENV) {
   console.error("GITHUB_ENV not set — refusing to print generated credentials. Run in CI.");

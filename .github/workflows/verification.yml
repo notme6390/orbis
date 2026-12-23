@@ -111,10 +111,27 @@ jobs:
             for app in "money 3001" "pos 3002" "one 3003"; do
               set -- $app
               curl -sf -m 15 "http://127.0.0.1:$2/" > /dev/null || echo "::warning::$1 server not responding before run $run"
-              npx --yes lighthouse@12 "http://127.0.0.1:$2/" \
-                --only-categories=performance,accessibility,best-practices \
-                --output=json --output-path="verification-artifacts/lighthouse/$1-run$run.json" \
-                --chrome-flags="--headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --no-first-run" --quiet 2>"verification-artifacts/lighthouse/$1-run$run.stderr.log" || { echo "::warning::Lighthouse $1 run $run failed:"; tail -20 "verification-artifacts/lighthouse/$1-run$run.stderr.log"; }
+              # Directive 016.1: NO_FCP persisted for Money/One even after
+              # warm-up + interleaving. Give every run a fresh Chrome
+              # profile dir (no stale service-worker/cache state from a
+              # previous app/run) and retry a NO_FCP runtime error once
+              # with another fresh profile. A retry that still fails is
+              # reported as-is; scores are never fabricated.
+              for attempt in 1 2; do
+                profile="$(mktemp -d)"
+                npx --yes lighthouse@12 "http://127.0.0.1:$2/" \
+                  --only-categories=performance,accessibility,best-practices \
+                  --max-wait-for-load=45000 \
+                  --output=json --output-path="verification-artifacts/lighthouse/$1-run$run.json" \
+                  --chrome-flags="--headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --no-first-run --disable-extensions --user-data-dir=$profile" --quiet 2>"verification-artifacts/lighthouse/$1-run$run.stderr.log" || { echo "::warning::Lighthouse $1 run $run attempt $attempt failed:"; tail -20 "verification-artifacts/lighthouse/$1-run$run.stderr.log"; }
+                rm -rf "$profile"
+                if grep -q '"code": "NO_FCP"' "verification-artifacts/lighthouse/$1-run$run.json" 2>/dev/null && [ "$attempt" = "1" ]; then
+                  echo "::warning::Lighthouse $1 run $run NO_FCP; retrying once with a fresh Chrome profile"
+                  curl -sf -m 15 "http://127.0.0.1:$2/" > /dev/null || true
+                  continue
+                fi
+                break
+              done
             done
           done
           node e2e/scripts/lighthouse-summary.mjs

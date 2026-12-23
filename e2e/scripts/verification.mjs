@@ -109,30 +109,68 @@ async function axeScan(page, app, view, vp, theme) {
   const counts = { critical: 0, serious: 0, moderate: 0, minor: 0 };
   for (const v of result.violations) if (v.impact in counts) counts[v.impact] += 1;
   register.axe.push({ app: app.key, view, viewport: vp.id, theme, counts, ...result });
-  if (counts.critical + counts.serious > 0)
-    register.failures.push(`axe ${app.key}/${view}/${theme}: ${counts.critical} critical, ${counts.serious} serious`);
+  if (counts.critical + counts.serious > 0) {
+    const detail = result.violations.filter((v) => v.impact === "critical" || v.impact === "serious")
+      .map((v) => `${v.id}(${v.impact},${v.nodes} nodes: ${v.nodeDetail.map((n) => `${n.target.join(" ")} [${n.failureSummary.replace(/\s+/g, " ").slice(0, 200)}]`).join(" | ")})`).join("; ");
+    register.failures.push(`axe ${app.key}/${view}/${vp.id}/${theme}: ${counts.critical} critical, ${counts.serious} serious — ${detail}`);
+  }
 }
 
 
 // ORB-121/122/125: no mid-word wrapping, clipped or obscured controls.
 async function visualChecks(page, app, vp, theme) {
   if (vp.width > 412) return;
-  const issues = await page.evaluate(() => {
+  const issues = await page.evaluate((expected) => {
     const out = [];
     const visible = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
       return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden"; };
-    const targets = [...document.querySelectorAll('nav[aria-label="Main"] button, [role="group"][aria-label="Acting role"] button')].filter(visible);
+    const navButtons = [...document.querySelectorAll('nav[aria-label="Main"] button')].filter(visible);
+    const roleButtons = [...document.querySelectorAll('[role="group"][aria-label="Acting role"] button')].filter(visible);
+    // PM Fix5 refinement: never PASS vacuously — the expected controls
+    // must actually be present before labels can be declared unbroken.
+    // Mobile bottom nav shows 4 primary views + More; POS primary view
+    // must also expose both acting-role controls (ORB-121).
+    if (navButtons.length < 5)
+      out.push(`expected >=5 visible nav buttons, found ${navButtons.length}`);
+    if (!navButtons.some((el) => (el.getAttribute("aria-label") || "") === expected.primary))
+      out.push(`expected primary nav button "${expected.primary}" not visible`);
+    if (expected.key === "pos") {
+      for (const role of ["owner", "cashier"])
+        if (!roleButtons.some((el) => (el.textContent || "").trim().toLowerCase() === role))
+          out.push(`expected acting-role button "${role}" not visible`);
+    }
+    const targets = [...navButtons, ...roleButtons];
     for (const el of targets) {
       const name = (el.getAttribute("aria-label") || el.textContent || "").trim();
       const r = el.getBoundingClientRect();
       if (r.left < -1 || r.right > innerWidth + 1) out.push(`${name}: clipped horizontally`);
       if (el.scrollWidth > el.clientWidth + 1) out.push(`${name}: content wider than button (${el.scrollWidth}>${el.clientWidth})`);
       // Single-word visible label wrapping to 2+ lines = mid-word break.
+      // Measure the TEXT range, not the element box: role buttons have no
+      // label span and a 44px min-height touch target, so element height
+      // (44px) vs line-height (~16px) false-positived every role button
+      // (016.1 fix5). Range rects are grouped into visual lines by
+      // vertical overlap (PM Fix5 refinement): multiple fragments on the
+      // SAME line (nested spans, icon+text) are one line; only fragments
+      // on distinct lines count as wrapping.
       const label = [...el.querySelectorAll("span")].filter(visible).pop() || el;
       const words = (label.textContent || "").trim().split(/\s+/).filter(Boolean);
-      const lh = parseFloat(getComputedStyle(label).lineHeight) || 16;
-      if (words.length === 1 && label.getBoundingClientRect().height > lh * 1.6)
-        out.push(`${name}: single word wrapped (${Math.round(label.getBoundingClientRect().height)}px vs line ${lh}px)`);
+      if (words.length === 1) {
+        const range = document.createRange();
+        range.selectNodeContents(label);
+        const rects = [...range.getClientRects()].filter((x) => x.width > 0 && x.height > 0)
+          .sort((a, b) => a.top - b.top || a.left - b.left);
+        const lines = [];
+        for (const rect of rects) {
+          const line = lines.find((l) =>
+            rect.top < l.bottom - Math.min(rect.height, l.bottom - l.top) / 2 &&
+            rect.bottom > l.top + Math.min(rect.height, l.bottom - l.top) / 2);
+          if (line) { line.top = Math.min(line.top, rect.top); line.bottom = Math.max(line.bottom, rect.bottom); }
+          else lines.push({ top: rect.top, bottom: rect.bottom });
+        }
+        if (lines.length > 1)
+          out.push(`${name}: single word wrapped (${lines.length} text lines)`);
+      }
       const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
       if (cy >= 0 && cy <= innerHeight) {
         const hit = document.elementFromPoint(cx, cy);
@@ -141,7 +179,7 @@ async function visualChecks(page, app, vp, theme) {
       if (r.height < 44) out.push(`${name}: touch target ${Math.round(r.height)}px < 44`);
     }
     return out;
-  });
+  }, { key: app.key, primary: app.primary });
   check(`visual-wrap-${app.key}-${vp.id}-${theme}`, issues.length ? "FAIL" : "PASS",
     issues.length ? issues.join("; ") : `nav/role labels unbroken, unclipped, unobscured at ${vp.width}px ${theme}`);
   if (issues.length) register.failures.push(`visual ${app.key} ${vp.id}/${theme}: ${issues.join("; ")}`);

@@ -44,7 +44,7 @@ import * as db from "@/lib/supabase-data";
 
 const VIEWS = [
   { id: "dashboard", label: "Dashboard" }, { id: "checkout", label: "Checkout" },
-  { id: "orders", label: "Orders & Invoices" }, { id: "products", label: "Products" },
+  { id: "orders", label: "Orders & Invoices", mobileLabel: "Orders" }, { id: "products", label: "Products" },
   { id: "customers", label: "Customers" }, { id: "suppliers", label: "Suppliers" }, { id: "inventory", label: "Inventory" }, { id: "expenses", label: "Expenses" }, { id: "reports", label: "Reports" },
   { id: "settings", label: "Settings & Staff" },
 ];
@@ -756,9 +756,10 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
       userLabel={`${user.email} (${state.role})`} onSignOut={signOut} layout="sidebar" icons={VIEW_ICONS}>
       {error && <NoticeBanner kind="error">{error}</NoticeBanner>}
       {notice && <NoticeBanner kind="notice">{notice}</NoticeBanner>}
-      <div className="no-print mb-2 flex flex-nowrap items-center gap-2 overflow-x-auto text-xs sm:mb-4 sm:flex-wrap sm:text-sm">
-        <span className="chip bg-slate-200 dark:bg-slate-800">{state.pos.profile.name}</span>
-        <span>Acting role:</span>
+      <div className="no-print mb-2 flex flex-wrap items-center gap-x-3 gap-y-2 text-xs sm:mb-3 sm:text-sm">
+        <span className="chip max-w-full break-words bg-slate-200 dark:bg-slate-800">{state.pos.profile.name}</span>
+        <div className="flex shrink-0 flex-nowrap items-center gap-2" role="group" aria-label="Acting role">
+        <span className="shrink-0 whitespace-nowrap">Acting role:</span>
         {(["owner", "cashier"] as const).map((r) => (
           <button key={r} disabled={SUPABASE_MODE} onClick={() => {
             // Role switch clears notices and any view the new role cannot
@@ -767,8 +768,10 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
             if (r === "cashier" && !posViewIdsForRole("cashier", VIEWS.map((v) => v.id)).includes(view)) setView("checkout");
             apply({ ...state, role: r });
           }}
-            className={`chip capitalize ${state.role === r ? "" : "bg-slate-200 dark:bg-slate-800"}`} style={state.role === r ? { background: "var(--accent)", color: "var(--accent-ink)" } : undefined}>{r}</button>
+            aria-pressed={state.role === r}
+            className={`chip min-h-[44px] shrink-0 whitespace-nowrap px-3 capitalize ${state.role === r ? "" : "bg-slate-200 dark:bg-slate-800"}`} style={state.role === r ? { background: "var(--accent)", color: "var(--accent-ink)" } : undefined}>{r}</button>
         ))}
+        </div>
         <span className="hidden text-xs text-slate-500 sm:inline">{SUPABASE_MODE ? "Role from workspace membership." : "Demo role switch — cashier sees only their own sales today (10% discount cap, no refunds/expenses/settings/exports)."}</span>
       </div>
 
@@ -810,12 +813,12 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
               <button className="btn" onClick={() => setView("checkout")}>Open checkout</button>
             </div>
           </section>
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <div className={`grid grid-cols-2 gap-3 ${canViewBusinessBalances(state.role) ? "lg:grid-cols-5" : "lg:grid-cols-4"}`}>
             <Stat label="Today's sales (net)" value={formatINR(today.netPaise)} sub={`${today.orderCount} order(s), gross ${formatINR(today.grossPaise)}`} tone="pos" />
             <Stat label="Refunds today" value={formatINR(today.refundsPaise)} sub={`${today.refundCount} refund(s)`} tone={today.refundsPaise ? "neg" : undefined} />
             <Stat label="Tax collected today" value={formatINR(today.taxPaise)} sub="Inside sale totals" />
             <Stat label="Discounts today" value={formatINR(today.discountPaise)} />
-            {canViewBusinessBalances(state.role) && <Stat label="Business cash + bank" value={formatINR(accounts.reduce((s, a) => s + accountBalance(state.ledger, a.id), 0))} sub="Ledger-derived · owner only" />}
+            {canViewBusinessBalances(state.role) && <div className="col-span-2 lg:col-span-1"><Stat label="Business cash + bank" value={formatINR(accounts.reduce((s, a) => s + accountBalance(state.ledger, a.id), 0))} sub="Ledger-derived · owner only" /></div>}
           </div>
           <Card><BarChart title="Today by payment method (recorded only)"
             data={Object.entries(today.byMethod).map(([k, v]) => ({ label: k.toUpperCase(), value: v, display: formatINR(v) }))} />

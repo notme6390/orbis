@@ -83,6 +83,17 @@ export function nextFocusIndex(count: number, current: number, shift: boolean): 
   if (current < 0) return shift ? count - 1 : 0;
   return (current + (shift ? -1 : 1) + count) % count;
 }
+/**
+ * Accessible name for responsive nav (016.2, axe label-content-name-mismatch):
+ * the visible mobile label must be contained in the accessible name.
+ * "Ledger" + "Transactions" -> "Ledger — Transactions"; labels already
+ * containing the mobile label ("Orders" in "Orders & Invoices") stay as-is.
+ */
+export function navAccessibleName(label: string, mobileLabel?: string): string {
+  if (!mobileLabel || label.toLowerCase().includes(mobileLabel.toLowerCase())) return label;
+  return `${mobileLabel} — ${label}`;
+}
+
 /** Accessible dialog: Esc closes, Tab trapped, focus moves in and returns. */
 export function Dialog({ open, title, onClose, children }: { open: boolean; title: string; onClose: () => void; children: React.ReactNode }) {
   const ref = React.useRef<HTMLDivElement>(null);

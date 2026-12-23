@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { formatINR, appAccents, tokens, radius, nextFocusIndex, sessionFailureMessage } from "../index";
+import { formatINR, appAccents, tokens, radius, nextFocusIndex, sessionFailureMessage, navAccessibleName } from "../index";
 describe("Observatory design system", () => {
   it("Indian grouping, paise, sign", () => {
     expect(formatINR(12345678)).toBe("₹1,23,456.78");
@@ -28,5 +28,17 @@ describe("Stage 6 a11y/runtime helpers (010.25)", () => {
     expect(sessionFailureMessage("AuthSessionMissingError")).toBeNull();
     expect(sessionFailureMessage(null)).toBeNull();
     expect(sessionFailureMessage("AuthRetryableFetchError")).toMatch(/could not be verified/);
+  });
+  it("Money Ledger visible label contained in accessible name", () => {
+    expect(navAccessibleName("Transactions", "Ledger")).toBe("Ledger — Transactions");
+  });
+  it("POS/One mobile labels already contained stay unchanged", () => {
+    expect(navAccessibleName("Orders & Invoices", "Orders")).toBe("Orders & Invoices");
+    expect(navAccessibleName("Consolidated Overview", "Overview")).toBe("Consolidated Overview");
+    expect(navAccessibleName("Owner Transfers", "Transfers")).toBe("Owner Transfers");
+  });
+  it("no mobile label keeps label; containment is case-insensitive", () => {
+    expect(navAccessibleName("Dashboard")).toBe("Dashboard");
+    expect(navAccessibleName("LEDGER", "Ledger")).toBe("LEDGER");
   });
 });

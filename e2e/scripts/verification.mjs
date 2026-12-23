@@ -66,7 +66,7 @@ async function enterDemo(page, app) {
 
 async function navTo(page, label) {
   const nav = page.getByRole("navigation", { name: "Main" });
-  const button = nav.getByRole("button", { name: label, exact: true });
+  const button = nav.locator(`button[data-nav-label="${label}"]`); // 016.2 accessible-name prefix
   for (let attempt = 0; attempt < 20; attempt++) {
     if ((await button.getAttribute("aria-current").catch(() => null)) === "page") return;
     if (!(await button.isVisible().catch(() => false))) {
@@ -140,6 +140,14 @@ async function visualChecks(page, app, vp, theme) {
           out.push(`expected acting-role button "${role}" not visible`);
     }
     const targets = [...navButtons, ...roleButtons];
+    // 016.2 regression: visible nav text must be contained in aria-label
+    // (axe label-content-name-mismatch; Money "Ledger" vs "Transactions").
+    for (const el of navButtons) {
+      const aria = (el.getAttribute("aria-label") || "").trim();
+      const vis = [...el.querySelectorAll("span")].filter(visible).map((x) => (x.textContent || "").trim()).filter(Boolean).pop() || "";
+      if (aria && vis && !aria.toLowerCase().includes(vis.toLowerCase()))
+        out.push(`label-content-name-mismatch: visible "${vis}" not in accessible name "${aria}"`);
+    }
     for (const el of targets) {
       const name = (el.getAttribute("aria-label") || el.textContent || "").trim();
       const r = el.getBoundingClientRect();
@@ -248,7 +256,7 @@ try {
       try {
         await enterDemo(page, app);
         const nav = page.getByRole("navigation", { name: "Main" });
-        const target = nav.getByRole("button", { name: app.views[1] || app.primary, exact: true });
+        const target = nav.locator(`button[data-nav-label="${app.views[1] || app.primary}"]`);
         if (await target.isVisible().catch(() => false)) {
           await target.tap();
           await page.waitForTimeout(400);
@@ -361,8 +369,17 @@ try {
   await browser.close();
 }
 
+{
+  // 016.2 evidence-register correction: credit populated POS captures that
+  // already exist in this run instead of listing checkout as missing.
+  const views = register.screenshots.filter((x) => x.app === "pos").map((x) => `${x.view} ${x.viewport}/${x.theme}`);
+  const credited = ["Checkout populated (touch) 390/light", "Checkout populated counter 1024x768/light", "Orders after completed sale 1024x768/light"]
+    .filter((v) => views.includes(v));
+  check("screenshot-coverage-pos-populated", credited.length === 3 ? "PASS" : "FAIL",
+    `credited existing captures: ${credited.join("; ") || "none"} (populated checkout mobile 390 + desktop/counter 1024x768, completed-sale orders)`);
+}
 check("portfolio-captures-orb125", "DEFERRED",
-  "Populated checkout/invoice captured in counter flow; refund, credit note, procurement, recipe costing, supplier ageing and One cashier-restriction portfolio captures run after candidate stabilization per ORB-125 plan (demo flows, desktop+mobile+dark). Not claimed from the 66-shot matrix.");
+  "Credited above: populated POS checkout (mobile touch 390 + counter 1024x768) and orders after completed sale. Still missing: invoice detail/PDF, refund, credit note, procurement, recipe costing, supplier ageing, One cashier-restriction, secondary-view mobile/dark portfolio captures (ORB-125).");
 check("auth-expired-network", "BLOCKED",
   "Demo-mode run has no Supabase session; expired-session/network-recovery evidence belongs to the e2e-auth CI job with fictional identities. Not faked here.");
 check("physical-device-pwa", "DEFERRED", "Install on Android/iOS hardware is a manual release gate; CI covers manifest/SW only.");

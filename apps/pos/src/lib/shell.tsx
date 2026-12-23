@@ -1,6 +1,6 @@
 "use client";
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { OrbitLogo, logError, nextFocusIndex, sessionFailureMessage, createAuthGateController } from "@orbis/ui";
+import { OrbitLogo, logError, nextFocusIndex, sessionFailureMessage, createAuthGateController, navAccessibleName } from "@orbis/ui";
 import { supabaseBrowserClient, isSupabaseConfigured } from "@orbis/db";
 import { Moon, Sun, LogOut, WifiOff } from "lucide-react";
 
@@ -209,7 +209,7 @@ export function Shell(props: {
     const active = props.view === v.id;
     const primary = i < 4;
     return (
-      <button key={v.id} type="button" onClick={() => go(v.id)} aria-current={active ? "page" : undefined} aria-label={v.label} data-nav-label={v.label}
+      <button key={v.id} type="button" onClick={() => go(v.id)} aria-current={active ? "page" : undefined} aria-label={navAccessibleName(v.label, v.mobileLabel)} data-nav-label={v.label}
         className={`${sidebar && !primary && !moreOpen ? "max-lg:hidden " : ""}flex min-h-[48px] min-w-0 items-center justify-center gap-1 px-1 py-2 text-[11px] font-semibold lg:min-h-[44px] lg:justify-start lg:gap-3 lg:px-3 lg:text-sm ${sidebar ? "flex-col lg:flex-row" : "whitespace-nowrap"}`}
         style={active
           ? { background: "rgba(255,255,255,.12)", color: "#fff", boxShadow: "inset 3px 0 0 var(--accent)" }

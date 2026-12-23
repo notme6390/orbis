@@ -1,0 +1,45 @@
+/* ORBIS Observatory 2.1 (Directive 020) — adapted foundation.
+   Rectangular geometry preserved: nav 0 / badge 2 / control 4 / dialog 6.
+   Newsreader display + Inter UI preserved; warm paper light, deep navy dark. */
+:root{--navy:#0B1925;--bg:#F7F4EE;--surface:#FFFDF8;--surface-2:#F0E9DA;--border:#DED2BC;--text:#16211B;--text-muted:#526157;--shadow:0 1px 2px rgba(11,25,37,.07),0 8px 24px -18px rgba(11,25,37,.35);--r-nav:0px;--r-badge:2px;--r-control:4px;--r-dialog:6px;--radius:4px}
+body[data-app="money"]{--accent:#0B7A55;--focus:#0B7A55}
+body[data-app="pos"]{--accent:#9A5B13;--focus:#9A5B13}
+body[data-app="one"]{--accent:#1D4ED8;--focus:#1D4ED8}
+.dark{--bg:#0B1925;--surface:#10222F;--surface-2:#16303F;--border:#29475A;--text:#EEF3EE;--text-muted:#A9BBAD;--shadow:0 1px 2px rgba(0,0,0,.35)}
+body{letter-spacing:-.006em}
+.font-display{font-family:var(--font-display)}
+.panel{border-radius:var(--r-control);box-shadow:var(--shadow)}
+.btn,.btn-ghost{border-radius:var(--r-control);transition:filter .18s ease,background .18s ease,transform .18s ease}
+.btn:active,.btn-ghost:active{transform:translateY(1px)}
+input,select,textarea{border-radius:var(--r-control);transition:border-color .18s ease,box-shadow .18s ease}
+input:focus,select:focus,textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 22%,transparent);outline:none}
+.chip{border-radius:var(--r-badge)}
+.section-title{font-size:24px;letter-spacing:-.01em}
+.eyebrow{letter-spacing:.16em}
+.hero-panel{background:linear-gradient(135deg,#0B1925 55%,#10301F);border-color:#1E3D2C;border-radius:var(--r-control)}
+body[data-app="pos"] .hero-panel{background:linear-gradient(135deg,#0B1925 55%,#33200A)}
+body[data-app="one"] .hero-panel{background:linear-gradient(135deg,#0B1925 55%,#12294D)}
+.hero-panel::after{border-color:color-mix(in srgb,var(--accent) 45%,transparent)}
+.accent-top{border-top:3px solid var(--accent)}
+.ledger-row:hover{background:var(--surface-2)}
+table tbody tr{transition:background .15s ease}
+table tbody tr:hover{background:var(--surface-2)}
+/* Shell polish */
+.obs-shell{background:var(--navy)!important;border-radius:var(--r-nav)}
+nav[aria-label="Main"]{border-radius:var(--r-nav)}
+nav[aria-label="Main"] button{border-radius:var(--r-nav);white-space:nowrap;overflow-wrap:normal;word-break:normal;transition:background .18s ease,color .18s ease}
+nav[aria-label="Main"] button:hover{background:rgba(255,255,255,.07);color:#fff}
+nav[aria-label="Main"] button[aria-current="page"]{background:rgba(255,255,255,.13)!important;box-shadow:inset 3px 0 0 var(--accent)}
+@media(max-width:1023px){nav[aria-label="Main"] button[aria-current="page"]{box-shadow:inset 0 3px 0 var(--accent)}}
+@media(min-width:768px) and (max-width:1023px){main{padding-inline:1.5rem}}
+/* Money redesign surfaces */
+.obs-page-head{border-bottom:2px solid var(--border);padding-bottom:.85rem;margin-bottom:1.1rem!important}
+.obs-page-head h2{letter-spacing:-.02em}
+body[data-app="money"] .panel{border-top:1px solid var(--border)}
+body[data-app="money"] .accent-top{border-top:3px solid var(--accent)}
+body[data-app="money"] .section-title{border-left:3px solid var(--accent);padding-left:.55rem}
+body[data-app="money"] .hero-panel .font-display{letter-spacing:-.02em}
+.auth-shell{background-image:radial-gradient(700px 340px at 85% -5%,color-mix(in srgb,var(--accent) 18%,transparent),transparent 60%)}
+[role="dialog"]{border-radius:var(--r-dialog)}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{transition-duration:.01ms!important;animation-duration:.01ms!important}}
+@media(max-width:389px){.section-title{font-size:21px}nav[aria-label="Main"] button{font-size:11px}}

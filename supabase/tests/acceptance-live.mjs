@@ -1070,9 +1070,32 @@ async function main() {
     const cat = await must(U.cashier.client.rpc('pos_catalogue', { p_workspace_id: biz }), 'catalogue');
     assert(cat.length > 0 && cat.every(r => 'stock_status' in r && !('stock_quantity' in r) && !('cost_paise' in r)), 'status only, no qty/cost');
     await mustFail(U.cashier.client.rpc('pos_catalogue', { p_workspace_id: biz2 }), 'cross-workspace catalogue', /not authorized/);
-    await mustFail(U.manager.client.from('business_profiles').update({ business_day_cutoff: '04:00:00' }).eq('workspace_id', biz).select('workspace_id').single(), 'manager cutoff denial', /only the workspace owner|row-level security|permission/);
-    await mustFail(U.cashier.client.from('workspaces').update({ timezone: 'UTC' }).eq('id', biz).select('id').single(), 'cashier timezone denial');
-    return 'catalogue status-only, cross-workspace + cutoff/timezone denied';
+    // 017.5: .single() masked RLS zero-row filtering as a generic
+    // PostgREST coerce error. Prove denial by unchanged value instead.
+    const before = await must(U.owner.client.from('business_profiles').select('workspace_id,business_day_cutoff').eq('workspace_id', biz), 'owner read cutoff');
+    assert(before.length === 1, `exactly one business profile, got ${before.length}`);
+    const originalCutoff = before[0].business_day_cutoff;
+    const attempt = originalCutoff === '04:00:00' ? '05:00:00' : '04:00:00';
+    const mgr = await U.manager.client.from('business_profiles').update({ business_day_cutoff: attempt }).eq('workspace_id', biz).select('workspace_id,business_day_cutoff');
+    assert(mgr.error ? /only the workspace owner|row-level security|permission/.test(mgr.error.message) : mgr.data.length === 0,
+      `manager cutoff denial: error=${mgr.error?.message} rows=${mgr.data?.length}`);
+    const afterMgr = await must(U.owner.client.from('business_profiles').select('business_day_cutoff').eq('workspace_id', biz), 'owner re-read cutoff');
+    assert(afterMgr.length === 1 && afterMgr[0].business_day_cutoff === originalCutoff, 'cutoff unchanged after manager attempt');
+    const ownerChange = await must(U.owner.client.from('business_profiles').update({ business_day_cutoff: attempt }).eq('workspace_id', biz).select('business_day_cutoff'), 'owner cutoff change');
+    assert(ownerChange.length === 1 && ownerChange[0].business_day_cutoff === attempt, 'owner cutoff change succeeds');
+    const restored = await must(U.owner.client.from('business_profiles').update({ business_day_cutoff: originalCutoff }).eq('workspace_id', biz).select('business_day_cutoff'), 'owner cutoff restore');
+    assert(restored.length === 1 && restored[0].business_day_cutoff === originalCutoff, 'cutoff restored');
+    const audits = await must(U.owner.client.from('audit_records').select('action,actor_id').eq('workspace_id', biz).eq('action', 'business_profile.cutoff_changed'), 'cutoff audits');
+    assert(audits.length >= 2 && audits.every(a => a.actor_id === U.owner.id), 'cutoff audit records owner-only');
+    const tzBefore = await must(U.owner.client.from('workspaces').select('id,timezone').eq('id', biz), 'owner read timezone');
+    assert(tzBefore.length === 1, 'exactly one workspace');
+    const tzAttempt = tzBefore[0].timezone === 'UTC' ? 'Asia/Kolkata' : 'UTC';
+    const cashTz = await U.cashier.client.from('workspaces').update({ timezone: tzAttempt }).eq('id', biz).select('id,timezone');
+    assert(cashTz.error ? /only the workspace owner|row-level security|permission/.test(cashTz.error.message) : cashTz.data.length === 0,
+      `cashier timezone denial: error=${cashTz.error?.message} rows=${cashTz.data?.length}`);
+    const tzAfter = await must(U.owner.client.from('workspaces').select('timezone').eq('id', biz), 'owner re-read timezone');
+    assert(tzAfter.length === 1 && tzAfter[0].timezone === tzBefore[0].timezone, 'timezone unchanged after cashier attempt');
+    return `catalogue status-only, cross-workspace denied, manager cutoff ${mgr.error ? 'explicit denial' : 'zero-row RLS'} + unchanged, owner change/restore/audit ok, cashier timezone denied + unchanged`;
   });
 
 

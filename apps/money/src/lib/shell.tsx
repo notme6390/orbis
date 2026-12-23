@@ -221,7 +221,7 @@ export function Shell(props: {
   });
   return (
     <div className="min-h-screen">
-      <header className={`no-print z-30 text-white ${sidebar
+      <header className={`obs-shell no-print z-30 text-white ${sidebar
         ? "sticky top-0 lg:fixed lg:inset-y-0 lg:left-0 lg:flex lg:w-[264px] lg:flex-col"
         : "sticky top-0"}`} style={{ background: "var(--navy)", borderRadius: "var(--r-nav)" }}>
         <a href="#main-content" className="skip-link">Skip to main content</a>

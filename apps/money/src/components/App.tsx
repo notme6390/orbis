@@ -135,7 +135,7 @@ function MoneyApp({ user }: { user: { id: string; email: string } }) {
       {error && <NoticeBanner kind="error">{error}</NoticeBanner>}
       {notice && <NoticeBanner kind="notice">{notice}</NoticeBanner>}
 
-      <div className="mb-3 flex flex-wrap items-end justify-between gap-x-4 gap-y-2">
+      <div className="obs-page-head mb-3 flex flex-wrap items-end justify-between gap-x-4 gap-y-2">
         <div className="min-w-0">
           <p className="eyebrow">Orbis Money · {month}</p>
           <h2 className="font-display mt-0.5 text-[26px] font-semibold leading-tight sm:text-4xl">{VIEW_META[view]?.title}</h2>

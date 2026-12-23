@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import "./globals.css";
+import "../../../../packages/ui/observatory.css";
 import { IS_DEMO_MODE, IS_INDEXABLE, SITE_ORIGIN } from "@/lib/seo";
 
 const APP_NAME = "Orbis Money";

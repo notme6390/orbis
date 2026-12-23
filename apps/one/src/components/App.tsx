@@ -13,8 +13,8 @@ import { demoSeed, BIZ_WS, PER_WS, type OneAppState } from "@/lib/seed";
 import * as db from "@/lib/supabase-data";
 
 const VIEWS = [
-  { id: "overview", label: "Consolidated Overview" }, { id: "personal", label: "Personal" },
-  { id: "business", label: "Business" }, { id: "transfers", label: "Owner Transfers" },
+  { id: "overview", label: "Consolidated Overview", mobileLabel: "Overview" }, { id: "personal", label: "Personal" },
+  { id: "business", label: "Business" }, { id: "transfers", label: "Owner Transfers", mobileLabel: "Transfers" },
   { id: "history", label: "Unified History" }, { id: "reconcile", label: "Reconciliation" },
   { id: "settings", label: "Settings" },
 ];
@@ -200,7 +200,7 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
             if (r === "cashier" && !["business", "settings"].includes(view)) setView("business");
             apply({ ...state, role: r });
           }}
-            className={`chip shrink-0 capitalize ${state.role === r ? "" : "bg-slate-200 dark:bg-slate-800"}`}
+            className={`chip min-h-[44px] shrink-0 whitespace-nowrap px-3 capitalize ${state.role === r ? "" : "bg-slate-200 dark:bg-slate-800"}`}
             style={state.role === r ? { background: "var(--accent)", color: "var(--accent-ink)" } : undefined}>{r}</button>
         ))}
         {!isOwner && <span className="min-w-0 basis-full break-words text-xs font-medium leading-snug text-red-600 sm:basis-auto">Staff view: personal data, owner transfers, consolidated totals, balances and P&amp;L are hidden.</span>}

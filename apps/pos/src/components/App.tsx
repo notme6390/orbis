@@ -758,7 +758,7 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
       {notice && <NoticeBanner kind="notice">{notice}</NoticeBanner>}
       <div className="no-print mb-2 flex flex-wrap items-center gap-x-3 gap-y-2 text-xs sm:mb-3 sm:text-sm">
         <span className="chip max-w-full break-words bg-slate-200 dark:bg-slate-800">{state.pos.profile.name}</span>
-        <div className="flex shrink-0 flex-nowrap items-center gap-2" role="group" aria-label="Acting role">
+        <div className="flex max-w-full flex-wrap items-center gap-2" role="group" aria-label="Acting role">
         <span className="shrink-0 whitespace-nowrap">Acting role:</span>
         {(["owner", "cashier"] as const).map((r) => (
           <button key={r} disabled={SUPABASE_MODE} onClick={() => {

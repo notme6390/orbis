@@ -46,3 +46,5 @@ body[data-app="money"] .hero-panel .font-display{letter-spacing:-.02em}
 /* Dark KPI contrast fix: #c6e7d6 on #7fae95 was <4.5 — darken hero/KPI surfaces */
 .dark .hero-panel{background:linear-gradient(135deg,#0B1925 55%,#0A2417);color:#E6F4EC}
 .dark .hero-panel .text-muted,.dark .hero-panel small{color:#C6E7D6!important}
+/* Dark kb-value contrast: #2563eb on #1e293b = 2.83:1 — override #93c5fd = 8.11:1 */
+.dark .kb-value{color:#93c5fd!important}

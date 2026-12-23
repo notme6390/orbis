@@ -168,7 +168,7 @@ export function BarChart({ title, data }: { title: string; data: { label: string
               </g> ); })}
           </svg>
           <details className="muted mt-1 text-xs">
-            <summary className="cursor-pointer">Data table</summary>
+            <summary className="flex min-h-[44px] cursor-pointer items-center">Data table</summary>
             <div className="table-scroll overflow-x-auto" tabIndex={0} role="region" aria-label={`${title} data table, scrollable`}><table className="mt-1 w-full"><tbody>
               {data.map((d) => <tr key={d.label}><td>{d.label}</td><td className="text-right">{d.display}</td></tr>)}
             </tbody></table></div>

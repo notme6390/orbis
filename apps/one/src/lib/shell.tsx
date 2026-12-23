@@ -189,12 +189,14 @@ export function Shell(props: {
   };
   const go = (id: string) => { props.setView(id); setMoreOpen(false); };
   const currentLabel = props.views.find((v) => v.id === props.view)?.label ?? "";
-  const controls = (darkBg: boolean) => (
+  const controls = (darkBg: boolean, showModeChip = true) => (
     <>
       <button className={`btn-ghost hidden min-h-[44px] px-2 py-1 text-xs sm:inline-flex ${darkBg ? "!border-slate-600 !text-slate-200" : ""}`} onClick={openPalette} aria-label="⌘K Open navigation palette">⌘K</button>
-      <span className={`chip shrink-0 whitespace-nowrap max-sm:hidden ${SUPABASE_MODE ? "bg-blue-600 text-white" : "bg-amber-500 text-slate-900"}`}>
-        {SUPABASE_MODE ? "Supabase mode" : "Demo mode"}
-      </span>
+      {showModeChip && (
+        <span className={`chip shrink-0 whitespace-nowrap max-sm:hidden ${SUPABASE_MODE ? "bg-blue-600 text-white" : "bg-amber-500 text-slate-900"}`}>
+          {SUPABASE_MODE ? "Supabase mode" : "Demo mode"}
+        </span>
+      )}
       <button className={`inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[4px] p-2 ${darkBg ? "text-white hover:bg-slate-800" : "hover:bg-[var(--surface-2)]"}`} style={darkBg ? undefined : { color: "var(--text)" }} onClick={toggleDark} aria-pressed={dark} aria-label="Toggle dark mode">
         {dark ? <Sun size={18} /> : <Moon size={18} />}
       </button>
@@ -230,7 +232,7 @@ export function Shell(props: {
             <p className="truncate text-xs text-slate-300 max-lg:hidden">{props.tagline}</p>
           </div>
           {!sidebar && controls(true)}
-          {sidebar && <div className="flex shrink-0 items-center gap-1 lg:hidden">{controls(true)}</div>}
+          {sidebar && <div className="flex shrink-0 items-center gap-1 lg:hidden">{controls(true, false)}</div>}
         </div>
         <nav aria-label="Main" className={sidebar
           ? `fixed inset-x-0 bottom-0 z-40 grid pb-[env(safe-area-inset-bottom)] lg:static lg:flex lg:flex-1 lg:flex-col lg:gap-1 lg:overflow-y-auto lg:px-3 lg:py-4 ${moreOpen ? "grid-cols-3 border-t-2 shadow-[0_-8px_24px_rgba(0,0,0,.35)]" : "grid-cols-5 border-t border-slate-800"} lg:border-t-0 lg:shadow-none`

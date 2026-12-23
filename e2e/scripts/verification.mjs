@@ -40,7 +40,8 @@ const APPS = [
     views: ["Consolidated Overview", "Personal", "Business", "Owner Transfers", "Unified History", "Reconciliation", "Settings"] },
 ];
 const VIEWPORTS = [
-  { id: "360", width: 360, height: 740 }, { id: "390", width: 390, height: 844 },
+  { id: "320", width: 320, height: 700 }, { id: "360", width: 360, height: 740 },
+  { id: "390", width: 390, height: 844 }, { id: "412", width: 412, height: 915 },
   { id: "834", width: 834, height: 1112 }, { id: "1024x768", width: 1024, height: 768 },
   { id: "1440", width: 1440, height: 900 },
 ];
@@ -112,6 +113,40 @@ async function axeScan(page, app, view, vp, theme) {
     register.failures.push(`axe ${app.key}/${view}/${theme}: ${counts.critical} critical, ${counts.serious} serious`);
 }
 
+
+// ORB-121/122/125: no mid-word wrapping, clipped or obscured controls.
+async function visualChecks(page, app, vp, theme) {
+  if (vp.width > 412) return;
+  const issues = await page.evaluate(() => {
+    const out = [];
+    const visible = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden"; };
+    const targets = [...document.querySelectorAll('nav[aria-label="Main"] button, [role="group"][aria-label="Acting role"] button')].filter(visible);
+    for (const el of targets) {
+      const name = (el.getAttribute("aria-label") || el.textContent || "").trim();
+      const r = el.getBoundingClientRect();
+      if (r.left < -1 || r.right > innerWidth + 1) out.push(`${name}: clipped horizontally`);
+      if (el.scrollWidth > el.clientWidth + 1) out.push(`${name}: content wider than button (${el.scrollWidth}>${el.clientWidth})`);
+      // Single-word visible label wrapping to 2+ lines = mid-word break.
+      const label = [...el.querySelectorAll("span")].filter(visible).pop() || el;
+      const words = (label.textContent || "").trim().split(/\s+/).filter(Boolean);
+      const lh = parseFloat(getComputedStyle(label).lineHeight) || 16;
+      if (words.length === 1 && label.getBoundingClientRect().height > lh * 1.6)
+        out.push(`${name}: single word wrapped (${Math.round(label.getBoundingClientRect().height)}px vs line ${lh}px)`);
+      const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+      if (cy >= 0 && cy <= innerHeight) {
+        const hit = document.elementFromPoint(cx, cy);
+        if (hit && hit !== el && !el.contains(hit)) out.push(`${name}: obscured by ${hit.tagName}`);
+      }
+      if (r.height < 44) out.push(`${name}: touch target ${Math.round(r.height)}px < 44`);
+    }
+    return out;
+  });
+  check(`visual-wrap-${app.key}-${vp.id}-${theme}`, issues.length ? "FAIL" : "PASS",
+    issues.length ? issues.join("; ") : `nav/role labels unbroken, unclipped, unobscured at ${vp.width}px ${theme}`);
+  if (issues.length) register.failures.push(`visual ${app.key} ${vp.id}/${theme}: ${issues.join("; ")}`);
+}
+
 async function newPage(browser, vp, theme, touch = false) {
   const context = await browser.newContext({
     viewport: { width: vp.width, height: vp.height },
@@ -126,7 +161,7 @@ const browser = await chromium.launch();
 try {
   for (const app of APPS) {
     // Auth gate capture (before demo entry), desktop + mobile, light.
-    for (const vp of [VIEWPORTS[4], VIEWPORTS[1]]) {
+    for (const vp of [VIEWPORTS[6], VIEWPORTS[2]]) {
       const { context, page } = await newPage(browser, vp, "light");
       await page.goto(app.url + "/", { waitUntil: "domcontentloaded" });
       await page.getByRole("button", { name: "Enter demo workspace" })
@@ -138,7 +173,7 @@ try {
 
     // All views, desktop light + axe per view (ORB-067/071).
     {
-      const vp = VIEWPORTS[4];
+      const vp = VIEWPORTS[6];
       const { context, page } = await newPage(browser, vp, "light");
       await enterDemo(page, app);
       for (const view of app.views) {
@@ -161,6 +196,7 @@ try {
           await navTo(page, app.primary);
           await page.waitForTimeout(400);
           await shot(page, app, app.primary, vp, theme);
+          await visualChecks(page, app, vp, theme);
           if (theme === "dark" || vp.id === "390") await axeScan(page, app, app.primary, vp, theme);
         } catch (e) { register.failures.push(`${app.key}/${app.primary} ${vp.id}/${theme}: ${e.message}`); }
         await context.close();
@@ -169,7 +205,7 @@ try {
 
     // Touch emulation (ORB-058/066): tap primary nav + (POS) product tile.
     {
-      const vp = VIEWPORTS[1];
+      const vp = VIEWPORTS[2];
       const { context, page } = await newPage(browser, vp, "light", true);
       try {
         await enterDemo(page, app);
@@ -200,7 +236,7 @@ try {
     // activate, reload for controller, and check the offline shell. A null
     // registration after the wait is a FAIL, not BLOCKED.
     {
-      const { context, page } = await newPage(browser, VIEWPORTS[4], "light");
+      const { context, page } = await newPage(browser, VIEWPORTS[6], "light");
       try {
         await enterDemo(page, app);
         const pwa = await page.evaluate(async () => {
@@ -242,7 +278,7 @@ try {
 
     // Demo session: sign out, browser back must not restore protected nav.
     {
-      const { context, page } = await newPage(browser, VIEWPORTS[4], "light");
+      const { context, page } = await newPage(browser, VIEWPORTS[6], "light");
       try {
         await enterDemo(page, app);
         await page.getByRole("button", { name: "Sign out" }).click();
@@ -259,7 +295,7 @@ try {
 
   // POS counter: populated cart at 1024x768, complete sale, orders (ORB-038/068).
   {
-    const app = APPS[1]; const vp = VIEWPORTS[3];
+    const app = APPS[1]; const vp = VIEWPORTS[5];
     const { context, page } = await newPage(browser, vp, "light");
     try {
       await enterDemo(page, app);
@@ -287,6 +323,8 @@ try {
   await browser.close();
 }
 
+check("portfolio-captures-orb125", "DEFERRED",
+  "Populated checkout/invoice captured in counter flow; refund, credit note, procurement, recipe costing, supplier ageing and One cashier-restriction portfolio captures run after candidate stabilization per ORB-125 plan (demo flows, desktop+mobile+dark). Not claimed from the 66-shot matrix.");
 check("auth-expired-network", "BLOCKED",
   "Demo-mode run has no Supabase session; expired-session/network-recovery evidence belongs to the e2e-auth CI job with fictional identities. Not faked here.");
 check("physical-device-pwa", "DEFERRED", "Install on Android/iOS hardware is a manual release gate; CI covers manifest/SW only.");

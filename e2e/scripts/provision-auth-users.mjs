@@ -139,6 +139,53 @@ if (wsRes.status >= 400 || !wsData) {
 }
 console.log("Fictional business workspace provisioned explicitly (create_workspace RPC).");
 
+// Directive 016.1: Money/One also require a PERSONAL workspace. It is
+// normally created by the handle_new_user signup trigger, but verify
+// explicitly and create only if missing — never duplicate (Money/One
+// pick the first personal membership). Explicit provisioning for the
+// fictional account only; ordinary users still get no auto-create on
+// session load and removed staff still see access-revoked.
+const memberRes = await fetch(
+  `${url}/rest/v1/workspace_memberships?select=workspace_id,workspaces!inner(type)`,
+  { headers: { apikey: key, Authorization: `Bearer ${login.data.access_token}` } },
+);
+const memberships = await memberRes.json().catch(() => []);
+if (memberRes.status >= 400 || !Array.isArray(memberships)) {
+  console.error(`Fictional membership verification failed: HTTP ${memberRes.status}`);
+  process.exit(1);
+}
+const hasPersonal = memberships.some((m) => {
+  const w = Array.isArray(m.workspaces) ? m.workspaces[0] : m.workspaces;
+  return w?.type === "personal";
+});
+if (!hasPersonal) {
+  const perRes = await fetch(`${url}/rest/v1/rpc/create_workspace`, {
+    method: "POST",
+    headers: {
+      apikey: key,
+      Authorization: `Bearer ${login.data.access_token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      p_type: "personal",
+      p_name: "Personal",
+      p_idempotency_key: `e2e-provision-personal-${runTag}`,
+      p_timezone: "Asia/Kolkata",
+    }),
+  });
+  const perData = await perRes.json().catch(() => ({}));
+  if (perRes.status >= 400 || !perData) {
+    console.error(
+      `Fictional personal workspace provisioning failed: HTTP ${perRes.status} ` +
+        `${perData.code || ""} ${String(perData.message || "").slice(0, 160)}`.trim(),
+    );
+    process.exit(1);
+  }
+  console.log("Fictional personal workspace provisioned explicitly (signup trigger had not created one).");
+} else {
+  console.log("Fictional personal workspace verified (signup trigger).");
+}
+
 if (!process.env.GITHUB_ENV) {
   console.error("GITHUB_ENV not set — refusing to print generated credentials. Run in CI.");
   process.exit(2);

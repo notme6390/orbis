@@ -24,7 +24,7 @@ export function marker(prefix: string): string {
 /** Click a main-nav view button (scoped to the nav landmark). */
 export async function navTo(page: Page, label: string): Promise<void> {
   const nav = page.getByRole("navigation", { name: "Main" });
-  const button = nav.getByRole("button", { name: label, exact: true });
+  const button = nav.locator(`button[data-nav-label="${label}"]`); // 016.2: accessible name may be "Ledger — Transactions"
   // A click that lands before React hydration finishes is lost (the POS
   // shell renders Checkout first, so a lost "Dashboard" click left
   // aria-current on Checkout). Nav clicks are idempotent setView calls,

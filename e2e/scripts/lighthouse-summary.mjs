@@ -16,6 +16,15 @@ for (const app of ["money", "pos", "one"]) {
     try { runs.push(JSON.parse(await readFile(path.join(dir, f), "utf8"))); } catch { /* recorded below */ }
   }
   if (!runs.length) { rows.push(`| ${app} | BLOCKED — no Lighthouse JSON produced |`); continue; }
+  // Runtime-error runs (e.g. NO_FCP) carry no scores: exclude them from
+  // medians instead of silently counting them as 0, and say so.
+  const errored = runs.filter((r) => r.runtimeError);
+  const valid = runs.filter((r) => !r.runtimeError);
+  if (!valid.length) {
+    rows.push(`| ${app} | BLOCKED — ${errored.length}/${runs.length} runs runtime error (${errored[0].runtimeError.code}) |`);
+    continue;
+  }
+  runs.length = 0; runs.push(...valid);
   const score = (id) => median(runs.map((r) => Math.round((r.categories?.[id]?.score ?? 0) * 100)));
   const audit = (id) => median(runs.map((r) => r.audits?.[id]?.numericValue ?? NaN).filter(Number.isFinite));
   const kb = (bytes) => bytes == null ? "n/a" : `${Math.round(bytes / 1024)} kB`;
@@ -25,7 +34,7 @@ for (const app of ["money", "pos", "one"]) {
       .reduce((sum, i) => sum + (i.transferSize || 0), 0)));
   const requests = median(runs.map((r) =>
     r.audits?.["network-requests"]?.details?.items?.length ?? NaN).filter(Number.isFinite));
-  rows.push(`| ${app} | ${runs.length} | ${score("performance")} | ${score("accessibility")} | ` +
+  rows.push(`| ${app} | ${runs.length}${errored.length ? ` (+${errored.length} runtime-error excluded)` : ""} | ${score("performance")} | ${score("accessibility")} | ` +
     `${score("best-practices")} | ${Math.round(audit("first-contentful-paint"))}ms | ` +
     `${Math.round(audit("largest-contentful-paint"))}ms | ${(audit("cumulative-layout-shift") ?? 0).toFixed(3)} | ` +
     `${Math.round(audit("total-blocking-time"))}ms | ${kb(jsBytes)} | ${requests} |`);

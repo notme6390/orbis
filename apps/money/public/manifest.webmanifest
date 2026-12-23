@@ -1,18 +1,25 @@
 {
   "name": "Orbis Money",
-  "short_name": "Money",
-  "description": "Intelligent Personal Finance \u2014 ORBIS",
+  "short_name": "Orbis Money",
+  "description": "Personal finance: accounts, transactions, budgets, goals and reports. Public demo uses fictional data.",
   "id": "/",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
+  "display_override": [
+    "standalone",
+    "minimal-ui"
+  ],
   "orientation": "any",
+  "lang": "en",
+  "dir": "ltr",
   "background_color": "#F7F4EE",
   "theme_color": "#0C1A24",
   "categories": [
     "finance",
     "business"
   ],
+  "prefer_related_applications": false,
   "icons": [
     {
       "src": "/icon-192.png",
@@ -37,6 +44,22 @@
       "sizes": "any",
       "type": "image/svg+xml",
       "purpose": "any"
+    }
+  ],
+  "screenshots": [
+    {
+      "src": "/screenshots/dashboard-wide.png",
+      "sizes": "1440x900",
+      "type": "image/png",
+      "form_factor": "wide",
+      "label": "Orbis Money dashboard (fictional demo data)"
+    },
+    {
+      "src": "/screenshots/dashboard-narrow.png",
+      "sizes": "390x844",
+      "type": "image/png",
+      "form_factor": "narrow",
+      "label": "Orbis Money dashboard on mobile (fictional demo data)"
     }
   ]
 }

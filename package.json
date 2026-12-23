@@ -1,6 +1,7 @@
 {
   "description": "ORBIS \u2014 Your Financial Universe. Monorepo: Orbis Money, Orbis POS, Orbis One.",
   "devDependencies": {
+    "@electric-sql/pglite": "0.6.4",
     "@playwright/test": "1.66.1",
     "@types/node": "22.18.6",
     "axe-core": "4.14.1",
@@ -29,7 +30,17 @@
     "test:e2e:ui": "playwright test --ui",
     "test:e2e:report": "playwright show-report",
     "test:e2e:install": "playwright install chromium",
-    "test:e2e:typecheck": "tsc -p e2e/tsconfig.json"
+    "test:e2e:typecheck": "tsc -p e2e/tsconfig.json",
+    "test:sql:partial-refunds": "node supabase/tests/partial-refunds-local.mjs",
+    "test:sql:007a": "node supabase/tests/directive-007a-local.mjs",
+    "test:sql:007b": "node supabase/tests/directive-007b-local.mjs",
+    "test:sql:007b2-a": "node supabase/tests/directive-007b2-stage-a-local.mjs",
+    "test:sql:007b2-b": "node supabase/tests/directive-007b2-stage-b-local.mjs",
+    "test:sql:007b2-b-closure": "node supabase/tests/directive-007b2-stage-b-closure-local.mjs",
+    "test:sql:007b2-c": "node supabase/tests/directive-007b2-stage-c-local.mjs",
+    "test:sql:014c": "node supabase/tests/directive-014c-local.mjs",
+    "test:sql:014c1-compat": "node supabase/tests/directive-014c1-compat-local.mjs",
+    "test:sql": "npm run test:sql:partial-refunds && npm run test:sql:007a && npm run test:sql:007b && npm run test:sql:007b2-a && npm run test:sql:007b2-b && npm run test:sql:007b2-b-closure && npm run test:sql:007b2-c && npm run test:sql:014c && npm run test:sql:014c1-compat"
   },
   "version": "0.1.0",
   "workspaces": [

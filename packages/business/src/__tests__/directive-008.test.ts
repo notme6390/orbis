@@ -91,8 +91,9 @@ describe("Directive 008 ORB-020..024", () => {
 
     const clean = juiceCtx();
     sell(clean.ctx, [{ productId: "juice", quantity: 1 }], "s-clean");
+    // Directive 014C: management P&L is owner-only (was owner/admin).
     const pnl2 = managementPnl(clean.ctx.pos, clean.ctx.ledger, { businessWorkspaceId: WS,
-      fromDate: "2026-12-01", toDate: "2026-12-31", role: "admin" });
+      fromDate: "2026-12-01", toDate: "2026-12-31", role: "owner" });
     expect(pnl2.netOperatingProfitFullyCostedBasisPaise).toBe(8000 - 3333);
   });
 

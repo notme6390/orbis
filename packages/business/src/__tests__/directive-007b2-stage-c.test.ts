@@ -93,7 +93,7 @@ describe("007B.2 Stage C profitability", () => {
     expect(pnl.cashFlow.supplierPaymentsPaise).toBe(130000);
     expect(pnl.netOperatingProfitFullyCostedBasisPaise).toBe(128250 - 3250);
     expect(() => managementPnl(ctx.pos, ctx.ledger, { businessWorkspaceId: WS,
-      fromDate: "2026-12-01", toDate: "2026-12-31", role: "manager" })).toThrow(/owner\/admin/);
+      fromDate: "2026-12-01", toDate: "2026-12-31", role: "manager" })).toThrow(/owner only/);
     expect(() => report(ctx, "2026-12-01", "2026-12-31", "cashier")).toThrow(/Cashiers/);
   });
 
@@ -248,8 +248,9 @@ describe("007B.2 Stage C profitability", () => {
       accountId: ctx.accId, categoryId: cat.id, amountPaise: 20000, occurredOn: "2026-12-15",
       description: "rent", actorId: "o", idempotencyKey: "rent1" });
     ctx.ledger = rent.state;
+    // Directive 014C: management P&L is owner-only (was owner/admin).
     const pnl = managementPnl(ctx.pos, ctx.ledger, { businessWorkspaceId: WS,
-      fromDate: "2026-12-01", toDate: "2026-12-31", role: "admin" });
+      fromDate: "2026-12-01", toDate: "2026-12-31", role: "owner" });
     expect(pnl.operatingExpensesPaise).toBe(20000);
     expect(pnl.netOperatingProfitFullyCostedBasisPaise).toBe(128250 - 20000);
   });

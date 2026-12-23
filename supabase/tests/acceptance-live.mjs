@@ -59,7 +59,7 @@ let coffee, cake, scarce;
 const D = '2026-12-01';
 
 async function main() {
-  for (const label of ['owner', 'admin', 'manager', 'cashier', 'outsider']) {
+  for (const label of ['owner', 'admin', 'manager', 'cashier', 'cashierb', 'outsider']) {
     await check(`auth signup+login ${label}`, async () => { U[label] = await makeUser(label); return 'JWT session'; });
   }
   const O = U.owner.client;
@@ -86,6 +86,8 @@ async function main() {
       const got = await must(U[role].client.rpc('workspace_role', { p_workspace_id: biz }), 'role');
       eq(got, role, `${role} role`);
     }
+    await must(rpc(O, 'set_workspace_member', { p_workspace_id: biz, p_user_id: U.cashierb.id, p_role: 'cashier' }), 'set cashierb');
+    eq(await must(U.cashierb.client.rpc('workspace_role', { p_workspace_id: biz }), 'role b'), 'cashier', 'cashierb role');
     return 'roles verified via workspace_role RPC';
   });
 
@@ -268,17 +270,40 @@ async function main() {
   });
 
   await check('Directive 007A customers + credit-note reversal', async () => {
-    const cust = (await must(U.cashier.client.from('pos_customers')
-      .insert({ workspace_id: biz, name: 'Asha Rao', phone: `+91 99999 ${run.slice(-5)}` })
-      .select('id').single(), 'cashier creates customer')).id;
+    // 017.4 mig17: direct cashier insert denied, no record; RPC succeeds,
+    // email/notes not persisted for cashier, masked lookup only.
+    const deniedName = `Denied Direct ${run}`;
+    await mustFail(U.cashier.client.from('pos_customers')
+      .insert({ workspace_id: biz, name: deniedName, phone: `+91 88888 ${run.slice(-5)}` })
+      .select('id').single(), 'cashier direct customer insert denied', /row-level security/);
+    const deniedRows = await must(O.from('pos_customers').select('id').eq('workspace_id', biz).eq('name', deniedName), 'denied record check');
+    eq(deniedRows.length, 0, 'denied insert created no record');
+    const created = await must(U.cashier.client.rpc('pos_create_customer', {
+      p_workspace_id: biz, p_name: 'Asha Rao', p_phone: `+91 99999 ${run.slice(-5)}`,
+      p_email: 'secret@example.com', p_notes: 'secret note' }), 'pos_create_customer RPC');
+    const cust = created.customer_id;
+    assert(cust && created.customer_name === 'Asha Rao', 'RPC permitted fields');
+    assert(!('email' in created) && !('notes' in created), 'RPC exposes no email/notes');
+    const stored = await must(O.from('pos_customers').select('email,notes').eq('id', cust).single(), 'stored customer');
+    eq(stored.email ?? '', '', 'cashier email not persisted'); eq(stored.notes ?? '', '', 'cashier notes not persisted');
+    const lookup = await must(U.cashier.client.rpc('pos_customer_lookup',
+      { p_workspace_id: biz, p_query: 'Asha', p_limit: 100 }), 'masked lookup');
+    assert(lookup.length >= 1 && lookup.length <= 10, 'lookup bounded');
+    const hit = lookup.find(r => r.customer_id === cust);
+    assert(hit && hit.masked_phone.includes('•') && !('email' in hit) && !('notes' in hit), 'lookup masked, no email/notes');
+    await mustFail(U.cashier.client.rpc('pos_customer_lookup',
+      { p_workspace_id: biz, p_query: 'As', p_limit: 10 }), 'lookup min3', /at least 3 characters/);
     const widget = (await must(O.from('pos_products').insert({ workspace_id: biz,
       name: 'Widget 007A', price_paise: 10000, tax_rate_basis_points: 500,
       stock_quantity: 10 }).select('id').single(), 'widget 007a')).id;
-    const sale = await must(checkout(O, [{ product_id: widget, quantity: 2 }], `co-007a-${run}`), 'sale 007a');
+    const sale = await must(checkout(U.cashier.client, [{ product_id: widget, quantity: 2 }], `co-007a-${run}`), 'sale 007a cashier own');
     await must(U.cashier.client.rpc('pos_attach_customer',
       { p_order_id: sale.order_id, p_customer_id: cust }), 'attach customer');
     await mustFail(U.outsider.client.rpc('pos_attach_customer',
       { p_order_id: sale.order_id, p_customer_id: cust }), 'outsider attach', /not a member/);
+    const ownerSale = await must(checkout(O, [{ product_id: widget, quantity: 1 }], `co-007a-owner-${run}`), 'owner sale attach target');
+    await mustFail(U.cashier.client.rpc('pos_attach_customer',
+      { p_order_id: ownerSale.order_id, p_customer_id: cust }), 'cashier attach unauthorized order');
     await mustFail(U.cashier.client.rpc('pos_delete_customer', { p_customer_id: cust }),
       'cashier delete customer', /owner\/admin/);
     const outsiderRows = await must(U.outsider.client.from('pos_customers').select('id'), 'outsider customers');
@@ -986,7 +1011,12 @@ async function main() {
     assert(pnl.cash_flow && pnl.balance_sheet_items, 'cash flow + balance items separate');
     await mustFail(M.rpc('management_pnl_report',
       { p_workspace_id: biz, p_from_date: '2026-01-01', p_to_date: '2027-12-31' }),
-      'manager pnl', /owner\/admin/);
+      'manager pnl', /full business P&L is owner only/);
+    for (const [label, client] of [['admin', U.admin.client], ['cashier', U.cashier.client], ['outsider', U.outsider.client]]) {
+      await mustFail(client.rpc('management_pnl_report',
+        { p_workspace_id: biz, p_from_date: '2026-01-01', p_to_date: '2027-12-31' }),
+        `${label} pnl denied`, /full business P&L is owner only|not authorized|not a member/);
+    }
     const ageing = await must(M.rpc('supplier_ageing_report',
       { p_workspace_id: biz, p_as_of: '2027-02-01' }), 'ageing');
     assert(Array.isArray(ageing.suppliers), 'ageing suppliers array');
@@ -1021,6 +1051,52 @@ async function main() {
     const pnl=await must(U.owner.client.rpc('management_pnl_report',range),'pnl024');
     assert(pnl.balance_sheet_items && 'inventory_known_value_paise' in pnl.balance_sheet_items,'known valuation');
     return `known=${pnl.balance_sheet_items.inventory_known_value_paise} uncosted=${pnl.balance_sheet_items.inventory_uncosted_qty_milli}`;});
+
+
+  // 017.4 extended mig17 coverage
+  await check('017.4 cashier A/B own-order isolation + dashboard scope', async () => {
+    const aOrders = await must(U.cashier.client.rpc('pos_orders_for_caller', { p_workspace_id: biz }), 'A orders');
+    const bOrders = await must(U.cashierb.client.rpc('pos_orders_for_caller', { p_workspace_id: biz }), 'B orders');
+    assert(aOrders.every(o => o.created_by === U.cashier.id), 'A only own');
+    assert(bOrders.every(o => o.created_by === U.cashierb.id), 'B only own');
+    assert(!bOrders.some(o => aOrders.some(a => a.id === o.id)), 'no A/B overlap');
+    const dash = await must(U.cashier.client.rpc('pos_dashboard_summary', { p_workspace_id: biz }), 'cashier dashboard');
+    assert(dash.store_today === null && dash.balances === null, 'cashier no store/balances');
+    const mgrDash = await must(U.manager.client.rpc('pos_dashboard_summary', { p_workspace_id: biz }), 'manager dashboard');
+    assert(mgrDash.store_today && mgrDash.balances === null, 'manager store, no balances');
+    return `A=${aOrders.length} B=${bOrders.length} dashboard scoped`;
+  });
+  await check('017.4 stock confidentiality + cross-workspace + cutoff denial', async () => {
+    const cat = await must(U.cashier.client.rpc('pos_catalogue', { p_workspace_id: biz }), 'catalogue');
+    assert(cat.length > 0 && cat.every(r => 'stock_status' in r && !('stock_quantity' in r) && !('cost_paise' in r)), 'status only, no qty/cost');
+    await mustFail(U.cashier.client.rpc('pos_catalogue', { p_workspace_id: biz2 }), 'cross-workspace catalogue', /not authorized/);
+    // 017.5: .single() masked RLS zero-row filtering as a generic
+    // PostgREST coerce error. Prove denial by unchanged value instead.
+    const before = await must(U.owner.client.from('business_profiles').select('workspace_id,business_day_cutoff').eq('workspace_id', biz), 'owner read cutoff');
+    assert(before.length === 1, `exactly one business profile, got ${before.length}`);
+    const originalCutoff = before[0].business_day_cutoff;
+    const attempt = originalCutoff === '04:00:00' ? '05:00:00' : '04:00:00';
+    const mgr = await U.manager.client.from('business_profiles').update({ business_day_cutoff: attempt }).eq('workspace_id', biz).select('workspace_id,business_day_cutoff');
+    assert(mgr.error ? /only the workspace owner|row-level security|permission/.test(mgr.error.message) : mgr.data.length === 0,
+      `manager cutoff denial: error=${mgr.error?.message} rows=${mgr.data?.length}`);
+    const afterMgr = await must(U.owner.client.from('business_profiles').select('business_day_cutoff').eq('workspace_id', biz), 'owner re-read cutoff');
+    assert(afterMgr.length === 1 && afterMgr[0].business_day_cutoff === originalCutoff, 'cutoff unchanged after manager attempt');
+    const ownerChange = await must(U.owner.client.from('business_profiles').update({ business_day_cutoff: attempt }).eq('workspace_id', biz).select('business_day_cutoff'), 'owner cutoff change');
+    assert(ownerChange.length === 1 && ownerChange[0].business_day_cutoff === attempt, 'owner cutoff change succeeds');
+    const restored = await must(U.owner.client.from('business_profiles').update({ business_day_cutoff: originalCutoff }).eq('workspace_id', biz).select('business_day_cutoff'), 'owner cutoff restore');
+    assert(restored.length === 1 && restored[0].business_day_cutoff === originalCutoff, 'cutoff restored');
+    const audits = await must(U.owner.client.from('audit_records').select('action,actor_id').eq('workspace_id', biz).eq('action', 'business_profile.cutoff_changed'), 'cutoff audits');
+    assert(audits.length >= 2 && audits.every(a => a.actor_id === U.owner.id), 'cutoff audit records owner-only');
+    const tzBefore = await must(U.owner.client.from('workspaces').select('id,timezone').eq('id', biz), 'owner read timezone');
+    assert(tzBefore.length === 1, 'exactly one workspace');
+    const tzAttempt = tzBefore[0].timezone === 'UTC' ? 'Asia/Kolkata' : 'UTC';
+    const cashTz = await U.cashier.client.from('workspaces').update({ timezone: tzAttempt }).eq('id', biz).select('id,timezone');
+    assert(cashTz.error ? /only the workspace owner|row-level security|permission/.test(cashTz.error.message) : cashTz.data.length === 0,
+      `cashier timezone denial: error=${cashTz.error?.message} rows=${cashTz.data?.length}`);
+    const tzAfter = await must(U.owner.client.from('workspaces').select('timezone').eq('id', biz), 'owner re-read timezone');
+    assert(tzAfter.length === 1 && tzAfter[0].timezone === tzBefore[0].timezone, 'timezone unchanged after cashier attempt');
+    return `catalogue status-only, cross-workspace denied, manager cutoff ${mgr.error ? 'explicit denial' : 'zero-row RLS'} + unchanged, owner change/restore/audit ok, cashier timezone denied + unchanged`;
+  });
 
 
   const passed = results.filter(r => r.ok).length;

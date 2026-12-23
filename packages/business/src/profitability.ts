@@ -64,7 +64,9 @@ export function assertProfitabilityRole(role: Role) {
   if (role === "cashier") throw new Error("Cashiers cannot access profitability, costs or margins");
 }
 export function assertBusinessPnlRole(role: Role) {
-  if (role !== "owner" && role !== "admin") throw new Error("Business P&L is owner/admin only");
+  // Directive 014C: management P&L is owner-only. Profitability and
+  // supplier ageing remain manager+ (assertProfitabilityRole).
+  if (role !== "owner") throw new Error("Business P&L is owner only");
 }
 
 export interface ProfitabilityReport {
@@ -316,7 +318,7 @@ export function supplierAgeingCsv(pos: PosState, input: { workspaceId: string; a
   return lines.join("\n") + "\n";
 }
 
-/** Orbis One management P&L (owner/admin). Cash flow & balance items separate. */
+/** Orbis One management P&L (owner only, Directive 014C). Cash flow & balance items separate. */
 export function managementPnl(pos: PosState, ledger: LedgerState, input: {
   businessWorkspaceId: string; fromDate: string; toDate: string; role: Role; timezone?: string;
 }) {

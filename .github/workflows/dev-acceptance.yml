@@ -1,0 +1,67 @@
+name: Dev acceptance (018)
+
+# Directive 018: genuine JWT acceptance against the 
+# orbis-dev project ONLY. Branch-restricted push trigger
+# (workflow_dispatch would not register from a non-default branch).
+# Fictional identities/data only; publishable key only, never service-role.
+on:
+  push:
+    branches: [fix/v1.0.1-authorization-hardening]
+    paths:
+      - ".github/workflows/dev-acceptance.yml"
+      - "supabase/tests/acceptance-live.mjs"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dev-acceptance
+  cancel-in-progress: false
+
+jobs:
+  acceptance:
+    # Fail closed on any other repository or ref.
+    if: >-
+      github.repository == 'notme6390/orbis' &&
+      github.ref == 'refs/heads/fix/v1.0.1-authorization-hardening'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Exact target guard (fail closed, before any DB operation)
+        env:
+          SUPABASE_URL: ${{ secrets.ORBIS_E2E_SUPABASE_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.ORBIS_E2E_SUPABASE_PUBLISHABLE_KEY }}
+        run: |
+          if [ "$SUPABASE_URL" != "https://xqpnndiyueowuklpwjil.supabase.co" ]; then
+            echo "::error::ORBIS_E2E_SUPABASE_URL is missing or does not exactly match the authorized orbis-dev target. Refusing to run."
+            exit 1
+          fi
+          if [ -z "$SUPABASE_PUBLISHABLE_KEY" ]; then
+            echo "::error::ORBIS_E2E_SUPABASE_PUBLISHABLE_KEY is missing. Refusing to run."
+            exit 1
+          fi
+          echo "Target guard PASS: orbis-dev (xqpnndiyueowuklpwjil), publishable key present (value not printed)."
+
+      - uses: actions/checkout@v4
+
+      - name: Record tested source SHA
+        run: 'echo "Tested source (github.sha): $GITHUB_SHA"'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - run: npm ci
+
+      - name: Live acceptance against orbis-dev (fictional data, genuine JWTs)
+        env:
+          SUPABASE_URL: ${{ secrets.ORBIS_E2E_SUPABASE_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.ORBIS_E2E_SUPABASE_PUBLISHABLE_KEY }}
+        run: |
+          # Re-assert the exact target immediately before execution.
+          if [ "$SUPABASE_URL" != "https://xqpnndiyueowuklpwjil.supabase.co" ]; then
+            echo "::error::Target changed after guard. Refusing to run."
+            exit 1
+          fi
+          node supabase/tests/acceptance-live.mjs

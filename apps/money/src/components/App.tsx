@@ -17,7 +17,7 @@ import { demoSeed, WORKSPACE_ID } from "@/lib/seed";
 import * as db from "@/lib/supabase-data";
 
 const VIEWS = [
-  { id: "dashboard", label: "Dashboard" }, { id: "transactions", label: "Transactions" },
+  { id: "dashboard", label: "Dashboard" }, { id: "transactions", label: "Transactions", mobileLabel: "Ledger" },
   { id: "accounts", label: "Accounts" }, { id: "budgets", label: "Budgets" },
   { id: "goals", label: "Goals" }, { id: "recurring", label: "Bills & Subs" },
   { id: "debts", label: "Debts" }, { id: "reports", label: "Reports" },
@@ -55,16 +55,27 @@ function MoneyApp({ user }: { user: { id: string; email: string } }) {
   const [workspaceId, setWorkspaceId] = useState(WORKSPACE_ID);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  // Directive 016.1 shell-first (POS ORB-088 model): once session +
+  // personal membership are known, the shell/nav renders and ledger
+  // tables load behind a skeleton. Keyed by user id so a previous
+  // account's shell never renders for a new account. Access-revoked
+  // (no personal membership) never sets this — error screen, no nav.
+  const [shellScope, setShellScope] = useState<{ userId: string; workspaceId: string } | null>(null);
 
   const state = SUPABASE_MODE ? remote : local;
   const reload = async () => {
     if (!SUPABASE_MODE) return;
     try {
-      const r = await db.loadPersonalLedger();
+      const r = await db.loadPersonalLedger(user.id, (wsId) => {
+        setWorkspaceId(wsId);
+        setShellScope({ userId: user.id, workspaceId: wsId });
+      });
       setWorkspaceId(r.workspaceId); setRemote(r.state);
     } catch (e) { setError(e instanceof Error ? e.message : "Failed to load data"); }
   };
-  useEffect(() => { void reload(); }, []);
+  useEffect(() => { setRemote(null); setShellScope(null); void reload(); },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [user.id]);
 
   const apply = (next: LedgerState) => { if (!SUPABASE_MODE) setLocal(next); };
   const run = async (fn: () => Promise<void> | void, okMsg?: string) => {
@@ -74,6 +85,25 @@ function MoneyApp({ user }: { user: { id: string; email: string } }) {
   };
 
   if (!hydrated || !state) {
+    // Shell-first: membership confirmed for THIS user — render nav with
+    // a loading skeleton (or the load error + Retry inside the shell).
+    if (hydrated && SUPABASE_MODE && shellScope?.userId === user.id) {
+      return (
+        <Shell appName="Orbis Money" tagline="Intelligent Personal Finance" views={VIEWS} view={view} setView={setView}
+          userLabel={user.email} onSignOut={signOut} layout="sidebar" icons={VIEW_ICONS}>
+          <p className="eyebrow mb-3">Loading Orbis Money…</p>
+          {error ? (
+            <div role="alert" className="rounded-[4px] border border-red-500/40 bg-red-500/10 p-4">
+              <p className="text-sm font-semibold">Could not load your workspace.</p>
+              <p className="mt-1 text-sm">{error}</p>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <button type="button" className="btn" onClick={() => { setError(""); void reload(); }}>Retry</button>
+                <button type="button" className="btn-ghost" onClick={() => void signOut()}>Sign out</button>
+              </div>
+            </div>
+          ) : <Skeleton label="Loading Orbis Money" rows={4} />}
+        </Shell>);
+    }
     return (
       <main className="mx-auto max-w-3xl p-8">
         <p className="eyebrow mb-3">Loading Orbis Money…</p>
@@ -81,9 +111,15 @@ function MoneyApp({ user }: { user: { id: string; email: string } }) {
           <div role="alert" className="rounded-[4px] border border-red-500/40 bg-red-500/10 p-4">
             <p className="text-sm font-semibold">Could not load your workspace.</p>
             <p className="mt-1 text-sm">{error}</p>
-            <button type="button" className="btn mt-3" onClick={() => { setError(""); void reload(); }}>Retry</button>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <button type="button" className="btn" onClick={() => { setError(""); void reload(); }}>Retry</button>
+              <button type="button" className="btn-ghost" onClick={() => void signOut()}>Sign out</button>
+            </div>
           </div>
-        ) : <Skeleton label="Loading Orbis Money" rows={4} />}
+        ) : (<>
+          <Skeleton label="Loading Orbis Money" rows={4} />
+          <button type="button" className="btn-ghost mt-4" onClick={() => void signOut()}>Sign out</button>
+        </>)}
       </main>);
   }
   const ws = workspaceId;
@@ -755,7 +791,7 @@ function Reports({ state, ws, month, catName, metrics }: {
       </Card>
       <Card>
         <h2 className="section-title mb-2">Income vs expenses — {year}</h2>
-        <div className="overflow-x-auto"><table className="w-full text-sm">
+        <div className="table-scroll overflow-x-auto" tabIndex={0} role="region" aria-label="Income versus expenses by month, scrollable"><table className="w-full text-sm">
           <thead><tr><th className="py-1">Month</th><th className="num">Income</th><th className="num">Expenses</th><th className="num">Savings</th><th className="num">Rate</th></tr></thead>
           <tbody>{months.map((m) => { const f = monthlyFlows(state, ws, m); const sav = f.incomePaise - f.expensePaise;
             return <tr key={m} className="border-t border-slate-100 dark:border-slate-800">

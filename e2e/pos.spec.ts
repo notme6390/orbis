@@ -33,8 +33,8 @@ test.describe("Orbis POS core", () => {
   test("@smoke checkout shows fictional café seed, empty cart, no page errors", async ({ page }) => {
     const errors = trackPageErrors(page);
     await page.goto("/");
-    await expect(page).toHaveTitle("Orbis POS — ORBIS");
-    await expect(page.getByText("Demo mode", { exact: true })).toBeVisible();
+    await expect(page).toHaveTitle("Orbis POS — Smart Business Management | ORBIS");
+    await expect(page.getByRole("note", { name: "Demo mode notice" })).toBeVisible();
     await expect(page.getByText("Demo Café (fictional)").first()).toBeVisible();
     await expect(page.getByRole("button", { name: /^Cappuccino / })).toBeVisible();
     await expect(page.getByRole("button", { name: /^Brownie .*Stock: 3/ })).toBeVisible();
@@ -260,7 +260,8 @@ test.describe("Orbis POS failure paths", () => {
 
   test("cashier role: limited nav, 10% discount cap, no refunds", async ({ page }) => {
     await page.goto("/");
-    // Owner makes a sale first so there is an order a cashier must not refund.
+    // Owner makes a sale first: Directive 014C — it is not the cashier's
+    // own sale, so it must not appear in cashier orders or dashboard.
     await addToCart(page, "Espresso");
     await completeSale(page);
 
@@ -270,9 +271,22 @@ test.describe("Orbis POS failure paths", () => {
     await expect(nav.getByRole("button", { name: "Reports", exact: true })).toBeHidden();
     await expect(nav.getByRole("button", { name: "Settings & Staff", exact: true })).toBeHidden();
 
+    await navTo(page, "Dashboard");
+    await expect(page.getByText("My sales today").first()).toBeVisible();
+    await expect(page.getByText("Today's sales (net)")).toBeHidden();
+    await expect(page.getByText(/by payment method/)).toBeHidden();
+    await expect(page.getByText("Business cash + bank")).toBeHidden();
+
     await navTo(page, "Orders & Invoices");
-    const order = page.locator("li").filter({ hasText: "INV-0001" });
-    await expect(order.getByRole("button", { name: "Refund", exact: true })).toBeHidden();
+    await expect(page.locator("li").filter({ hasText: "INV-0001" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Refund", exact: true })).toBeHidden();
+
+    await navTo(page, "Products");
+    await expect(page.getByRole("button", { name: "Archive" }).first()).toBeHidden();
+    await expect(page.getByRole("heading", { name: "Add product" })).toBeHidden();
+
+    await navTo(page, "Customers");
+    await expect(page.getByRole("button", { name: "Export CSV" })).toBeHidden();
 
     await navTo(page, "Checkout");
     await addToCart(page, "Pasta Alfredo"); // ₹350; 10% cap = ₹35

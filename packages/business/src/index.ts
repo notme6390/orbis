@@ -8,6 +8,7 @@
  * Finalized invoices are immutable snapshots. Checkout is idempotent and posts
  * a ledger entry to the business workspace (sale) so Orbis One can consolidate.
  */
+export * from "./authorization";
 export * from "./pdf";
 export * from "./inventory";
 export * from "./recipes";
@@ -19,6 +20,7 @@ import {
   type LedgerState, type Transaction,
 } from "@orbis/personal";
 import { planConsumption } from "./recipes";
+import { sanitizeCustomerSnapshot } from "./authorization";
 import { postStockMovement, wacCostPaise, cumulativeSharePaise, costCoverageBps } from "./inventory";
 
 /**
@@ -57,6 +59,8 @@ export interface BusinessProfile {
   taxId: string; currency: "INR"; timezone: string; receiptFooter: string;
   invoicePrefix: string; defaultTaxBps: number;
   defaultPricingMode?: PricingMode;
+  /** Business-day cutoff "HH:MM" (ORB-104/110); owner-only to change. */
+  businessDayCutoff?: string;
 }
 export interface PosCategory { id: string; workspaceId: string; name: string; archivedAt: string | null; }
 /** Stage B costing: direct finished-good stock, recipe ingredients, or untracked. */
@@ -72,6 +76,12 @@ export interface PosProduct {
   /** ORB-018 cutover timestamp; set exactly once by the migration. */
   stockMigratedAt?: string | null;
   isAvailable: boolean; archivedAt: string | null;
+  /**
+   * Server-computed stock status for cashier catalogue rows (ORB-103):
+   * present when stockQty is deliberately withheld (null) by
+   * pos_catalogue. Manager+ rows carry the exact stockQty instead.
+   */
+  stockStatus?: "untracked" | "out_of_stock" | "low_stock" | "in_stock";
 }
 export interface CartLine { productId: string; quantity: number; }
 export interface OrderItemSnapshot {
@@ -206,7 +216,7 @@ export interface StaffInvitation {
   status: "pending" | "accepted" | "cancelled" | "expired";
   acceptedBy?: string | null; createdAt: string;
 }
-export interface HeldOrder { id: string; label: string; lines: CartLine[]; orderType: "dine_in" | "takeaway"; createdAt: string; }
+export interface HeldOrder { id: string; label: string; lines: CartLine[]; orderType: "dine_in" | "takeaway"; createdAt: string; /** Creator (014C): cashiers only see/resume their own held orders. Absent in legacy demo data. */ createdBy?: string; /** Scope stamps (014C.1): cashier held orders clear on workspace/day change. Absent in legacy demo data (manager-only). */ workspaceId?: string; businessDate?: string; }
 
 export interface InventoryAdjustment {
   id: string; workspaceId: string; productId: string;
@@ -319,13 +329,30 @@ export interface CheckoutInput {
 export function checkout(
   pos: PosState, ledger: LedgerState, input: CheckoutInput,
 ): { pos: PosState; ledger: LedgerState; order: PosOrder; invoice: PosInvoice; duplicate: boolean } {
+  // Replay contract (ORB-105, mirrors pos_checkout): the payload hash
+  // covers the sale payload only — not actor/role/business date — so an
+  // authorized retry (same cashier same day, or manager+) replays, while
+  // a cashier replaying another cashier's or a previous-day order is
+  // denied generically before any payload comparison or result leak.
   const fingerprint = payloadFingerprint("pos_checkout", {
+    workspaceId: input.workspaceId,
+    lines: [...input.lines].sort((a, b) => a.productId.localeCompare(b.productId)),
+    discountPaise: input.discountPaise, orderType: input.orderType,
+    paymentMethod: input.paymentMethod, tenderedPaise: input.tenderedPaise ?? null,
+    ledgerAccountId: input.ledgerAccountId,
+  });
+  const legacyFingerprint = payloadFingerprint("pos_checkout", {
     ...input, idempotencyKey: undefined,
     lines: [...input.lines].sort((a, b) => a.productId.localeCompare(b.productId)),
   });
   const dupOrder = pos.orders.find((o) => o.workspaceId === input.workspaceId && o.idempotencyKey === input.idempotencyKey);
   if (dupOrder) {
-    if (dupOrder.payloadHash && dupOrder.payloadHash !== fingerprint) {
+    if (input.role === "cashier"
+        && (dupOrder.createdBy !== input.actorId || dupOrder.businessDate !== input.businessDate)) {
+      throw new Error("Checkout could not be completed with this idempotency key");
+    }
+    if (dupOrder.payloadHash && dupOrder.payloadHash !== fingerprint
+        && dupOrder.payloadHash !== legacyFingerprint) {
       throw new Error("Idempotency key reused with a different payload");
     }
     if (!dupOrder.payloadHash) {
@@ -398,7 +425,10 @@ export function checkout(
     businessDate: input.businessDate, createdAt: new Date().toISOString(), refundReason: null,
     refundBusinessDate: null, refundedPaise: 0, refundedDiscountPaise: 0, refundedTaxPaise: 0, payloadHash: fingerprint,
     customerId: customer?.id ?? null,
-    customerSnapshot: customer ? { name: customer.name, phone: customer.phone, email: customer.email } : null,
+    customerSnapshot: customer
+      ? sanitizeCustomerSnapshot(
+          { name: customer.name, phone: customer.phone, email: customer.email }, input.role)
+      : null,
   };
   const seq = nextPos.nextInvoiceSeq;
   const invoice: PosInvoice = {
@@ -1359,13 +1389,14 @@ const cleanContact = (v: string | undefined, label: string, max: number) => {
   return t;
 };
 export function createCustomer(pos: PosState, ledger: LedgerState,
-  input: { workspaceId: string; name: string; phone?: string; email?: string; notes?: string; actorId: string },
+  input: { workspaceId: string; name: string; phone?: string; email?: string; notes?: string; actorId: string; role?: Role },
 ): { pos: PosState; ledger: LedgerState; customer: PosCustomer } {
   assertWorkspaceWritable(ledger, input.workspaceId);
   const name = cleanContact(input.name, "Customer name", 120);
   if (!name) throw new Error("Customer name is required");
   const phone = cleanContact(input.phone, "Phone", 32);
-  const email = cleanContact(input.email, "Email", 160);
+  // Cashier-created customers are minimised to name + phone (ORB-106).
+  const email = input.role === "cashier" ? "" : cleanContact(input.email, "Email", 160);
   if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error("Customer email is invalid");
   if (phone && !/^[+\d][\d\s-]{5,30}$/.test(phone)) throw new Error("Customer phone is invalid");
   const dup = (pos.customers ?? []).find((c) => c.workspaceId === input.workspaceId && !c.archivedAt
@@ -1375,7 +1406,7 @@ export function createCustomer(pos: PosState, ledger: LedgerState,
   const nextLedger: LedgerState = JSON.parse(JSON.stringify(ledger));
   const now = new Date().toISOString();
   const customer: PosCustomer = { id: uid("cust"), workspaceId: input.workspaceId, name,
-    phone, email, notes: cleanContact(input.notes, "Notes", 500),
+    phone, email, notes: input.role === "cashier" ? "" : cleanContact(input.notes, "Notes", 500),
     archivedAt: null, anonymizedAt: null, createdAt: now, updatedAt: now };
   nextPos.customers = [...(nextPos.customers ?? []), customer];
   nextLedger.audit.push({ id: uid("aud"), workspaceId: input.workspaceId, actorId: input.actorId,
@@ -1389,7 +1420,9 @@ export function searchCustomers(pos: PosState, workspaceId: string, query: strin
     && (!q || c.name.toLowerCase().includes(q) || c.phone.includes(q) || c.email.toLowerCase().includes(q)))
     .sort((a, b) => a.name.localeCompare(b.name));
 }
-export function customerHistory(pos: PosState, workspaceId: string, customerId: string) {
+export function customerHistory(pos: PosState, workspaceId: string, customerId: string, role?: Role) {
+  // Directive 014C: cashiers get minimum/masked lookup only — no history/totals.
+  if (role === "cashier") throw new Error("Cashiers cannot view customer history or totals");
   const customer = (pos.customers ?? []).find((c) => c.id === customerId && c.workspaceId === workspaceId);
   if (!customer) throw new Error("Customer not found in this workspace");
   const orders = pos.orders.filter((o) => o.workspaceId === workspaceId && o.customerId === customerId)
@@ -1429,7 +1462,9 @@ export function deleteCustomer(pos: PosState, ledger: LedgerState,
     entityType: "pos_customer", entityId: input.customerId, detail: "", createdAt: now });
   return { pos: nextPos, ledger: nextLedger, anonymized: hasHistory };
 }
-export function exportCustomersCsv(pos: PosState, workspaceId: string): string {
+export function exportCustomersCsv(pos: PosState, workspaceId: string, role?: Role): string {
+  // Directive 014C: no CSV exports for cashiers.
+  if (role === "cashier") throw new Error("Cashiers cannot export CSV data");
   const esc = (v: string) => `"${v.replace(/"/g, '""')}"`;
   const rows = [["name", "phone", "email", "orders", "total_spent_paise", "total_refunded_paise"]];
   for (const c of searchCustomers(pos, workspaceId, "")) {

@@ -82,12 +82,39 @@ test.describe("Supabase auth (env-gated, fictional test account)", () => {
       testInfo.annotations.push({ type: "auth-timing", description:
         `${key} goto-to-form=${tSubmit - t0}ms signin-to-nav=${Date.now() - tSubmit}ms` });
       await expect(page.getByText("Supabase mode", { exact: true })).toBeVisible();
+      // Directive 016.1: nav alone is not enough (shell-first renders nav
+      // before tables load) — expected content must finish loading and
+      // be usable, with no loading skeleton remaining.
+      const contentHeading = { money: "Your money, at a glance", pos: "Business at a glance", one: "One financial universe" }[key];
+      // PM Fix5 refinement: heading/nav can render early (shell-first), so
+      // also require the data-ready hero region, which only renders once
+      // workspace data has loaded, containing an actual formatted amount.
+      const dataReady = {
+        money: page.getByRole("region", { name: "Net worth summary" }),
+        pos: page.getByRole("region", { name: /^(Today net sales|My sales today)$/ }),
+        one: page.getByRole("region", { name: "Combined net position summary" }),
+      }[key];
+      // POS defaults to Checkout, not Dashboard (016.1 fix5): navigate to
+      // the dashboard view first so the heading assertion tests loaded
+      // content, not the default view choice.
+      if (key === "pos") await page.getByRole("navigation", { name: "Main" })
+        .getByRole("button", { name: "Dashboard", exact: true }).click();
+      await expect(page.getByRole("heading", { name: contentHeading })).toBeVisible();
+      await expect(dataReady).toBeVisible();
+      await expect(dataReady).toContainText("₹");
+      await expect(page.getByText(/Loading Orbis (Money|POS|One)/)).toBeHidden();
 
       const tReload = Date.now();
       await page.reload();
       await expect(page.getByRole("navigation", { name: "Main" })).toBeVisible();
       testInfo.annotations.push({ type: "auth-timing", description:
         `${key} reload-to-nav=${Date.now() - tReload}ms` });
+      if (key === "pos") await page.getByRole("navigation", { name: "Main" })
+        .getByRole("button", { name: "Dashboard", exact: true }).click();
+      await expect(page.getByRole("heading", { name: contentHeading })).toBeVisible();
+      await expect(dataReady).toBeVisible();
+      await expect(dataReady).toContainText("₹");
+      await expect(page.getByText(/Loading Orbis (Money|POS|One)/)).toBeHidden();
 
       await signOut(page);
       await page.reload();

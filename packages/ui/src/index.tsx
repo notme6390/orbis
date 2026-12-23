@@ -1,5 +1,7 @@
 import React from "react";
 
+export * from "./auth-gate";
+
 /** ORBIS Observatory tokens (010.1). CSS vars in globals.css are runtime source. */
 export const tokens = {
   midnight: "#0C1A24", emerald: "#0B7A55", snow: "#F7F4EE",
@@ -81,6 +83,17 @@ export function nextFocusIndex(count: number, current: number, shift: boolean): 
   if (current < 0) return shift ? count - 1 : 0;
   return (current + (shift ? -1 : 1) + count) % count;
 }
+/**
+ * Accessible name for responsive nav (016.2, axe label-content-name-mismatch):
+ * the visible mobile label must be contained in the accessible name.
+ * "Ledger" + "Transactions" -> "Ledger — Transactions"; labels already
+ * containing the mobile label ("Orders" in "Orders & Invoices") stay as-is.
+ */
+export function navAccessibleName(label: string, mobileLabel?: string): string {
+  if (!mobileLabel || label.toLowerCase().includes(mobileLabel.toLowerCase())) return label;
+  return `${mobileLabel} — ${label}`;
+}
+
 /** Accessible dialog: Esc closes, Tab trapped, focus moves in and returns. */
 export function Dialog({ open, title, onClose, children }: { open: boolean; title: string; onClose: () => void; children: React.ReactNode }) {
   const ref = React.useRef<HTMLDivElement>(null);
@@ -166,10 +179,10 @@ export function BarChart({ title, data }: { title: string; data: { label: string
               </g> ); })}
           </svg>
           <details className="muted mt-1 text-xs">
-            <summary className="cursor-pointer">Data table</summary>
-            <table className="mt-1 w-full"><tbody>
+            <summary className="flex min-h-[44px] cursor-pointer items-center">Data table</summary>
+            <div className="table-scroll overflow-x-auto" tabIndex={0} role="region" aria-label={`${title} data table, scrollable`}><table className="mt-1 w-full"><tbody>
               {data.map((d) => <tr key={d.label}><td>{d.label}</td><td className="text-right">{d.display}</td></tr>)}
-            </tbody></table>
+            </tbody></table></div>
           </details>
         </>
       )}

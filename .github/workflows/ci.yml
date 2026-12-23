@@ -1,5 +1,12 @@
 name: CI
+# Directive 016 Phase C: added isolated `sql` job (PGlite, no connected
+# database, no secrets). Existing build/e2e/e2e-auth jobs preserved.
+# Browser verification lives in verification.yml (local production builds,
+# fictional demo data). No pull_request_target anywhere; no deployment,
+# connected-migration or service-role credentials in this workflow.
 on: [push, pull_request]
+permissions:
+  contents: read
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -49,7 +56,7 @@ jobs:
           path: |
             playwright-report/
             test-results/
-          retention-days: 14
+          retention-days: 7
           if-no-files-found: ignore
   e2e-auth:
     # ORB-008: Supabase-mode auth e2e. Fictional accounts are created
@@ -69,6 +76,11 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # Serialize auth provisioning across push+PR runs: simultaneous
+    # fictional signups against the shared test project rate-limit.
+    concurrency:
+      group: orbis-e2e-auth-provisioning
+      cancel-in-progress: false
     permissions:
       contents: read
     steps:
@@ -140,3 +152,52 @@ jobs:
           path: test-results/junit.xml
           retention-days: 7
           if-no-files-found: ignore
+
+  sql:
+    # Directive 016 Phase C: isolated SQL verification on embedded
+    # Postgres (PGlite, exact-pinned devDependency; npm ci installs the
+    # lockfile version). `npm run test:sql` chains, in order:
+    #   partial refunds (006), 007A, 007B, 007B.2 Stage A, Stage B,
+    #   Stage B closure, Stage C, 014C authorization, 014C.1 compatibility.
+    # Every suite applies migrations to a throwaway in-process database
+    # with fictional data and exits non-zero on failure, so any failure
+    # fails this job (no `|| true`, no continue-on-error). No secrets are
+    # referenced and Supabase env vars are blanked: this job cannot reach
+    # a connected database. Connected acceptance stays in
+    # live-acceptance.yml / the e2e-auth job above, unchanged.
+    name: SQL (PGlite, isolated)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      NEXT_PUBLIC_SUPABASE_URL: ""
+      NEXT_PUBLIC_SUPABASE_ANON_KEY: ""
+      SUPABASE_URL: ""
+      SUPABASE_ANON_KEY: ""
+      SUPABASE_SERVICE_ROLE_KEY: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - name: Assert PGlite is exact-pinned and matches the lockfile install
+        run: |
+          node -e '
+            const fs = require("fs");
+            const declared = JSON.parse(fs.readFileSync("package.json", "utf8"))
+              .devDependencies["@electric-sql/pglite"];
+            const installed = JSON.parse(fs.readFileSync(
+              "node_modules/@electric-sql/pglite/package.json", "utf8")).version;
+            if (!/^\d+\.\d+\.\d+$/.test(declared)) {
+              console.error(`PGlite must be exact-pinned, found: ${declared}`);
+              process.exit(1);
+            }
+            if (declared !== installed) {
+              console.error(`PGlite pin ${declared} != installed ${installed}`);
+              process.exit(1);
+            }
+            console.log(`PGlite pinned and installed: ${installed}`);
+          '
+      - name: SQL suites (authorization, compatibility, Stage A/B/closure/C, 007A, 007B, partial refunds)
+        run: npm run test:sql

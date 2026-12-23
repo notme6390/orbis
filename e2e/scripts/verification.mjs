@@ -40,7 +40,8 @@ const APPS = [
     views: ["Consolidated Overview", "Personal", "Business", "Owner Transfers", "Unified History", "Reconciliation", "Settings"] },
 ];
 const VIEWPORTS = [
-  { id: "360", width: 360, height: 740 }, { id: "390", width: 390, height: 844 },
+  { id: "320", width: 320, height: 700 }, { id: "360", width: 360, height: 740 },
+  { id: "390", width: 390, height: 844 }, { id: "412", width: 412, height: 915 },
   { id: "834", width: 834, height: 1112 }, { id: "1024x768", width: 1024, height: 768 },
   { id: "1440", width: 1440, height: 900 },
 ];
@@ -65,7 +66,7 @@ async function enterDemo(page, app) {
 
 async function navTo(page, label) {
   const nav = page.getByRole("navigation", { name: "Main" });
-  const button = nav.getByRole("button", { name: label, exact: true });
+  const button = nav.locator(`button[data-nav-label="${label}"]`); // 016.2 accessible-name prefix
   for (let attempt = 0; attempt < 20; attempt++) {
     if ((await button.getAttribute("aria-current").catch(() => null)) === "page") return;
     if (!(await button.isVisible().catch(() => false))) {
@@ -108,8 +109,88 @@ async function axeScan(page, app, view, vp, theme) {
   const counts = { critical: 0, serious: 0, moderate: 0, minor: 0 };
   for (const v of result.violations) if (v.impact in counts) counts[v.impact] += 1;
   register.axe.push({ app: app.key, view, viewport: vp.id, theme, counts, ...result });
-  if (counts.critical + counts.serious > 0)
-    register.failures.push(`axe ${app.key}/${view}/${theme}: ${counts.critical} critical, ${counts.serious} serious`);
+  if (counts.critical + counts.serious > 0) {
+    const detail = result.violations.filter((v) => v.impact === "critical" || v.impact === "serious")
+      .map((v) => `${v.id}(${v.impact},${v.nodes} nodes: ${v.nodeDetail.map((n) => `${n.target.join(" ")} [${n.failureSummary.replace(/\s+/g, " ").slice(0, 200)}]`).join(" | ")})`).join("; ");
+    register.failures.push(`axe ${app.key}/${view}/${vp.id}/${theme}: ${counts.critical} critical, ${counts.serious} serious — ${detail}`);
+  }
+}
+
+
+// ORB-121/122/125: no mid-word wrapping, clipped or obscured controls.
+async function visualChecks(page, app, vp, theme) {
+  if (vp.width > 412) return;
+  const issues = await page.evaluate((expected) => {
+    const out = [];
+    const visible = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden"; };
+    const navButtons = [...document.querySelectorAll('nav[aria-label="Main"] button')].filter(visible);
+    const roleButtons = [...document.querySelectorAll('[role="group"][aria-label="Acting role"] button')].filter(visible);
+    // PM Fix5 refinement: never PASS vacuously — the expected controls
+    // must actually be present before labels can be declared unbroken.
+    // Mobile bottom nav shows 4 primary views + More; POS primary view
+    // must also expose both acting-role controls (ORB-121).
+    if (navButtons.length < 5)
+      out.push(`expected >=5 visible nav buttons, found ${navButtons.length}`);
+    if (!navButtons.some((el) => (el.getAttribute("aria-label") || "") === expected.primary))
+      out.push(`expected primary nav button "${expected.primary}" not visible`);
+    if (expected.key === "pos") {
+      for (const role of ["owner", "cashier"])
+        if (!roleButtons.some((el) => (el.textContent || "").trim().toLowerCase() === role))
+          out.push(`expected acting-role button "${role}" not visible`);
+    }
+    const targets = [...navButtons, ...roleButtons];
+    // 016.2 regression: visible nav text must be contained in aria-label
+    // (axe label-content-name-mismatch; Money "Ledger" vs "Transactions").
+    for (const el of navButtons) {
+      const aria = (el.getAttribute("aria-label") || "").trim();
+      const vis = [...el.querySelectorAll("span")].filter(visible).map((x) => (x.textContent || "").trim()).filter(Boolean).pop() || "";
+      if (aria && vis && !aria.toLowerCase().includes(vis.toLowerCase()))
+        out.push(`label-content-name-mismatch: visible "${vis}" not in accessible name "${aria}"`);
+    }
+    for (const el of targets) {
+      const name = (el.getAttribute("aria-label") || el.textContent || "").trim();
+      const r = el.getBoundingClientRect();
+      if (r.left < -1 || r.right > innerWidth + 1) out.push(`${name}: clipped horizontally`);
+      if (el.scrollWidth > el.clientWidth + 1) out.push(`${name}: content wider than button (${el.scrollWidth}>${el.clientWidth})`);
+      // Single-word visible label wrapping to 2+ lines = mid-word break.
+      // Measure the TEXT range, not the element box: role buttons have no
+      // label span and a 44px min-height touch target, so element height
+      // (44px) vs line-height (~16px) false-positived every role button
+      // (016.1 fix5). Range rects are grouped into visual lines by
+      // vertical overlap (PM Fix5 refinement): multiple fragments on the
+      // SAME line (nested spans, icon+text) are one line; only fragments
+      // on distinct lines count as wrapping.
+      const label = [...el.querySelectorAll("span")].filter(visible).pop() || el;
+      const words = (label.textContent || "").trim().split(/\s+/).filter(Boolean);
+      if (words.length === 1) {
+        const range = document.createRange();
+        range.selectNodeContents(label);
+        const rects = [...range.getClientRects()].filter((x) => x.width > 0 && x.height > 0)
+          .sort((a, b) => a.top - b.top || a.left - b.left);
+        const lines = [];
+        for (const rect of rects) {
+          const line = lines.find((l) =>
+            rect.top < l.bottom - Math.min(rect.height, l.bottom - l.top) / 2 &&
+            rect.bottom > l.top + Math.min(rect.height, l.bottom - l.top) / 2);
+          if (line) { line.top = Math.min(line.top, rect.top); line.bottom = Math.max(line.bottom, rect.bottom); }
+          else lines.push({ top: rect.top, bottom: rect.bottom });
+        }
+        if (lines.length > 1)
+          out.push(`${name}: single word wrapped (${lines.length} text lines)`);
+      }
+      const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+      if (cy >= 0 && cy <= innerHeight) {
+        const hit = document.elementFromPoint(cx, cy);
+        if (hit && hit !== el && !el.contains(hit)) out.push(`${name}: obscured by ${hit.tagName}`);
+      }
+      if (r.height < 44) out.push(`${name}: touch target ${Math.round(r.height)}px < 44`);
+    }
+    return out;
+  }, { key: app.key, primary: app.primary });
+  check(`visual-wrap-${app.key}-${vp.id}-${theme}`, issues.length ? "FAIL" : "PASS",
+    issues.length ? issues.join("; ") : `nav/role labels unbroken, unclipped, unobscured at ${vp.width}px ${theme}`);
+  if (issues.length) register.failures.push(`visual ${app.key} ${vp.id}/${theme}: ${issues.join("; ")}`);
 }
 
 async function newPage(browser, vp, theme, touch = false) {
@@ -126,7 +207,7 @@ const browser = await chromium.launch();
 try {
   for (const app of APPS) {
     // Auth gate capture (before demo entry), desktop + mobile, light.
-    for (const vp of [VIEWPORTS[4], VIEWPORTS[1]]) {
+    for (const vp of [VIEWPORTS[6], VIEWPORTS[2]]) {
       const { context, page } = await newPage(browser, vp, "light");
       await page.goto(app.url + "/", { waitUntil: "domcontentloaded" });
       await page.getByRole("button", { name: "Enter demo workspace" })
@@ -138,7 +219,7 @@ try {
 
     // All views, desktop light + axe per view (ORB-067/071).
     {
-      const vp = VIEWPORTS[4];
+      const vp = VIEWPORTS[6];
       const { context, page } = await newPage(browser, vp, "light");
       await enterDemo(page, app);
       for (const view of app.views) {
@@ -161,6 +242,7 @@ try {
           await navTo(page, app.primary);
           await page.waitForTimeout(400);
           await shot(page, app, app.primary, vp, theme);
+          await visualChecks(page, app, vp, theme);
           if (theme === "dark" || vp.id === "390") await axeScan(page, app, app.primary, vp, theme);
         } catch (e) { register.failures.push(`${app.key}/${app.primary} ${vp.id}/${theme}: ${e.message}`); }
         await context.close();
@@ -169,12 +251,12 @@ try {
 
     // Touch emulation (ORB-058/066): tap primary nav + (POS) product tile.
     {
-      const vp = VIEWPORTS[1];
+      const vp = VIEWPORTS[2];
       const { context, page } = await newPage(browser, vp, "light", true);
       try {
         await enterDemo(page, app);
         const nav = page.getByRole("navigation", { name: "Main" });
-        const target = nav.getByRole("button", { name: app.views[1] || app.primary, exact: true });
+        const target = nav.locator(`button[data-nav-label="${app.views[1] || app.primary}"]`);
         if (await target.isVisible().catch(() => false)) {
           await target.tap();
           await page.waitForTimeout(400);
@@ -200,7 +282,7 @@ try {
     // activate, reload for controller, and check the offline shell. A null
     // registration after the wait is a FAIL, not BLOCKED.
     {
-      const { context, page } = await newPage(browser, VIEWPORTS[4], "light");
+      const { context, page } = await newPage(browser, VIEWPORTS[6], "light");
       try {
         await enterDemo(page, app);
         const pwa = await page.evaluate(async () => {
@@ -242,7 +324,7 @@ try {
 
     // Demo session: sign out, browser back must not restore protected nav.
     {
-      const { context, page } = await newPage(browser, VIEWPORTS[4], "light");
+      const { context, page } = await newPage(browser, VIEWPORTS[6], "light");
       try {
         await enterDemo(page, app);
         await page.getByRole("button", { name: "Sign out" }).click();
@@ -259,7 +341,7 @@ try {
 
   // POS counter: populated cart at 1024x768, complete sale, orders (ORB-038/068).
   {
-    const app = APPS[1]; const vp = VIEWPORTS[3];
+    const app = APPS[1]; const vp = VIEWPORTS[5];
     const { context, page } = await newPage(browser, vp, "light");
     try {
       await enterDemo(page, app);
@@ -287,6 +369,17 @@ try {
   await browser.close();
 }
 
+{
+  // 016.2 evidence-register correction: credit populated POS captures that
+  // already exist in this run instead of listing checkout as missing.
+  const views = register.screenshots.filter((x) => x.app === "pos").map((x) => `${x.view} ${x.viewport}/${x.theme}`);
+  const credited = ["Checkout populated (touch) 390/light", "Checkout populated counter 1024x768/light", "Orders after completed sale 1024x768/light"]
+    .filter((v) => views.includes(v));
+  check("screenshot-coverage-pos-populated", credited.length === 3 ? "PASS" : "FAIL",
+    `credited existing captures: ${credited.join("; ") || "none"} (populated checkout mobile 390 + desktop/counter 1024x768, completed-sale orders)`);
+}
+check("portfolio-captures-orb125", "DEFERRED",
+  "Credited above: populated POS checkout (mobile touch 390 + counter 1024x768) and orders after completed sale. Still missing: invoice detail/PDF, refund, credit note, procurement, recipe costing, supplier ageing, One cashier-restriction, secondary-view mobile/dark portfolio captures (ORB-125).");
 check("auth-expired-network", "BLOCKED",
   "Demo-mode run has no Supabase session; expired-session/network-recovery evidence belongs to the e2e-auth CI job with fictional identities. Not faked here.");
 check("physical-device-pwa", "DEFERRED", "Install on Android/iOS hardware is a manual release gate; CI covers manifest/SW only.");

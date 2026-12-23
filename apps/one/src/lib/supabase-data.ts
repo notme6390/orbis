@@ -23,13 +23,41 @@ export async function loadMemberships() {
     };
   });
 }
-export async function fetchWorkspaceLedger(workspaceId: string) {
+export async function fetchWorkspaceLedger(
+  workspaceId: string, opts?: { ledgerRows?: boolean },
+) {
   const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
+  // Directive 014C: cashiers get account names only — no transactions or
+  // entries reach the client, so balances/flows cannot be derived.
+  // Manager/admin keep operational ledger rows (balances/P&L UI-hidden);
+  // the owner keeps everything.
+  const ledgerRows = opts?.ledgerRows !== false;
+  const skipped = async () => ({ data: [] as never[], error: null });
+  // Cashier account names via settlement RPC (ORB-103/107); the scoped
+  // direct-read policy is the pre-migration-17 fallback.
+  const cashierAccounts = async () => {
+    const rpc = await sb.rpc("pos_settlement_accounts", { p_workspace_id: workspaceId });
+    if (!rpc.error) {
+      return { data: ((rpc.data ?? []) as Record<string, unknown>[]).map((r) => ({
+        id: r.account_id, workspace_id: workspaceId, name: r.account_name,
+        account_type: r.account_type, kind: r.kind, archived_at: null,
+      })), error: null };
+    }
+    return sb.from("financial_accounts")
+      .select("id,workspace_id,name,account_type,kind,archived_at")
+      .eq("workspace_id", workspaceId).eq("kind", "asset").is("archived_at", null);
+  };
   const [accounts, categories, transactions, entries] = await Promise.all([
-    sb.from("financial_accounts").select("*").eq("workspace_id", workspaceId),
-    sb.from("categories").select("*").eq("workspace_id", workspaceId),
-    sb.from("transactions").select("*").eq("workspace_id", workspaceId).order("occurred_on", { ascending: false }),
-    sb.from("entries").select("*, transactions!inner(workspace_id)").eq("transactions.workspace_id", workspaceId),
+    ledgerRows
+      ? sb.from("financial_accounts").select("*").eq("workspace_id", workspaceId)
+      : cashierAccounts(),
+    ledgerRows ? sb.from("categories").select("*").eq("workspace_id", workspaceId) : skipped(),
+    ledgerRows
+      ? sb.from("transactions").select("*").eq("workspace_id", workspaceId).order("occurred_on", { ascending: false })
+      : skipped(),
+    ledgerRows
+      ? sb.from("entries").select("*, transactions!inner(workspace_id)").eq("transactions.workspace_id", workspaceId)
+      : skipped(),
   ]);
   for (const r of [accounts, categories, transactions, entries]) if (r.error) throw r.error;
   return { accounts: accounts.data ?? [], categories: categories.data ?? [], transactions: transactions.data ?? [], entries: entries.data ?? [] };
@@ -66,7 +94,7 @@ export async function rpcReverseOwnerTransfer(groupId: string, reason: string, i
   if (error) throw error;
 }
 
-// Directive 007B.2 Stage C: management P&L (owner/admin RPC).
+// Directive 007B.2 Stage C / 014C: management P&L (owner-only RPC).
 export async function rpcManagementPnl(workspaceId: string, fromDate: string, toDate: string) {
   const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
   const { data, error } = await sb.rpc("management_pnl_report",

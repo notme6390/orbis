@@ -1,18 +1,25 @@
 {
   "name": "Orbis POS",
-  "short_name": "POS",
-  "description": "Smart Business Management \u2014 ORBIS",
+  "short_name": "Orbis POS",
+  "description": "Caf\u00e9 POS and business management: checkout, orders, inventory and reports. Public demo uses fictional data.",
   "id": "/",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
+  "display_override": [
+    "standalone",
+    "minimal-ui"
+  ],
   "orientation": "any",
+  "lang": "en",
+  "dir": "ltr",
   "background_color": "#F7F4EE",
   "theme_color": "#0C1A24",
   "categories": [
     "finance",
     "business"
   ],
+  "prefer_related_applications": false,
   "icons": [
     {
       "src": "/icon-192.png",
@@ -37,6 +44,22 @@
       "sizes": "any",
       "type": "image/svg+xml",
       "purpose": "any"
+    }
+  ],
+  "screenshots": [
+    {
+      "src": "/screenshots/checkout-wide.png",
+      "sizes": "1024x768",
+      "type": "image/png",
+      "form_factor": "wide",
+      "label": "Orbis POS checkout (fictional demo caf\u00e9)"
+    },
+    {
+      "src": "/screenshots/checkout-narrow.png",
+      "sizes": "390x844",
+      "type": "image/png",
+      "form_factor": "narrow",
+      "label": "Orbis POS checkout on mobile (fictional demo caf\u00e9)"
     }
   ]
 }

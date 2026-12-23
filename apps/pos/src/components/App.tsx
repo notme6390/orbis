@@ -1,10 +1,10 @@
 "use client";
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { formatINR, parseRupees, toCsv } from "@orbis/money";
 import {
   computeCheckout, checkout, refundPartial, computePartialRefund, remainingRefundable,
   dailySales, posSalesReport, posTaxSummary, refundReportEntries, adjustInventory,
-  priorRefundsFor, reverseCreditNote, createCustomer, searchCustomers, customerHistory,
+  priorRefundsFor, reverseCreditNote, createCustomer, customerHistory,
   deleteCustomer, exportCustomersCsv, invoicePdf, creditNotePdf,
   createSupplier, updateSupplier, setSupplierArchived, searchSuppliers,
   exportSuppliersCsv, supplierHistory, canInvite, createStaffInvitation,
@@ -20,12 +20,20 @@ import {
   inventoryAnalytics, supplierAgeingCsv, periodRange, recordStockCountObservation,
   type BaseUnit, type InventoryKind, type CostingMode, type WastageKind,
   type Recipe, type StockMovementType, type PurchaseOrderStatus,
-  type CartLine, type PosInvoice, type PosOrder, type CreditNote,
+  canAdministerProducts, canChangeBusinessDaySettings, canExportCsv,
+  canViewBusinessBalances, canViewManagementPnl,
+  cashierOwnSalesToday, customerLookupForRole, scopeOrdersForRole,
+  stockLabelForRole, stockStatus, stockStatusLabel, businessDateAt,
+  lastBusinessDatesEnding, pruneHeldOrders, sanitizeCustomerSnapshot,
+  visibleHeldOrders, CASHIER_CUSTOMER_LOOKUP_MIN_QUERY,
+  posViewIdsForRole, posSessionScopeAction, isSessionExpiredError,
+  shouldRefreshPosOnViewEntry, workspaceAccessState, NO_WORKSPACE_MESSAGE,
+  type PosSessionScope,
+  type CartLine, type HeldOrder, type PosInvoice, type PosOrder, type CreditNote,
   type RefundCondition, type RefundSelection, type Role, type CreditNoteReversalMode, type PricingMode,
 } from "@orbis/business";
 import {
-  accountBalance, postTransaction, uid, monthlyFlows,
-  dateInTimezone, currentMonthInTimezone, lastBusinessDates, emptyLedger,
+  accountBalance, postTransaction, uid, monthlyFlows, emptyLedger,
   type LedgerState,
 } from "@orbis/personal";
 import { Card, Stat, EmptyState, BarChart, Skeleton, NoticeBanner } from "@orbis/ui";
@@ -36,7 +44,7 @@ import * as db from "@/lib/supabase-data";
 
 const VIEWS = [
   { id: "dashboard", label: "Dashboard" }, { id: "checkout", label: "Checkout" },
-  { id: "orders", label: "Orders & Invoices" }, { id: "products", label: "Products" },
+  { id: "orders", label: "Orders & Invoices", mobileLabel: "Orders" }, { id: "products", label: "Products" },
   { id: "customers", label: "Customers" }, { id: "suppliers", label: "Suppliers" }, { id: "inventory", label: "Inventory" }, { id: "expenses", label: "Expenses" }, { id: "reports", label: "Reports" },
   { id: "settings", label: "Settings & Staff" },
 ];
@@ -70,20 +78,99 @@ export default function App() {
   return <AuthGate appName="Orbis POS">{(user) => <PosApp user={user} />}</AuthGate>;
 }
 
+function safePosRole(role: string): Role {
+  return (["owner", "admin", "manager", "cashier"] as const)
+    .includes(role as Role) ? role as Role : "cashier";
+}
+
 function PosApp({ user }: { user: { id: string; email: string } }) {
   const [view, setView] = useState("checkout");
   const [local, setLocal, hydrated] = useLocalState<PosAppState>("orbis-pos-demo-v1", demoSeed);
   const [remote, setRemote] = useState<PosAppState | null>(null);
   const [workspaceId, setWorkspaceId] = useState(BIZ_WS);
   const [error, setError] = useState(""); const [notice, setNotice] = useState("");
+  const [noWorkspace, setNoWorkspace] = useState(false);
   const state = SUPABASE_MODE ? remote : local;
+  // Directive 014C: track the loaded (user, workspace, role) scope so a
+  // role/workspace/user change clears the previous scope's data before
+  // refetching — stale broader data is never rendered under a narrower role.
+  const loadedScopeRef = useRef<string | null>(null);
+  // ORB-104: server business date is the single "today" for dashboard,
+  // totals, history, invoice/payment/customer surfaces and reprints.
+  const [serverBusinessDate, setServerBusinessDate] = useState<string | null>(null);
+  const businessDateRef = useRef<string | null>(null);
+  const workspaceRef = useRef<{ id: string; timezone: string } | null>(null);
+  // Held orders are client-local. Connected mode keeps them in memory
+  // (never persisted with customer data); demo mode uses local state.
+  const [held, setHeld] = useState<HeldOrder[]>([]);
+  const heldScopeRef = useRef<{ workspaceId: string; role: Role; actorId: string;
+    businessDate: string } | null>(null);
+  const [, setDayTick] = useState(0);
+  // ORB-088 shell-first: once session + membership (role) are known the
+  // permission-filtered shell/nav renders; view data loads behind a
+  // per-view skeleton instead of gating nav on every table query.
+  // Keyed by user id so a previous account's role can never render for
+  // a new account (multi-tab account switch, ORB-111).
+  const [shellScope, setShellScope] = useState<PosSessionScope | null>(null);
+  const shellScopeRef = useRef<PosSessionScope | null>(null);
+  const reloadInFlightRef = useRef<Promise<void> | null>(null);
+  const reloadQueuedRef = useRef(false);
+  const lastLoadedAtRef = useRef<number | null>(null);
+  const revalidatingRef = useRef(false);
+  const clearSessionScope = () => {
+    setRemote(null); setShellScope(null); shellScopeRef.current = null;
+    setHeld([]); heldScopeRef.current = null;
+    loadedScopeRef.current = null; lastLoadedAtRef.current = null;
+  };
 
-  const reload = async () => {
+  const reloadOnce = async (createIfMissing = false) => {
     if (!SUPABASE_MODE) return;
     try {
-      const { workspaceId: wsId, role, timezone, archivedAt } = await db.loadBusinessWorkspace();
+      // AuthGate already server-validated this user; passing the id
+      // avoids a second sequential auth.getUser() round trip (ORB-088).
+      const membership = await db.loadBusinessWorkspace(user.id,
+        { createIfMissing });
+      if (workspaceAccessState(membership !== null) === "no-workspace") {
+        // Removed staff / never provisioned: clear any previous scope
+        // and show access-revoked. No workspace is auto-created.
+        clearSessionScope(); setNoWorkspace(true); setError("");
+        return;
+      }
+      setNoWorkspace(false);
+      const { workspaceId: wsId, role, timezone, archivedAt } = membership!;
+      // Preserve the real membership role (Decision 04): admin/manager must
+      // never be presented as owner.
+      const safeRole: Role = safePosRole(role);
+      const nextScope = `${user.id}:${wsId}:${safeRole}`;
+      if (loadedScopeRef.current !== null && loadedScopeRef.current !== nextScope) {
+        setRemote(null); setError(""); setNotice("");
+      }
+      loadedScopeRef.current = nextScope;
+      // Session + membership known: shell/nav may render now (ORB-088),
+      // filtered to this role, while data loads behind the skeleton.
+      const nextShellScope = { userId: user.id, workspaceId: wsId, role: safeRole };
+      shellScopeRef.current = nextShellScope;
+      setShellScope(nextShellScope);
       setWorkspaceId(wsId);
-      const t = await db.fetchPosTables(wsId);
+      workspaceRef.current = { id: wsId, timezone };
+      // ORB-104: ask the server for the current business date (timezone +
+      // cutoff) before loading, so every surface agrees at midnight/cutoff.
+      const { businessDate: serverDate } =
+        await db.rpcCurrentBusinessDate(wsId, timezone);
+      const prevHeldScope = heldScopeRef.current;
+      const nextHeldScope = { workspaceId: wsId, role: safeRole,
+        actorId: user.id, businessDate: serverDate };
+      setHeld((h) => pruneHeldOrders(h, prevHeldScope, nextHeldScope));
+      heldScopeRef.current = nextHeldScope;
+      if (businessDateRef.current !== null
+          && businessDateRef.current !== serverDate) {
+        setNotice(`Business day rolled over to ${serverDate}; data refreshed.`);
+      }
+      businessDateRef.current = serverDate;
+      setServerBusinessDate(serverDate);
+      const t = await db.fetchPosTables(wsId, {
+        role: safeRole, userId: user.id, businessDate: serverDate,
+      });
       const base = demoSeed();
       const pos = {
         ...base.pos,
@@ -97,6 +184,7 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
           receiptFooter: ((t.profile as Record<string, unknown>).receipt_footer as string) ?? "Thank you",
           invoicePrefix: "INV-", defaultTaxBps: 500,
           defaultPricingMode: ((t.profile as Record<string, unknown>).default_pricing_mode as PricingMode) ?? "tax_exclusive",
+          businessDayCutoff: String((t.profile as Record<string, unknown>).business_day_cutoff ?? "00:00").slice(0, 5),
         } : { ...base.pos.profile, workspaceId: wsId, name: "My Business", timezone },
         categories: (t.categories as Record<string, unknown>[]).map((c) => ({ id: c.id as string, workspaceId: wsId, name: c.name as string, archivedAt: (c.archived_at as string | null) ?? null })),
         products: (t.products as Record<string, unknown>[]).map((p) => ({
@@ -109,6 +197,7 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
           costingMode: (p.costing_mode as CostingMode | null) ?? undefined,
           inventoryItemId: (p.inventory_item_id as string | null) ?? null,
           stockMigratedAt: (p.stock_migrated_at as string | null) ?? null,
+          stockStatus: (p.stock_status as PosAppState["pos"]["products"][0]["stockStatus"]) ?? undefined,
         })),
         orders: (t.orders as Record<string, unknown>[]).map((o) => ({
           id: o.id as string, workspaceId: wsId, status: (o.status === "refunded" || o.status === "partially_refunded" ? o.status : "completed") as "completed" | "partially_refunded" | "refunded",
@@ -135,7 +224,11 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
           refundedPaise: Number(o.refunded_paise ?? 0),
           payloadHash: (o.payload_hash as string | null) ?? undefined,
           customerId: (o.customer_id as string | null) ?? null,
-          customerSnapshot: (o.customer_snapshot as { name: string; phone: string; email: string } | null) ?? null,
+          // Defense in depth (ORB-106): cashier state never holds a full
+          // snapshot, even if a fallback path returned one.
+          customerSnapshot: sanitizeCustomerSnapshot(
+            (o.customer_snapshot as { name: string; phone: string; email: string } | null) ?? null,
+            safeRole),
         })),
         invoices: (t.invoices as Record<string, unknown>[]).map((i) => {
           // SQL snapshot keys are snake_case; map to the domain snapshot shape.
@@ -465,20 +558,109 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
           accountId: e.account_id as string, amountPaise: Number(e.amount_paise),
         })),
       };
-      // Preserve the real membership role (Decision 04): admin/manager must
-      // never be presented as owner.
-      const safeRole: Role = (["owner", "admin", "manager", "cashier"] as const)
-        .includes(role as Role) ? role as Role : "cashier";
       setRemote({ pos, ledger, role: safeRole });
-    } catch (e) { setError(e instanceof Error ? e.message : "Failed to load business data"); }
+      lastLoadedAtRef.current = Date.now();
+    } catch (e) {
+      // Expired/invalid session: clear every trace of the previous
+      // scope instead of leaving restricted data on screen (ORB-111).
+      // Other failures keep the shell (if established) with Retry.
+      if (isSessionExpiredError(e)) clearSessionScope();
+      setError(e instanceof Error ? e.message : "Failed to load business data");
+    }
   };
-  useEffect(() => { void reload(); }, []);
+  // Coalesce concurrent reloads (ORB-088): initial load, view entry,
+  // mutation completion, rollover and revalidation used to race full
+  // multi-table reloads. A reload requested while one is in flight
+  // queues exactly one rerun, so post-mutation freshness is preserved
+  // without duplicate parallel loads.
+  const reload = (): Promise<void> => {
+    if (!SUPABASE_MODE) return Promise.resolve();
+    if (reloadInFlightRef.current) {
+      reloadQueuedRef.current = true;
+      return reloadInFlightRef.current;
+    }
+    const loop = (async () => {
+      do {
+        reloadQueuedRef.current = false;
+        await reloadOnce();
+      } while (reloadQueuedRef.current);
+    })();
+    reloadInFlightRef.current = loop;
+    void loop.finally(() => {
+      if (reloadInFlightRef.current === loop) reloadInFlightRef.current = null;
+    });
+    return loop;
+  };
+  // Reload (with scope clearing above) whenever the signed-in user changes.
+  useEffect(() => { clearSessionScope(); setError(""); setNotice(""); void reload(); },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [user.id]);
   // Re-fetch when entering a data view so Orders/Reports never show the
   // pre-sale/pre-refund snapshot if a mutation reload raced navigation.
   useEffect(() => {
-    if (["orders", "reports", "dashboard"].includes(view)) void reload();
+    // ORB-088: no duplicate full reload when data just loaded (initial
+    // load / mutation reload) or a load is already in flight.
+    if (["orders", "reports", "dashboard"].includes(view)
+        && shouldRefreshPosOnViewEntry({
+          lastLoadedAtMs: lastLoadedAtRef.current, nowMs: Date.now(),
+          loadInFlight: reloadInFlightRef.current !== null,
+        })) void reload();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view]);
 
+  // Open-across-boundary refresh (ORB-104): poll + focus/visibility
+  // recheck; a changed server business date reloads scoped data and
+  // prunes cashier held orders (in reload). Demo recomputes locally.
+  useEffect(() => {
+    const check = () => {
+      if (!SUPABASE_MODE) { setDayTick((n) => n + 1); return; }
+      const wsRef = workspaceRef.current;
+      if (!wsRef || !businessDateRef.current || revalidatingRef.current) return;
+      revalidatingRef.current = true;
+      void (async () => {
+        try {
+          // ORB-111 active-session revalidation (60s poll + focus/
+          // visibility): one membership query, no workspace creation.
+          // Removal/demotion/promotion/workspace or account switch
+          // clears the previous scope's data before reloading; an
+          // unchanged scope costs no data reload (ORB-088).
+          const membership = await db.loadBusinessMembership(user.id);
+          const nextScope: PosSessionScope | null = membership
+            ? { userId: user.id, workspaceId: membership.workspaceId,
+                role: safePosRole(membership.role) }
+            : null;
+          if (posSessionScopeAction(shellScopeRef.current, nextScope)
+              === "clear-and-reload") {
+            clearSessionScope(); setError(""); setNotice("");
+            void reload();
+            return;
+          }
+          const { businessDate: d } =
+            await db.rpcCurrentBusinessDate(wsRef.id, wsRef.timezone);
+          if (d !== businessDateRef.current) void reload();
+        } catch (e) {
+          if (isSessionExpiredError(e)) {
+            clearSessionScope();
+            setError("Session expired — sign in again.");
+          }
+          /* transient failure: keep current screen, next poll retries */
+        } finally { revalidatingRef.current = false; }
+      })();
+    };
+    const timer = window.setInterval(check, 60_000);
+    const onVisible = () => { if (document.visibilityState === "visible") check(); };
+    window.addEventListener("focus", check);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => { window.clearInterval(timer);
+      window.removeEventListener("focus", check);
+      document.removeEventListener("visibilitychange", onVisible); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user.id]);
+
+  const createBusinessExplicitly = async () => {
+    setError(""); setNoWorkspace(false);
+    await reloadOnce(true);
+  };
   const run = async (fn: () => Promise<void> | void, ok?: string) => {
     setError(""); setNotice("");
     try { await fn(); if (ok) setNotice(ok); }
@@ -487,24 +669,86 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
   };
   const apply = (next: PosAppState) => { if (!SUPABASE_MODE) setLocal(next); };
 
-  if (!hydrated || !state) return (
+  if (!hydrated || !state) {
+    // ORB-088 shell-first: session + membership already verified, so
+    // render the permission-filtered shell/nav with a per-view
+    // skeleton (or Retry) while data loads. No view data, aggregates
+    // or unauthorized views are shown. Without a verified scope for
+    // this exact user, fall through to the plain loading screen.
+    const earlyScope = SUPABASE_MODE && hydrated
+      && shellScope?.userId === user.id ? shellScope : null;
+    if (earlyScope) {
+      const earlyIds = posViewIdsForRole(earlyScope.role, VIEWS.map((v) => v.id));
+      const earlyViews = VIEWS.filter((v) => earlyIds.includes(v.id));
+      const earlyView = earlyViews.some((v) => v.id === view) ? view : "checkout";
+      return (
+        <Shell appName="Orbis POS" tagline="Smart Business Management" accent="#B45309"
+          views={earlyViews} view={earlyView} setView={setView}
+          userLabel={`${user.email} (${earlyScope.role})`} onSignOut={signOut}
+          layout="sidebar" icons={VIEW_ICONS}>
+          <div className="mb-3">
+            <p className="eyebrow">Orbis POS</p>
+            <h2 className="font-display mt-0.5 text-[26px] font-semibold leading-tight sm:text-4xl">
+              {earlyScope.role === "cashier" && earlyView === "dashboard"
+                ? "My sales today" : VIEW_META[earlyView]?.title}</h2>
+          </div>
+          {error ? (
+            <div role="alert" className="rounded-[4px] border border-red-500/40 bg-red-500/10 p-4">
+              <p className="text-sm font-semibold">Could not load your workspace data.</p>
+              <p className="mt-1 text-sm">{error}</p>
+              <button type="button" className="btn mt-3" onClick={() => { setError(""); void reload(); }}>Retry</button>
+            </div>
+          ) : <Skeleton label={`Loading ${VIEW_META[earlyView]?.title ?? "Orbis POS"}`} rows={4} />}
+        </Shell>);
+    }
+    return (
       <main className="mx-auto max-w-3xl p-8">
-        <p className="eyebrow mb-3">Loading Orbis POS…</p>
-        {error ? (
+        <p className="eyebrow mb-3">Orbis POS</p>
+        {noWorkspace ? (
+          <div role="alert" className="rounded-[4px] border border-red-500/40 bg-red-500/10 p-4">
+            <p className="text-sm font-semibold">Access revoked — no workspace</p>
+            <p className="mt-1 text-sm">{NO_WORKSPACE_MESSAGE}</p>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <button type="button" className="btn" onClick={() => void reload()}>Check again</button>
+              <button type="button" className="btn-ghost" onClick={() => void createBusinessExplicitly()}>Create my own business workspace</button>
+              <button type="button" className="btn-ghost" onClick={signOut}>Sign out</button>
+            </div>
+          </div>
+        ) : error ? (
           <div role="alert" className="rounded-[4px] border border-red-500/40 bg-red-500/10 p-4">
             <p className="text-sm font-semibold">Could not load your workspace.</p>
             <p className="mt-1 text-sm">{error}</p>
-            <button type="button" className="btn mt-3" onClick={() => { setError(""); void reload(); }}>Retry</button>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <button type="button" className="btn" onClick={() => { setError(""); void reload(); }}>Retry</button>
+              <button type="button" className="btn-ghost" onClick={() => void signOut()}>Sign out</button>
+            </div>
           </div>
-        ) : <Skeleton label="Loading Orbis POS" rows={4} />}
+        ) : (<>
+          <Skeleton label="Loading Orbis POS" rows={4} />
+          <button type="button" className="btn-ghost mt-4" onClick={() => void signOut()}>Sign out</button>
+        </>)}
       </main>);
+  }
   const ws = workspaceId;
   const isCashier = state.role === "cashier";
-  const visibleViews = isCashier
-    ? VIEWS.filter((v) => ["dashboard", "checkout", "orders", "products", "customers"].includes(v.id))
-    : VIEWS;
+  // Demo mirrors the connected policy with a distinct fictional cashier
+  // actor, so owner-made demo sales are not the cashier's "own" sales.
+  const effectiveUser = !SUPABASE_MODE && isCashier
+    ? { ...user, id: "demo-cashier" } : user;
+  const businessDate = SUPABASE_MODE
+    ? (serverBusinessDate ?? businessDateAt(
+        state.pos.profile.timezone, state.pos.profile.businessDayCutoff))
+    : businessDateAt(state.pos.profile.timezone, state.pos.profile.businessDayCutoff);
+  const scopeKey = `${ws}:${state.role}:${effectiveUser.id}:${businessDate}`;
+  const visibleIds = posViewIdsForRole(state.role, VIEWS.map((v) => v.id));
+  const visibleViews = VIEWS.filter((v) => visibleIds.includes(v.id));
   const effectiveView = visibleViews.some((v) => v.id === view) ? view : "checkout";
-  const today = dailySales(state.pos, ws, dateInTimezone(state.pos.profile.timezone));
+  // Store aggregates are never computed for a cashier (014C): the cashier
+  // dashboard is own-current-day sales only, in demo and connected mode.
+  const today = isCashier ? null : dailySales(state.pos, ws, businessDate);
+  const mySales = isCashier
+    ? cashierOwnSalesToday(state.pos, { workspaceId: ws, actorId: effectiveUser.id, businessDate })
+    : null;
   const accounts = state.ledger.accounts.filter((a) => a.workspaceId === ws && !a.archivedAt);
 
   return (
@@ -512,22 +756,54 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
       userLabel={`${user.email} (${state.role})`} onSignOut={signOut} layout="sidebar" icons={VIEW_ICONS}>
       {error && <NoticeBanner kind="error">{error}</NoticeBanner>}
       {notice && <NoticeBanner kind="notice">{notice}</NoticeBanner>}
-      <div className="no-print mb-2 flex flex-nowrap items-center gap-2 overflow-x-auto text-xs sm:mb-4 sm:flex-wrap sm:text-sm">
-        <span className="chip bg-slate-200 dark:bg-slate-800">{state.pos.profile.name}</span>
-        <span>Acting role:</span>
+      <div className="no-print mb-2 flex flex-wrap items-center gap-x-3 gap-y-2 text-xs sm:mb-3 sm:text-sm">
+        <span className="chip max-w-full break-words bg-slate-200 dark:bg-slate-800">{state.pos.profile.name}</span>
+        <div className="flex max-w-full flex-wrap items-center gap-2" role="group" aria-label="Acting role">
+        <span className="shrink-0 whitespace-nowrap">Acting role:</span>
         {(["owner", "cashier"] as const).map((r) => (
-          <button key={r} disabled={SUPABASE_MODE} onClick={() => apply({ ...state, role: r })}
-            className={`chip capitalize ${state.role === r ? "" : "bg-slate-200 dark:bg-slate-800"}`} style={state.role === r ? { background: "var(--accent)", color: "var(--accent-ink)" } : undefined}>{r}</button>
+          <button key={r} disabled={SUPABASE_MODE} onClick={() => {
+            // Role switch clears notices and any view the new role cannot
+            // see; keyed views below remount, dropping cart/selection/search.
+            setError(""); setNotice("");
+            if (r === "cashier" && !posViewIdsForRole("cashier", VIEWS.map((v) => v.id)).includes(view)) setView("checkout");
+            apply({ ...state, role: r });
+          }}
+            aria-pressed={state.role === r}
+            className={`chip min-h-[44px] shrink-0 whitespace-nowrap px-3 capitalize ${state.role === r ? "" : "bg-slate-200 dark:bg-slate-800"}`} style={state.role === r ? { background: "var(--accent)", color: "var(--accent-ink)" } : undefined}>{r}</button>
         ))}
-        <span className="hidden text-xs text-slate-500 sm:inline">{SUPABASE_MODE ? "Role from workspace membership." : "Demo role switch — cashier limits apply (10% discount cap, no refunds/expenses/settings edits)."}</span>
+        </div>
+        <span className="hidden text-xs text-slate-500 sm:inline">{SUPABASE_MODE ? "Role from workspace membership." : "Demo role switch — cashier sees only their own sales today (10% discount cap, no refunds/expenses/settings/exports)."}</span>
       </div>
 
       <div className="mb-3">
         <p className="eyebrow">Orbis POS · {state.pos.profile.name}</p>
-        <h2 className="font-display mt-0.5 text-[26px] font-semibold leading-tight sm:text-4xl">{VIEW_META[effectiveView]?.title}</h2>
-        <p className="muted mt-0.5 max-w-xl text-[13px] leading-snug sm:text-sm">{VIEW_META[effectiveView]?.hint}</p>
+        <h2 className="font-display mt-0.5 text-[26px] font-semibold leading-tight sm:text-4xl">{isCashier && effectiveView === "dashboard" ? "My sales today" : VIEW_META[effectiveView]?.title}</h2>
+        <p className="muted mt-0.5 max-w-xl text-[13px] leading-snug sm:text-sm">{isCashier && effectiveView === "dashboard" ? "Your own orders for the current business day only." : VIEW_META[effectiveView]?.hint}</p>
       </div>
-      {effectiveView === "dashboard" && (
+      {effectiveView === "dashboard" && isCashier && mySales && (
+        <div className="space-y-4">
+          <section className="hero-panel p-4 sm:p-6" aria-label="My sales today">
+            <div className="relative z-10 flex flex-wrap items-end justify-between gap-3">
+              <div><p className="text-[11px] font-bold uppercase tracking-[.16em] text-amber-300">My sales today · {mySales.businessDate}</p>
+              <p className="font-display mt-1 text-4xl font-semibold tabular-nums sm:text-5xl">{formatINR(mySales.totalPaise)}</p>
+              <p className="mt-1 text-sm text-slate-300">{mySales.orderCount} order(s) recorded by you today</p></div>
+              <button className="btn" onClick={() => setView("checkout")}>Open checkout</button>
+            </div>
+          </section>
+          <p className="text-xs text-slate-500">Cashier view: only your own orders for the current
+            business day. Store totals, payment breakdowns and balances are manager/owner surfaces.</p>
+          <Card>
+            <h2 className="mb-2 font-semibold">Low stock</h2>
+            {state.pos.products.filter((p) => !p.archivedAt
+              && ["low_stock", "out_of_stock"].includes(p.stockStatus ?? stockStatus(p.stockQty))).length === 0
+              ? <p className="text-sm text-slate-500">No products are low on stock.</p>
+              : <ul className="text-sm">{state.pos.products
+                .filter((p) => !p.archivedAt && ["low_stock", "out_of_stock"].includes(p.stockStatus ?? stockStatus(p.stockQty)))
+                .map((p) => <li key={p.id} className="py-1">{p.name}: <strong>{p.stockStatus ? stockStatusLabel(p.stockStatus) : stockLabelForRole(p.stockQty, state.role)}</strong></li>)}</ul>}
+          </Card>
+        </div>
+      )}
+      {effectiveView === "dashboard" && !isCashier && today && (
         <div className="space-y-4">
           <section className="hero-panel p-4 sm:p-6" aria-label="Today net sales">
             <div className="relative z-10 flex flex-wrap items-end justify-between gap-3">
@@ -537,12 +813,12 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
               <button className="btn" onClick={() => setView("checkout")}>Open checkout</button>
             </div>
           </section>
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <div className={`grid grid-cols-2 gap-3 ${canViewBusinessBalances(state.role) ? "lg:grid-cols-5" : "lg:grid-cols-4"}`}>
             <Stat label="Today's sales (net)" value={formatINR(today.netPaise)} sub={`${today.orderCount} order(s), gross ${formatINR(today.grossPaise)}`} tone="pos" />
             <Stat label="Refunds today" value={formatINR(today.refundsPaise)} sub={`${today.refundCount} refund(s)`} tone={today.refundsPaise ? "neg" : undefined} />
             <Stat label="Tax collected today" value={formatINR(today.taxPaise)} sub="Inside sale totals" />
             <Stat label="Discounts today" value={formatINR(today.discountPaise)} />
-            {!isCashier && <Stat label="Business cash + bank" value={formatINR(accounts.reduce((s, a) => s + accountBalance(state.ledger, a.id), 0))} sub="Ledger-derived" />}
+            {canViewBusinessBalances(state.role) && <div className="col-span-2 lg:col-span-1"><Stat label="Business cash + bank" value={formatINR(accounts.reduce((s, a) => s + accountBalance(state.ledger, a.id), 0))} sub="Ledger-derived · owner only" /></div>}
           </div>
           <Card><BarChart title="Today by payment method (recorded only)"
             data={Object.entries(today.byMethod).map(([k, v]) => ({ label: k.toUpperCase(), value: v, display: formatINR(v) }))} />
@@ -556,30 +832,55 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
           </Card>
         </div>
       )}
-      {effectiveView === "checkout" && <Checkout state={state} ws={ws} user={user} apply={apply} run={run} />}
-      {effectiveView === "orders" && <Orders key={state.role} state={state} ws={ws} user={user} apply={apply} run={run} />}
-      {effectiveView === "products" && <Products state={state} ws={ws} user={user} apply={apply} run={run} />}
-      {effectiveView === "customers" && <Customers state={state} ws={ws} user={user} apply={apply} run={run} />}
-      {effectiveView === "inventory" && <Inventory state={state} ws={ws} user={user} apply={apply} run={run} />}
-      {effectiveView === "suppliers" && <Suppliers state={state} ws={ws} user={user} apply={apply} run={run} />}
-      {effectiveView === "expenses" && <Expenses state={state} ws={ws} user={user} apply={apply} run={run} />}
-      {effectiveView === "reports" && <Reports state={state} ws={ws} />}
-      {effectiveView === "settings" && <Settings state={state} ws={ws} user={user} apply={apply} run={run} setLocal={setLocal} />}
+      {effectiveView === "checkout" && <Checkout key={scopeKey} state={state} ws={ws} user={effectiveUser} apply={apply} run={run} businessDate={businessDate} held={held} setHeld={setHeld} onBusinessDayRollover={() => void reload()} />}
+      {effectiveView === "orders" && <Orders key={scopeKey} state={state} ws={ws} user={effectiveUser} apply={apply} run={run} businessDate={businessDate} />}
+      {effectiveView === "products" && <Products key={scopeKey} state={state} ws={ws} user={effectiveUser} apply={apply} run={run} businessDate={businessDate} />}
+      {effectiveView === "customers" && <Customers key={scopeKey} state={state} ws={ws} user={effectiveUser} apply={apply} run={run} businessDate={businessDate} />}
+      {effectiveView === "inventory" && <Inventory key={scopeKey} state={state} ws={ws} user={effectiveUser} apply={apply} run={run} businessDate={businessDate} />}
+      {effectiveView === "suppliers" && <Suppliers key={scopeKey} state={state} ws={ws} user={effectiveUser} apply={apply} run={run} businessDate={businessDate} />}
+      {effectiveView === "expenses" && <Expenses key={scopeKey} state={state} ws={ws} user={effectiveUser} apply={apply} run={run} businessDate={businessDate} />}
+      {effectiveView === "reports" && <Reports key={scopeKey} state={state} ws={ws} businessDate={businessDate} />}
+      {effectiveView === "settings" && <Settings key={scopeKey} state={state} ws={ws} user={user} apply={apply} run={run} setLocal={setLocal} businessDate={businessDate} />}
     </Shell>
   );
 }
 
 type Ctx = { state: PosAppState; ws: string; apply: (s: PosAppState) => void;
+  businessDate: string;
   run: (fn: () => Promise<void> | void, ok?: string) => Promise<void> };
 
-function Checkout({ state, ws, user, apply, run }: Ctx & { user: { id: string } }) {
+function Checkout({ state, ws, user, apply, run, businessDate, held, setHeld,
+  onBusinessDayRollover }: Ctx & { user: { id: string }; held: HeldOrder[];
+  setHeld: React.Dispatch<React.SetStateAction<HeldOrder[]>>;
+  onBusinessDayRollover: () => void }) {
   const [cart, setCart] = useState<CartLine[]>([]);
   const [search, setSearch] = useState(""); const [catFilter, setCatFilter] = useState("all");
   const [discount, setDiscount] = useState("0"); const [orderType, setOrderType] = useState<"dine_in" | "takeaway">("dine_in");
   const [method, setMethod] = useState<"cash" | "upi" | "card">("cash");
   const [tendered, setTendered] = useState(""); const [accountId, setAccountId] = useState("");
   const [lastInvoice, setLastInvoice] = useState<PosInvoice | null>(null);
-  const [customerId, setCustomerId] = useState("");
+  const [customerId, setCustomerId] = useState(""); const [customerQuery, setCustomerQuery] = useState("");
+  const [lookupResults, setLookupResults] = useState<{ id: string; name: string; phone: string }[]>([]);
+  // Connected cashier lookup is server-side, bounded + masked (ORB-106);
+  // no customer rows are loaded into state. Results clear with the
+  // scope-keyed remount on user/workspace/role/day change.
+  useEffect(() => {
+    if (!SUPABASE_MODE || state.role !== "cashier"
+        || customerQuery.trim().length < CASHIER_CUSTOMER_LOOKUP_MIN_QUERY) {
+      setLookupResults([]); return;
+    }
+    let live = true;
+    const timer = window.setTimeout(() => {
+      void db.rpcCustomerLookup(ws, customerQuery)
+        .then((rows) => { if (live) setLookupResults(rows); })
+        .catch(() => { if (live) setLookupResults([]); });
+    }, 300);
+    return () => { live = false; window.clearTimeout(timer); };
+  }, [customerQuery, state.role, ws]);
+  const customerOptions = SUPABASE_MODE && state.role === "cashier"
+    ? lookupResults
+    : customerLookupForRole(state.pos.customers ?? [],
+        { workspaceId: ws, role: state.role as Role, query: customerQuery });
   const accounts = state.ledger.accounts.filter((a) => a.workspaceId === ws && !a.archivedAt && a.kind === "asset")
     .sort((x, y) => (x.type === "cash" ? 0 : 1) - (y.type === "cash" ? 0 : 1));
   const products = state.pos.products.filter((p) => !p.archivedAt && p.isAvailable)
@@ -597,19 +898,32 @@ function Checkout({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
   const setQty = (productId: string, qty: number) =>
     setCart((c) => qty <= 0 ? c.filter((l) => l.productId !== productId) : c.map((l) => l.productId === productId ? { ...l, quantity: qty } : l));
 
+  const heldOrders = visibleHeldOrders(
+    SUPABASE_MODE ? held : state.pos.held,
+    { workspaceId: ws, role: state.role as Role, actorId: user.id, businessDate });
   const hold = () => {
     if (!cart.length) return;
-    const label = window.prompt("Hold label (e.g. Table 4):", `Order ${state.pos.held.length + 1}`);
+    const label = window.prompt("Hold label (e.g. Table 4):", `Order ${heldOrders.length + 1}`);
     if (!label) return;
-    const next = JSON.parse(JSON.stringify(state)) as PosAppState;
-    next.pos.held.push({ id: uid("held"), label, lines: cart, orderType, createdAt: new Date().toISOString() });
-    apply(next); setCart([]);
+    // Held lines carry product ids/quantities only — never customer data.
+    const entry: HeldOrder = { id: uid("held"), label, lines: cart, orderType,
+      createdAt: new Date().toISOString(), createdBy: user.id,
+      workspaceId: ws, businessDate };
+    if (SUPABASE_MODE) setHeld((h) => [...h, entry]);
+    else {
+      const next = JSON.parse(JSON.stringify(state)) as PosAppState;
+      next.pos.held.push(entry); apply(next);
+    }
+    setCart([]);
   };
   const resume = (id: string) => {
-    const held = state.pos.held.find((h) => h.id === id); if (!held) return;
-    setCart(held.lines); setOrderType(held.orderType);
-    const next = JSON.parse(JSON.stringify(state)) as PosAppState;
-    next.pos.held = next.pos.held.filter((h) => h.id !== id); apply(next);
+    const entry = heldOrders.find((h) => h.id === id); if (!entry) return;
+    setCart(entry.lines); setOrderType(entry.orderType);
+    if (SUPABASE_MODE) setHeld((h) => h.filter((x) => x.id !== id));
+    else {
+      const next = JSON.parse(JSON.stringify(state)) as PosAppState;
+      next.pos.held = next.pos.held.filter((h) => h.id !== id); apply(next);
+    }
   };
 
   const checkoutKey = useFormIdempotencyKey("checkout",
@@ -620,6 +934,15 @@ function Checkout({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
     if (!settle) throw new Error("Add a business cash/bank account in Settings first");
     const key = checkoutKey;
     if (SUPABASE_MODE) {
+      // Open-across-boundary recheck (ORB-104): never complete a sale
+      // against a stale business day; refresh and ask for review.
+      const { businessDate: currentDate } =
+        await db.rpcCurrentBusinessDate(ws, state.pos.profile.timezone);
+      if (currentDate !== businessDate) {
+        onBusinessDayRollover();
+        throw new Error(
+          `Business day rolled over to ${currentDate}; data refreshed — review the cart and complete the sale again.`);
+      }
       const saleResult = await db.rpcCheckout({ workspaceId: ws, items: cart.map((l) => ({ product_id: l.productId, quantity: l.quantity })),
         discountPaise, orderType, paymentMethod: method,
         tenderedPaise: method === "cash" ? (tendered.trim() ? parseRupees(tendered) : totals.totalPaise) : null,
@@ -632,7 +955,7 @@ function Checkout({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
       const r = checkout(state.pos, state.ledger, {
         workspaceId: ws, lines: cart, discountPaise, orderType, paymentMethod: method,
         tenderedPaise: method === "cash" ? (tendered.trim() ? parseRupees(tendered) : totals.totalPaise) : null,
-        businessDate: dateInTimezone(state.pos.profile.timezone), actorId: user.id, role: state.role as Role,
+        businessDate, actorId: user.id, role: state.role as Role,
         idempotencyKey: key, ledgerAccountId: settle, customerId: customerId || null,
       });
       apply({ ...state, pos: r.pos, ledger: r.ledger });
@@ -658,12 +981,14 @@ function Checkout({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
                 className="product-tile">
                 <span className="block font-semibold leading-snug">{p.name}</span>
                 <span className="font-display mt-1 block text-xl font-semibold tabular-nums">{formatINR(p.pricePaise)}<span className="block whitespace-nowrap font-sans text-xs font-normal text-slate-500"> {(p.pricingMode ?? state.pos.profile.defaultPricingMode ?? "tax_exclusive") === "tax_inclusive" ? "incl." : "+"} {(p.taxBps / 100).toFixed(p.taxBps % 100 ? 2 : 0)}% tax</span></span>
-                {p.stockQty !== null && <span className={`block text-xs ${p.stockQty <= 5 ? "font-semibold text-red-600" : "text-slate-500"}`}>Stock: {p.stockQty}</span>}
+                {p.stockStatus
+                  ? <span className={`block text-xs ${p.stockStatus === "out_of_stock" || p.stockStatus === "low_stock" ? "font-semibold text-red-600" : "text-slate-500"}`}>{stockStatusLabel(p.stockStatus)}</span>
+                  : p.stockQty !== null && <span className={`block text-xs ${p.stockQty <= 5 ? "font-semibold text-red-600" : "text-slate-500"}`}>{state.role === "cashier" ? stockLabelForRole(p.stockQty, state.role) : `Stock: ${p.stockQty}`}</span>}
               </button>))}
           </div>)}
-        {state.pos.held.length > 0 && (
+        {heldOrders.length > 0 && (
           <Card><h3 className="mb-2 font-semibold">Held orders</h3>
-            <div className="flex flex-wrap gap-2">{state.pos.held.map((h) => (
+            <div className="flex flex-wrap gap-2">{heldOrders.map((h) => (
               <button key={h.id} className="btn-ghost" onClick={() => resume(h.id)}>Resume {h.label} ({h.lines.length} lines)</button>))}</div></Card>
         )}
       </div>
@@ -693,11 +1018,16 @@ function Checkout({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
           {method === "cash" && <div><label htmlFor="tend">Cash tendered (₹)</label>
             <input id="tend" inputMode="decimal" value={tendered} onChange={(e) => setTendered(e.target.value)} placeholder="Exact if blank" /></div>}
           <div><label htmlFor="cust">Customer (optional)</label>
+            {state.role === "cashier" && (
+              <input aria-label="Search customer by name or phone" placeholder="Search name or phone…"
+                value={customerQuery} onChange={(e) => { setCustomerQuery(e.target.value); setCustomerId(""); }} className="mb-1" />)}
             <select id="cust" value={customerId} onChange={(e) => setCustomerId(e.target.value)}>
               <option value="">Walk-in / no customer</option>
-              {searchCustomers(state.pos, ws, "").map((c) => (
+              {customerOptions.map((c) => (
                 <option key={c.id} value={c.id}>{c.name}{c.phone ? ` · ${c.phone}` : ""}</option>))}
-            </select></div>
+            </select>
+            {state.role === "cashier" && customerQuery.trim().length < CASHIER_CUSTOMER_LOOKUP_MIN_QUERY &&
+              <span className="block text-xs text-slate-500">Type at least {CASHIER_CUSTOMER_LOOKUP_MIN_QUERY} characters to look up a customer.</span>}</div>
           <div><label htmlFor="settle">Settlement account (ledger)</label>
             <select id="settle" value={accountId} onChange={(e) => setAccountId(e.target.value)}>
               <option value="">Default: {accounts[0]?.name ?? "none"}</option>
@@ -724,7 +1054,7 @@ function Checkout({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
         {lastInvoice && <InvoiceView invoice={lastInvoice} />}
       </Card>
       {cart.length > 0 && totals && (
-        <a href="#pos-cart" className="no-print fixed inset-x-0 bottom-[calc(3.5rem+env(safe-area-inset-bottom))] z-30 flex min-h-[52px] items-center justify-between px-4 text-sm font-semibold text-white lg:hidden" style={{ background: "var(--accent)", color: "var(--accent-ink)", borderRadius: "var(--r-nav)" }}>
+        <a href="#pos-cart" className="no-print fixed inset-x-0 bottom-[calc(3.75rem+env(safe-area-inset-bottom))] z-30 flex min-h-[52px] items-center justify-between px-4 text-sm font-semibold text-white lg:hidden" style={{ background: "var(--accent)", color: "var(--accent-ink)", borderRadius: "var(--r-nav)" }}>
           <span>{cart.reduce((a,l)=>a+l.quantity,0)} item(s) in cart</span>
           <span className="tabular-nums">{formatINR(totals.totalPaise)} · View cart ↑</span>
         </a>)}
@@ -739,7 +1069,7 @@ export function InvoiceView({ invoice, customerName }: { invoice: PosInvoice; cu
     <div className="mt-4">
       <div className="no-print mb-2 flex gap-2">
         {(["80", "58", "a4"] as const).map((w) => (
-          <button key={w} className={`chip ${width === w ? "bg-emerald-500 text-slate-900" : "bg-slate-200 dark:bg-slate-800"}`} onClick={() => setWidth(w)}>
+          <button key={w} aria-pressed={width === w} aria-label={`Receipt width ${w === "a4" ? "A4" : w + " mm"}`} className={`chip ${width === w ? "bg-emerald-500 text-slate-900" : "bg-slate-200 dark:bg-slate-800"}`} onClick={() => setWidth(w)}>
             {w === "a4" ? "A4 / PDF" : `${w}mm`}</button>))}
         <button className="btn-ghost" onClick={() => window.print()}>Print</button>
         <button className="btn-ghost" onClick={() => downloadPdf(
@@ -840,7 +1170,7 @@ export function CreditNoteView({ creditNote, reversed }: { creditNote: CreditNot
 
 type RefundDraftLine = { quantity: number; restock: boolean; condition: RefundCondition };
 
-function Orders({ state, ws, user, apply, run }: Ctx & { user: { id: string } }) {
+function Orders({ state, ws, user, apply, run, businessDate }: Ctx & { user: { id: string } }) {
   const promptKey = usePromptIdempotencyKeys();
   const [search, setSearch] = useState(""); const [date, setDate] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
@@ -878,7 +1208,7 @@ function Orders({ state, ws, user, apply, run }: Ctx & { user: { id: string } })
       } else {
         const r = reverseCreditNote(state.pos, state.ledger, { refundId,
           mode: reversalMode, reason, actorId: user.id, role: state.role as Role,
-          businessDate: dateInTimezone(state.pos.profile.timezone),
+          businessDate,
           idempotencyKey: key, settlementAccountId: settle?.id,
           removeRestockedStock: reversalRemoveStock });
         apply({ ...state, pos: r.pos, ledger: r.ledger });
@@ -888,8 +1218,13 @@ function Orders({ state, ws, user, apply, run }: Ctx & { user: { id: string } })
   };
   const accounts = state.ledger.accounts.filter((a) => a.workspaceId === ws && !a.archivedAt && a.kind === "asset")
     .sort((x, y) => (x.type === "cash" ? 0 : 1) - (y.type === "cash" ? 0 : 1));
-  const orders = state.pos.orders.filter((o) => o.workspaceId === ws)
-    .filter((o) => !date || o.businessDate === date)
+  // Directive 014C: cashier order history is own-current-business-day
+  // only (demo mirrors the connected loader scope); manager+ see all.
+  const orders = scopeOrdersForRole(state.pos.orders, {
+      workspaceId: ws, role: state.role as Role, actorId: user.id,
+      businessDate,
+    })
+    .filter((o) => state.role === "cashier" || !date || o.businessDate === date)
     .filter((o) => {
       const inv = state.pos.invoices.find((i) => i.orderId === o.id);
       return !search || (inv?.invoiceNumber ?? "").toLowerCase().includes(search.toLowerCase());
@@ -948,7 +1283,7 @@ function Orders({ state, ws, user, apply, run }: Ctx & { user: { id: string } })
         }
         const r = refundPartial(state.pos, state.ledger, {
           orderId: order.id, selections, reason, actorId: user.id,
-          role: state.role as Role, businessDate: dateInTimezone(state.pos.profile.timezone),
+          role: state.role as Role, businessDate,
           ledgerAccountId: settle.id, settlementMethod: method, idempotencyKey: key,
         });
         apply({ ...state, pos: r.pos, ledger: r.ledger });
@@ -963,10 +1298,13 @@ function Orders({ state, ws, user, apply, run }: Ctx & { user: { id: string } })
     <Card>
       <div className="mb-3 grid gap-3 sm:grid-cols-2">
         <div><label htmlFor="os">Search invoice number</label><input id="os" value={search} onChange={(e) => setSearch(e.target.value)} /></div>
-        <div><label htmlFor="od">Business date</label><input id="od" type="date" value={date} onChange={(e) => setDate(e.target.value)} /></div>
+        {state.role === "cashier"
+          ? <p className="self-end text-xs text-slate-500">Your orders for the current business day only.
+              Earlier or other staff invoices are manager-mediated.</p>
+          : <div><label htmlFor="od">Business date</label><input id="od" type="date" value={date} onChange={(e) => setDate(e.target.value)} /></div>}
       </div>
       {lastCreditNote && <CreditNoteView creditNote={lastCreditNote} />}
-      {orders.length === 0 ? <EmptyState title="No orders yet" hint="Complete a sale in Checkout." /> : (
+      {orders.length === 0 ? <EmptyState title={state.role === "cashier" ? "No sales by you today yet" : "No orders yet"} hint="Complete a sale in Checkout." /> : (
         <ul className="divide-y divide-slate-100 dark:divide-slate-800">
           {orders.map((o) => { const inv = state.pos.invoices.find((i) => i.orderId === o.id);
             const pay = state.pos.payments.find((p) => p.orderId === o.id);
@@ -985,7 +1323,7 @@ function Orders({ state, ws, user, apply, run }: Ctx & { user: { id: string } })
                   </span></span>
                 <span className="flex flex-wrap items-center gap-2"><span className="font-semibold">{formatINR(o.totalPaise)}</span>
                   {inv && <button className="btn-ghost" onClick={() => setSelected(selected === inv.id ? null : inv.id)}>Invoice</button>}
-                  {history.length > 0 && <button className="btn-ghost"
+                  {state.role !== "cashier" && history.length > 0 && <button className="btn-ghost"
                     onClick={() => setHistoryOrderId(historyOrderId === o.id ? null : o.id)}>
                     Refunds ({history.length})</button>}
                   {canRefund && state.role !== "cashier" && refundingId !== o.id &&
@@ -1191,14 +1529,17 @@ function Products({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
     <div className="space-y-4">
       <Card>
         <h2 className="mb-3 font-semibold">Products</h2>
-        <div className="overflow-x-auto"><table className="w-full text-sm">
-          <thead><tr className="text-left text-slate-500"><th className="py-1">Name</th><th>Category</th><th>Price</th><th>Tax</th><th>Stock</th>{state.role !== "cashier" && <th>Costing</th>}<th>Available</th><th><span className="sr-only">Actions</span></th></tr></thead>
+        {state.role === "cashier" && <p className="mb-3 text-xs text-slate-500">
+          Selling catalogue only — product, price and stock administration is manager/owner work.
+          Stock is shown as status, not exact quantity.</p>}
+        <p className="muted mb-1 text-xs lg:hidden">Scroll sideways — all columns preserved; product name stays pinned.</p><div className="table-scroll max-w-full overflow-x-auto" tabIndex={0} role="region" aria-label="Products table, scrollable"><table className="products-table w-full min-w-[680px] text-sm">
+          <thead><tr className="text-left text-slate-500"><th scope="col" className="py-1">Name</th><th scope="col">Category</th><th scope="col">Price</th><th scope="col">Tax</th><th scope="col">Stock</th>{state.role !== "cashier" && <th scope="col">Costing</th>}<th scope="col">Available</th><th scope="col"><span className="sr-only">Actions</span></th></tr></thead>
           <tbody>{state.pos.products.filter((p) => p.workspaceId === ws).map((p) => (
             <tr key={p.id} className={`border-t border-slate-100 dark:border-slate-800 ${p.archivedAt ? "opacity-50" : ""}`}>
-              <td className="py-1 font-medium">{p.name}{p.archivedAt ? " (archived)" : ""}</td>
+              <td className="max-w-[220px] break-words py-1 font-medium" title={p.name}>{p.name}{p.archivedAt ? " (archived)" : ""}</td>
               <td>{state.pos.categories.find((c) => c.id === p.categoryId)?.name ?? "—"}</td>
-              <td>{formatINR(p.pricePaise)}</td><td>{(p.taxBps / 100)}% {(p.pricingMode ?? state.pos.profile.defaultPricingMode ?? "tax_exclusive") === "tax_inclusive" ? "incl." : "excl."}</td>
-              <td>{p.stockQty === null ? "untracked" : p.stockQty}</td>
+              <td className="whitespace-nowrap tabular-nums">{formatINR(p.pricePaise)}</td><td>{(p.taxBps / 100)}% {(p.pricingMode ?? state.pos.profile.defaultPricingMode ?? "tax_exclusive") === "tax_inclusive" ? "incl." : "excl."}</td>
+              <td className="whitespace-nowrap">{p.stockStatus ? stockStatusLabel(p.stockStatus) : stockLabelForRole(p.stockQty, state.role as Role)}</td>
               {state.role !== "cashier" && (
                 <td><span className="chip bg-slate-200 dark:bg-slate-800">
                   {p.costingMode ?? (p.stockQty !== null ? "legacy" : "untracked")}</span>
@@ -1210,14 +1551,14 @@ function Products({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
                       : p.costingMode === "recipe" ? "recipe ingredients"
                       : p.stockQty !== null ? "run cutover in Inventory" : "no consumption"}</span></td>)}
               <td>{p.isAvailable ? "Yes" : "No"}</td>
-              <td className="space-x-2 text-right">
-                {!p.archivedAt && <>
-                  <button className="underline" onClick={() => mutate((n) => { const x = n.pos.products.find((y) => y.id === p.id); if (x) x.isAvailable = !x.isAvailable; }, "Availability updated.", () => db.updatePosProduct(p.id, { is_available: !p.isAvailable }))}>
+              <td className="space-x-2 whitespace-nowrap text-right">
+                {canAdministerProducts(state.role as Role) && !p.archivedAt && <>
+                  <button className="underline" aria-label={`${p.isAvailable ? "Hide" : "Show"} ${p.name}`} onClick={() => mutate((n) => { const x = n.pos.products.find((y) => y.id === p.id); if (x) x.isAvailable = !x.isAvailable; }, "Availability updated.", () => db.updatePosProduct(p.id, { is_available: !p.isAvailable }))}>
                     {p.isAvailable ? "Hide" : "Show"}</button>
-                  <button className="underline" onClick={() => { const v = window.prompt(`New price for ${p.name} in ₹:`, String(p.pricePaise / 100));
+                  <button className="underline" aria-label={`Change price for ${p.name}`} onClick={() => { const v = window.prompt(`New price for ${p.name} in ₹:`, String(p.pricePaise / 100));
                     if (v) mutate((n) => { const x = n.pos.products.find((y) => y.id === p.id); if (x) x.pricePaise = parseRupees(v); }, "Price updated. Past invoices keep their snapshot.", () => db.updatePosProduct(p.id, { price_paise: parseRupees(v) })); }}>Price</button>
-                  <button className="underline" onClick={() => mutate((n) => { const x = n.pos.products.find((y) => y.id === p.id); if (x) x.archivedAt = new Date().toISOString(); }, "Product archived.", () => db.updatePosProduct(p.id, { archived_at: new Date().toISOString() }))}>Archive</button>
-                  {state.role !== "cashier" && <button className="underline" onClick={() => {
+                  <button className="underline" aria-label={`Archive ${p.name}`} onClick={() => mutate((n) => { const x = n.pos.products.find((y) => y.id === p.id); if (x) x.archivedAt = new Date().toISOString(); }, "Product archived.", () => db.updatePosProduct(p.id, { archived_at: new Date().toISOString() }))}>Archive</button>
+                  {state.role !== "cashier" && <button className="underline" aria-label={`Adjust stock for ${p.name}`} onClick={() => {
                     const v = window.prompt(`Set stock for ${p.name} to (current: ${p.stockQty === null ? "untracked" : p.stockQty}):`);
                     if (v === null || v.trim() === "") return;
                     const reason = window.prompt("Reason for stock adjustment (required, audited):");
@@ -1240,7 +1581,7 @@ function Products({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
               </td></tr>))}
           </tbody></table></div>
       </Card>
-      {(state.pos.inventoryAdjustments ?? []).length > 0 && (
+      {state.role !== "cashier" && (state.pos.inventoryAdjustments ?? []).length > 0 && (
         <Card>
           <h2 className="mb-2 font-semibold">Inventory history</h2>
           <ul className="divide-y divide-slate-100 text-sm dark:divide-slate-800">
@@ -1252,6 +1593,7 @@ function Products({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
               </li>))}
           </ul>
         </Card>)}
+      {canAdministerProducts(state.role as Role) && (
       <div className="grid gap-4 lg:grid-cols-2">
         <Card>
           <h2 className="mb-3 font-semibold">Add product</h2>
@@ -1283,12 +1625,12 @@ function Products({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
           <p className="mt-2 text-sm text-slate-500">{state.pos.categories.filter((c) => !c.archivedAt).map((c) => c.name).join(" · ")}</p>
           <p className="mt-2 text-xs text-slate-500">Suppliers live in the Suppliers tab. Costing mode is set by the Inventory tab: recipe activation switches a product to recipe costing, and the legacy stock cutover switches tracked products to direct inventory stock. Costs/margins are manager-only and never shown to cashiers or on invoices.</p>
         </Card>
-      </div>
+      </div>)}
     </div>
   );
 }
 
-function Expenses({ state, ws, user, apply, run }: Ctx & { user: { id: string } }) {
+function Expenses({ state, ws, user, apply, run, businessDate }: Ctx & { user: { id: string } }) {
   const [label, setLabel] = useState("Rent"); const [amount, setAmount] = useState("");
   const [vendor, setVendor] = useState(""); const [method, setMethod] = useState<"cash" | "upi" | "card">("cash");
   const [accountId, setAccountId] = useState(""); const [supplierId, setSupplierId] = useState("");
@@ -1304,14 +1646,14 @@ function Expenses({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
       if (!settle) throw new Error("Add a business account first");
       const amountPaise = parseRupees(amount); const key = expenseKey;
       if (SUPABASE_MODE) {
-        const expenseId = await db.rpcPosExpense({ workspaceId: ws, categoryLabel: label, amountPaise, expenseDate: dateInTimezone(state.pos.profile.timezone), paymentMethod: method, accountId: settle, vendor, notes: "", idempotencyKey: key });
+        const expenseId = await db.rpcPosExpense({ workspaceId: ws, categoryLabel: label, amountPaise, expenseDate: businessDate, paymentMethod: method, accountId: settle, vendor, notes: "", idempotencyKey: key });
         if (supplierId && expenseId) await db.rpcLinkExpenseSupplier(expenseId, supplierId);
       }
       else {
         const cat = state.ledger.categories.find((c) => c.workspaceId === ws && c.kind === "expense" && c.name.toLowerCase().includes(label.toLowerCase()))
           ?? state.ledger.categories.find((c) => c.workspaceId === ws && c.name === "Other Expense");
         const r = postTransaction(state.ledger, { workspaceId: ws, type: "expense", accountId: settle, categoryId: cat?.id ?? null,
-          amountPaise, occurredOn: dateInTimezone(state.pos.profile.timezone), description: `${label}${vendor ? ` — ${vendor}` : ""}`,
+          amountPaise, occurredOn: businessDate, description: `${label}${vendor ? ` — ${vendor}` : ""}`,
           notes: supplierId ? `supplier:${supplierId}` : undefined,
           actorId: user.id, idempotencyKey: key });
         apply({ ...state, ledger: r.state });
@@ -1360,19 +1702,26 @@ function Expenses({ state, ws, user, apply, run }: Ctx & { user: { id: string } 
   );
 }
 
-function Reports({ state, ws }: { state: PosAppState; ws: string }) {
+function Reports({ state, ws, businessDate }: { state: PosAppState; ws: string; businessDate: string }) {
   const timezone = state.pos.profile.timezone || "Asia/Kolkata";
-  const month = currentMonthInTimezone(timezone);
+  const month = businessDate.slice(0, 7);
   const flows = monthlyFlows(state.ledger, ws, month);
-  const days = useMemo(() => lastBusinessDates(7, timezone).map((iso) => {
-    const s = dailySales(state.pos, ws, iso);
-    return { label: iso.slice(5), value: s.netPaise, display: formatINR(s.netPaise) };
-  }), [state.pos, ws, timezone]);
+  const days = useMemo(() => state.role === "cashier" ? []
+    : lastBusinessDatesEnding(businessDate, 7).map((iso) => {
+      const s = dailySales(state.pos, ws, iso);
+      return { label: iso.slice(5), value: s.netPaise, display: formatINR(s.netPaise) };
+    }), [state.pos, state.role, ws, businessDate]);
+  // Directive 014C defense-in-depth: nav already hides Reports for
+  // cashiers; never render store aggregates/exports for them here.
+  if (state.role === "cashier") return (
+    <EmptyState title="Cashiers cannot access store reports or exports"
+      hint="Your own sales for today are on the dashboard." />);
   const monthReport = posSalesReport(state.pos, ws, `${month}-01`, `${month}-31`);
   const taxRows = posTaxSummary(state.pos, ws, `${month}-01`, `${month}-31`);
   // Includes legacy full refunds so list/CSV match headline count+amount.
   const refundHistory = refundReportEntries(state.pos, ws, `${month}-01`, `${month}-31`);
   const exportRefundsCsv = () => {
+    if (!canExportCsv(state.role as Role)) return;
     const rows: (string | number)[][] = [["credit_note", "invoice", "refund_date", "reason",
       "settlement_method", "authorized_by", "subtotal_paise", "discount_paise", "tax_paise", "total_paise"]];
     for (const r of refundHistory) rows.push([r.creditNoteNumber ?? "", r.invoiceNumber ?? "", r.businessDate,
@@ -1380,6 +1729,7 @@ function Reports({ state, ws }: { state: PosAppState; ws: string }) {
     download("orbis-pos-refunds.csv", toCsv(rows), "text/csv");
   };
   const exportCsv = () => {
+    if (!canExportCsv(state.role as Role)) return;
     const rows: (string | number)[][] = [["invoice", "date", "type", "status", "subtotal_paise", "discount_paise", "tax_paise", "total_paise"]];
     for (const o of state.pos.orders.filter((x) => x.workspaceId === ws)) {
       const inv = state.pos.invoices.find((i) => i.orderId === o.id);
@@ -1392,7 +1742,9 @@ function Reports({ state, ws }: { state: PosAppState; ws: string }) {
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <Stat label={`Sales receipts ${month}`} value={formatINR(flows.incomePaise)} sub="Ledger sale entries" tone="pos" />
         <Stat label={`Expenses ${month}`} value={formatINR(flows.expensePaise)} tone="neg" />
-        <Stat label="Cash result (simplified)" value={formatINR(flows.incomePaise - flows.expensePaise)} sub="Not statutory profit — no COGS/depreciation" />
+        {canViewManagementPnl(state.role as Role)
+          ? <Stat label="Cash result (simplified)" value={formatINR(flows.incomePaise - flows.expensePaise)} sub="Owner only · not statutory profit — no COGS/depreciation" />
+          : <Stat label="Cash result" value="Owner only" sub="Management P&L is owner-only" />}
         <Stat label="Orders total" value={String(state.pos.orders.filter((o) => o.workspaceId === ws && o.status === "completed").length)} />
       </div>
       <Card><BarChart title={`Daily net sales, last 7 days (${timezone})`} data={days} /></Card>
@@ -1427,7 +1779,7 @@ function Reports({ state, ws }: { state: PosAppState; ws: string }) {
           </ul>)}
         <button className="btn-ghost mt-2" onClick={exportRefundsCsv}>Export refunds CSV</button>
       </Card>
-      <ProfitabilityCard state={state} ws={ws} />
+      <ProfitabilityCard state={state} ws={ws} businessDate={businessDate} />
       <Card>
         <h2 className="mb-2 font-semibold">Export</h2>
         <button className="btn" onClick={exportCsv}>Export orders CSV</button>
@@ -1437,9 +1789,9 @@ function Reports({ state, ws }: { state: PosAppState; ws: string }) {
   );
 }
 
-function ProfitabilityCard({ state, ws }: { state: PosAppState; ws: string }) {
+function ProfitabilityCard({ state, ws, businessDate }: { state: PosAppState; ws: string; businessDate: string }) {
   const [kind, setKind] = useState<"daily" | "weekly" | "monthly" | "custom">("monthly");
-  const today = dateInTimezone(state.pos.profile.timezone);
+  const today = businessDate;
   const [from, setFrom] = useState(`${today.slice(0, 7)}-01`);
   const [to, setTo] = useState(today);
   const [remote, setRemote] = useState<Record<string, unknown> | null>(null);
@@ -1550,8 +1902,8 @@ function ProfitabilityCard({ state, ws }: { state: PosAppState; ws: string }) {
     </Card>);
 }
 
-function Settings({ state, ws, user, apply, run, setLocal }: { state: PosAppState; ws: string; user: { id: string; email: string }; apply: (s: PosAppState) => void;
-  run: Ctx["run"]; setLocal: React.Dispatch<React.SetStateAction<PosAppState>> }) {
+function Settings({ state, ws, user, apply, run, setLocal, businessDate }: { state: PosAppState; ws: string; user: { id: string; email: string }; apply: (s: PosAppState) => void;
+  run: Ctx["run"]; setLocal: React.Dispatch<React.SetStateAction<PosAppState>>; businessDate: string }) {
   const [profile, setProfile] = useState(state.pos.profile);
   const [accName, setAccName] = useState(""); const [accOpening, setAccOpening] = useState("0");
   if (state.role === "cashier") return <EmptyState title="Cashiers cannot access business settings or staff management" />;
@@ -1559,10 +1911,19 @@ function Settings({ state, ws, user, apply, run, setLocal }: { state: PosAppStat
     e.preventDefault();
     void run(async () => {
       if (SUPABASE_MODE) {
+        const ownerDaySettings = canChangeBusinessDaySettings(state.role as Role);
         await db.upsertBusinessProfile({ workspace_id: profile.workspaceId, display_name: profile.name.trim(),
           address: profile.address || null, phone: profile.phone || null, email: profile.email || null,
           tax_identifier: profile.taxId || null, receipt_footer: profile.receiptFooter || null,
-          default_pricing_mode: profile.defaultPricingMode ?? "tax_exclusive" });
+          default_pricing_mode: profile.defaultPricingMode ?? "tax_exclusive",
+          // ORB-110: cutoff is owner-only in the DB; admins save the
+          // unchanged value, owners save their chosen cutoff.
+          business_day_cutoff: ownerDaySettings
+            ? (profile.businessDayCutoff || "00:00")
+            : (state.pos.profile.businessDayCutoff || "00:00") });
+        if (ownerDaySettings && profile.timezone !== state.pos.profile.timezone) {
+          await db.updateWorkspaceTimezone(profile.workspaceId, profile.timezone);
+        }
         return;
       }
       apply({ ...state, pos: { ...state.pos, profile } });
@@ -1571,13 +1932,13 @@ function Settings({ state, ws, user, apply, run, setLocal }: { state: PosAppStat
   const addAccount = () => void run(async () => {
     if (SUPABASE_MODE) {
       await db.rpcCreateBusinessAccount({ workspaceId: state.pos.profile.workspaceId, name: accName.trim(),
-        openingPaise: parseRupees(accOpening || "0"), openedOn: dateInTimezone(state.pos.profile.timezone),
+        openingPaise: parseRupees(accOpening || "0"), openedOn: businessDate,
         idempotencyKey: `pos-acc:${accName.trim().toLowerCase()}:${accOpening}` });
       setAccName(""); return;
     }
     const { createAccountWithOpening } = await import("@orbis/personal");
     const r = createAccountWithOpening(state.ledger, { workspaceId: state.pos.profile.workspaceId, name: accName, type: "bank",
-      openingPaise: parseRupees(accOpening || "0"), openingOn: dateInTimezone(state.pos.profile.timezone), actorId: "demo-owner", idempotencyKey: `pos-acc:${accName.trim().toLowerCase()}:${accOpening}` });
+      openingPaise: parseRupees(accOpening || "0"), openingOn: businessDate, actorId: "demo-owner", idempotencyKey: `pos-acc:${accName.trim().toLowerCase()}:${accOpening}` });
     apply({ ...state, ledger: r.state }); setAccName("");
   }, "Business account added.");
   return (
@@ -1592,13 +1953,23 @@ function Settings({ state, ws, user, apply, run, setLocal }: { state: PosAppStat
           <div><label htmlFor="bt">Tax ID / GSTIN (only if you have one — never invented)</label><input id="bt" value={profile.taxId} onChange={(e) => setProfile({ ...profile, taxId: e.target.value })} /></div>
           <div><label htmlFor="bf">Receipt footer</label><input id="bf" value={profile.receiptFooter} onChange={(e) => setProfile({ ...profile, receiptFooter: e.target.value })} /></div>
           <div><label htmlFor="bpre">Invoice prefix</label><input id="bpre" value={profile.invoicePrefix} onChange={(e) => setProfile({ ...profile, invoicePrefix: e.target.value })} /></div>
-          <div><label htmlFor="btz">Business timezone (reports)</label>
-            <select id="btz" value={profile.timezone} onChange={(e) => setProfile({ ...profile, timezone: e.target.value })}>
+          <div><label htmlFor="btz">Business timezone{canChangeBusinessDaySettings(state.role as Role) ? "" : " (owner only)"}</label>
+            <select id="btz" value={profile.timezone}
+              disabled={!canChangeBusinessDaySettings(state.role as Role)}
+              onChange={(e) => setProfile({ ...profile, timezone: e.target.value })}>
               <option value="Asia/Kolkata">Asia/Kolkata (default)</option>
               <option value="UTC">UTC</option>
               <option value="Asia/Dubai">Asia/Dubai</option>
               <option value="Asia/Singapore">Asia/Singapore</option>
             </select></div>
+          <div><label htmlFor="bcutoff">Business-day cutoff{canChangeBusinessDaySettings(state.role as Role) ? "" : " (owner only)"}</label>
+            <input id="bcutoff" type="time" value={profile.businessDayCutoff ?? "00:00"}
+              disabled={!canChangeBusinessDaySettings(state.role as Role)}
+              onChange={(e) => setProfile({ ...profile, businessDayCutoff: e.target.value })} />
+            <span className="block text-xs text-slate-500">
+              Sales before the cutoff belong to the previous business day.
+              Timezone/cutoff changes are owner-only, audited, and never
+              rewrite existing orders.</span></div>
           <div><label htmlFor="bpricing">Default pricing mode</label>
             <select id="bpricing" value={profile.defaultPricingMode ?? "tax_exclusive"}
               onChange={(e) => setProfile({ ...profile, defaultPricingMode: e.target.value as PricingMode })}>
@@ -1611,12 +1982,17 @@ function Settings({ state, ws, user, apply, run, setLocal }: { state: PosAppStat
       <Card>
         <h2 className="mb-2 font-semibold">Business accounts (ledger)</h2>
         <ul className="text-sm">{state.ledger.accounts.filter((a) => a.workspaceId === state.pos.profile.workspaceId).map((a) => (
-          <li key={a.id} className="flex justify-between py-1"><span>{a.name} ({a.type})</span><span className="font-semibold">{formatINR(accountBalance(state.ledger, a.id))}</span></li>))}</ul>
+          <li key={a.id} className="flex justify-between py-1"><span>{a.name} ({a.type})</span>
+            {canViewBusinessBalances(state.role as Role)
+              ? <span className="font-semibold">{formatINR(accountBalance(state.ledger, a.id))}</span>
+              : <span className="text-xs text-slate-500">balance owner-only</span>}</li>))}</ul>
+        {canViewBusinessBalances(state.role as Role) ? (
         <div className="mt-3 flex flex-wrap gap-2">
           <input aria-label="Account name" placeholder="New account name" value={accName} onChange={(e) => setAccName(e.target.value)} className="w-56" />
           <input aria-label="Opening balance" placeholder="Opening ₹" value={accOpening} onChange={(e) => setAccOpening(e.target.value)} className="w-32" />
           <button className="btn" disabled={!accName.trim()} onClick={addAccount}>Add account</button>
-        </div>
+        </div>) : <p className="mt-2 text-xs text-slate-500">
+          Business balances and opening balances are owner-only (Directive 014C).</p>}
       </Card>
       <StaffPanel state={state} ws={ws} user={user} apply={apply} run={run} setLocal={setLocal} />
     </div>
@@ -1627,47 +2003,74 @@ function Customers({ state, ws, user, apply, run }: Ctx & { user: { id: string }
   const [query, setQuery] = useState("");
   const [name, setName] = useState(""); const [phone, setPhone] = useState("");
   const [email, setEmail] = useState(""); const [selectedId, setSelectedId] = useState<string | null>(null);
-  const customers = searchCustomers(state.pos, ws, query);
+  const isCashier = state.role === "cashier";
+  const [lookupResults, setLookupResults] = useState<{ id: string; name: string; phone: string }[]>([]);
+  useEffect(() => {
+    if (!SUPABASE_MODE || !isCashier
+        || query.trim().length < CASHIER_CUSTOMER_LOOKUP_MIN_QUERY) {
+      setLookupResults([]); return;
+    }
+    let live = true;
+    const timer = window.setTimeout(() => {
+      void db.rpcCustomerLookup(ws, query)
+        .then((rows) => { if (live) setLookupResults(rows); })
+        .catch(() => { if (live) setLookupResults([]); });
+    }, 300);
+    return () => { live = false; window.clearTimeout(timer); };
+  }, [query, isCashier, ws]);
+  // Directive 014C: cashier lookup is search-first, minimum/masked
+  // (name + masked phone, no email/notes/history/totals, no bulk list).
+  const customers = SUPABASE_MODE && isCashier
+    ? lookupResults.map((c) => ({ ...c, email: "" }))
+    : customerLookupForRole(state.pos.customers ?? [],
+        { workspaceId: ws, role: state.role as Role, query });
   const add = () => void run(async () => {
     if (SUPABASE_MODE) {
-      await db.insertCustomer({ workspace_id: ws, name: name.trim(),
-        phone: phone.trim(), email: email.trim() });
+      await db.rpcCreateCustomer({ workspaceId: ws, name: name.trim(),
+        phone: phone.trim(), email: email.trim(), role: state.role });
     } else {
       const r = createCustomer(state.pos, state.ledger, { workspaceId: ws,
-        name, phone, email, actorId: user.id });
+        name, phone, email: isCashier ? "" : email, actorId: user.id,
+        role: state.role as Role });
       apply({ ...state, pos: r.pos, ledger: r.ledger });
     }
     setName(""); setPhone(""); setEmail("");
   }, "Customer saved. Attach at checkout (optional).");
-  const selected = selectedId ? (() => {
-    try { return customerHistory(state.pos, ws, selectedId); } catch { return null; }
+  const selected = !isCashier && selectedId ? (() => {
+    try { return customerHistory(state.pos, ws, selectedId, state.role as Role); } catch { return null; }
   })() : null;
   return (
     <div className="space-y-4">
       <Card>
         <h2 className="mb-2 font-semibold">Customers</h2>
-        <p className="mb-3 text-xs text-slate-500">Optional records, minimized: name plus optional
-          phone/email. Workspace-isolated; invoices keep a snapshot as issued.</p>
+        <p className="mb-3 text-xs text-slate-500">{isCashier
+          ? "Lookup only: search by name or phone to attach a customer at checkout. Contact details are masked; history, totals and exports are manager/owner surfaces."
+          : "Optional records, minimized: name plus optional phone/email. Workspace-isolated; invoices keep a snapshot as issued."}</p>
         <div className="grid gap-3 sm:grid-cols-4">
           <div><label htmlFor="cq">Search</label>
             <input id="cq" value={query} onChange={(e) => setQuery(e.target.value)}
-              placeholder="Name, phone or email" /></div>
+              placeholder={isCashier ? `Name or phone (min. ${CASHIER_CUSTOMER_LOOKUP_MIN_QUERY} characters)` : "Name, phone or email"} /></div>
           <div><label htmlFor="cn-name">Name</label>
             <input id="cn-name" value={name} onChange={(e) => setName(e.target.value)} /></div>
           <div><label htmlFor="cn-phone">Phone (optional)</label>
             <input id="cn-phone" value={phone} onChange={(e) => setPhone(e.target.value)} /></div>
-          <div><label htmlFor="cn-email">Email (optional)</label>
-            <input id="cn-email" value={email} onChange={(e) => setEmail(e.target.value)} /></div>
+          {!isCashier && <div><label htmlFor="cn-email">Email (optional)</label>
+            <input id="cn-email" value={email} onChange={(e) => setEmail(e.target.value)} /></div>}
         </div>
         <div className="mt-3 flex gap-2">
           <button className="btn" disabled={!name.trim()} onClick={add}>Add customer</button>
-          <button className="btn-ghost" onClick={() =>
-            download("orbis-pos-customers.csv", exportCustomersCsv(state.pos, ws), "text/csv")}>
-            Export CSV</button>
+          {canExportCsv(state.role as Role) && (
+            <button className="btn-ghost" onClick={() =>
+              download("orbis-pos-customers.csv",
+                exportCustomersCsv(state.pos, ws, state.role as Role), "text/csv")}>
+              Export CSV</button>)}
         </div>
       </Card>
       <Card>
-        {customers.length === 0 ? <EmptyState title="No customers" hint="Add one above, or sell to walk-ins." /> : (
+        {customers.length === 0
+          ? <EmptyState title={isCashier && query.trim().length < CASHIER_CUSTOMER_LOOKUP_MIN_QUERY ? "Search to look up a customer" : "No customers match"}
+              hint={isCashier ? "Cashiers do not see the full customer list." : "Add one above, or sell to walk-ins."} />
+          : (
           <ul className="divide-y divide-slate-100 dark:divide-slate-800">
             {customers.map((c) => (
               <li key={c.id} className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm">
@@ -1675,8 +2078,8 @@ function Customers({ state, ws, user, apply, run }: Ctx & { user: { id: string }
                   <span className="block text-xs text-slate-500">
                     {[c.phone, c.email].filter(Boolean).join(" · ") || "No contact details"}</span></span>
                 <span className="flex gap-2">
-                  <button className="btn-ghost" onClick={() =>
-                    setSelectedId(selectedId === c.id ? null : c.id)}>History</button>
+                  {!isCashier && <button className="btn-ghost" onClick={() =>
+                    setSelectedId(selectedId === c.id ? null : c.id)}>History</button>}
                   {(state.role === "owner" || state.role === "admin") && (
                     <button className="btn-ghost" onClick={() => void run(async () => {
                       if (SUPABASE_MODE) await db.rpcDeleteCustomer(c.id);
@@ -1704,7 +2107,7 @@ function Customers({ state, ws, user, apply, run }: Ctx & { user: { id: string }
   );
 }
 
-function Inventory({ state, ws, user, apply, run }: Ctx & { user: { id: string } }) {
+function Inventory({ state, ws, user, apply, run, businessDate }: Ctx & { user: { id: string } }) {
   const [form, setForm] = useState({ name: "", kind: "ingredient", baseUnit: "ml", reorder: "" });
   const [receipt, setReceipt] = useState({ supplierId: "", invoiceRef: "", lines: [{ itemId: "", qty: "", unit: "l", price: "" }] });
   const [cutoverResult, setCutoverResult] = useState("");
@@ -1719,7 +2122,7 @@ function Inventory({ state, ws, user, apply, run }: Ctx & { user: { id: string }
   const role = state.role as Role;
   const valuation = inventoryValuation(state.pos, ws, role);
   const low = lowStockReport(state.pos, ws, role);
-  const today = dateInTimezone(state.pos.profile.timezone);
+  const today = businessDate;
   const items = (state.pos.inventoryItems ?? []).filter((i) => i.workspaceId === ws && !i.archivedAt);
   const suppliers = state.pos.suppliers.filter((x) => x.workspaceId === ws && !x.archivedAt);
   const products = state.pos.products.filter((p) => p.workspaceId === ws && !p.archivedAt);

@@ -6,22 +6,49 @@ import { emptyLedger, type LedgerState } from "@orbis/personal";
  * NOT live-tested in this build environment (no Supabase project provisioned) —
  * see docs/PROJECT_STATUS.md audit checklist. Demo mode does not use this file.
  */
-export async function loadPersonalLedger(): Promise<{ workspaceId: string; state: LedgerState }> {
+/**
+ * Directive 016.1 (ORB-088 model, Money): membership lookup is split
+ * from the ledger load so the shell/nav can render as soon as session +
+ * personal membership are known, instead of gating nav on getUser()
+ * twice plus nine table queries. AuthGate already server-validated the
+ * user; passing the id avoids a second sequential auth round trip.
+ * No membership still throws access-revoked — nothing is auto-created.
+ */
+export async function loadPersonalWorkspace(userId?: string): Promise<{
+  workspaceId: string;
+  workspace: { id: string; type: string; name: string; timezone: string | null; archived_at: string | null } | undefined;
+}> {
   const sb = supabaseBrowserClient();
   if (!sb) throw new Error("Supabase not configured");
-  const { data: userData } = await sb.auth.getUser();
-  if (!userData.user) throw new Error("Not signed in");
+  let uid = userId;
+  if (!uid) {
+    const { data: userData } = await sb.auth.getUser();
+    if (!userData.user) throw new Error("Not signed in");
+    uid = userData.user.id;
+  }
   const { data: memberships, error: mErr } = await sb
     .from("workspace_memberships")
     .select("workspace_id, role, workspaces!inner(id,type,name,timezone,archived_at)")
-    .eq("user_id", userData.user.id);
+    .eq("user_id", uid);
   if (mErr) throw mErr;
   const personal = (memberships ?? []).find((m: { workspaces: { type: string } | { type: string }[] }) => {
     const w = Array.isArray(m.workspaces) ? m.workspaces[0] : m.workspaces;
     return w?.type === "personal";
   }) as { workspace_id: string; workspaces: { id: string; type: string; name: string; timezone: string | null; archived_at: string | null } | { id: string; type: string; name: string; timezone: string | null; archived_at: string | null }[] } | undefined;
   if (!personal) throw new Error("Access revoked or no workspace: this account has no personal workspace. No new workspace has been created for you; contact support/the workspace owner if access was removed.");
-  const workspaceId = personal.workspace_id;
+  const wsRow = Array.isArray(personal.workspaces) ? personal.workspaces[0] : personal.workspaces;
+  return { workspaceId: personal.workspace_id, workspace: wsRow };
+}
+
+export async function loadPersonalLedger(
+  userId?: string,
+  onWorkspace?: (workspaceId: string) => void,
+): Promise<{ workspaceId: string; state: LedgerState }> {
+  const sb = supabaseBrowserClient();
+  if (!sb) throw new Error("Supabase not configured");
+  const { workspaceId, workspace: wsRow } = await loadPersonalWorkspace(userId);
+  // Shell-first: membership confirmed, nav may render while tables load.
+  onWorkspace?.(workspaceId);
   const [accounts, categories, transactions, entries, budgets, goals, contributions, recurring, debts] = await Promise.all([
     sb.from("financial_accounts").select("*").eq("workspace_id", workspaceId),
     sb.from("categories").select("*").eq("workspace_id", workspaceId),
@@ -29,7 +56,7 @@ export async function loadPersonalLedger(): Promise<{ workspaceId: string; state
     sb.from("entries").select("*, transactions!inner(workspace_id)").eq("transactions.workspace_id", workspaceId),
     sb.from("budgets").select("*").eq("workspace_id", workspaceId),
     sb.from("goals").select("*").eq("workspace_id", workspaceId),
-    sb.from("goal_contributions").select("*"),
+    sb.from("goal_contributions").select("*").eq("workspace_id", workspaceId),
     sb.from("recurring_items").select("*").eq("workspace_id", workspaceId),
     sb.from("debts").select("*").eq("workspace_id", workspaceId),
   ]);
@@ -37,7 +64,6 @@ export async function loadPersonalLedger(): Promise<{ workspaceId: string; state
     if (r.error) throw r.error;
   }
   const state = emptyLedger();
-  const wsRow = Array.isArray(personal.workspaces) ? personal.workspaces[0] : personal.workspaces;
   state.workspaces = [{
     id: workspaceId, type: "personal", name: wsRow?.name ?? "Personal",
     timezone: wsRow?.timezone ?? "Asia/Kolkata", archivedAt: wsRow?.archived_at ?? null,

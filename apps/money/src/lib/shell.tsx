@@ -123,7 +123,7 @@ export function download(filename: string, content: string, type = "text/plain")
 
 export function Shell(props: {
   appName: string; tagline: string; accent?: string;
-  views: { id: string; label: string }[]; view: string; setView: (v: string) => void;
+  views: { id: string; label: string; mobileLabel?: string }[]; view: string; setView: (v: string) => void;
   userLabel: string; onSignOut?: () => void; children: React.ReactNode;
   /** Stage 2 (010.5/010.6): Money uses a desktop sidebar + mobile bottom
       navigation; POS/One keep the top bar until their own stages. */
@@ -207,13 +207,13 @@ export function Shell(props: {
     const active = props.view === v.id;
     const primary = i < 4;
     return (
-      <button key={v.id} type="button" onClick={() => go(v.id)} aria-current={active ? "page" : undefined}
+      <button key={v.id} type="button" onClick={() => go(v.id)} aria-current={active ? "page" : undefined} aria-label={v.label} data-nav-label={v.label}
         className={`${sidebar && !primary && !moreOpen ? "max-lg:hidden " : ""}flex min-h-[48px] min-w-0 items-center justify-center gap-1 px-1 py-2 text-[11px] font-semibold lg:min-h-[44px] lg:justify-start lg:gap-3 lg:px-3 lg:text-sm ${sidebar ? "flex-col lg:flex-row" : "whitespace-nowrap"}`}
         style={active
           ? { background: "rgba(255,255,255,.12)", color: "#fff", boxShadow: "inset 3px 0 0 var(--accent)" }
           : { color: "#CBD5E1" }}>
         {props.icons?.[v.id] ? <span aria-hidden="true" className="inline-flex shrink-0">{props.icons[v.id]}</span> : null}
-        <span className="max-w-full break-words text-center leading-tight lg:text-left">{v.label}</span>
+        <span className="max-w-full whitespace-nowrap text-center leading-tight [overflow-wrap:normal] lg:text-left">{v.mobileLabel ? <><span className="lg:hidden">{v.mobileLabel}</span><span className="max-lg:hidden">{v.label}</span></> : v.label}</span>
       </button>
     );
   });
@@ -230,6 +230,7 @@ export function Shell(props: {
             <p className="truncate text-xs text-slate-300 max-lg:hidden">{props.tagline}</p>
           </div>
           {!sidebar && controls(true)}
+          {sidebar && <div className="flex shrink-0 items-center gap-1 lg:hidden">{controls(true)}</div>}
         </div>
         <nav aria-label="Main" className={sidebar
           ? `fixed inset-x-0 bottom-0 z-40 grid pb-[env(safe-area-inset-bottom)] lg:static lg:flex lg:flex-1 lg:flex-col lg:gap-1 lg:overflow-y-auto lg:px-3 lg:py-4 ${moreOpen ? "grid-cols-3 border-t-2 shadow-[0_-8px_24px_rgba(0,0,0,.35)]" : "grid-cols-5 border-t border-slate-800"} lg:border-t-0 lg:shadow-none`
@@ -255,7 +256,7 @@ export function Shell(props: {
         <section aria-label="Environment and workspace status">
         <TestEnvironmentBanner />
         {sidebar && (
-          <div className="no-print sticky top-[42px] z-20 flex flex-wrap items-center justify-between gap-x-2 border-b px-4 py-0 sm:px-6 lg:top-0 lg:py-1"
+          <div className="no-print sticky top-0 z-20 flex-wrap items-center justify-between gap-x-2 border-b px-4 py-0 max-lg:hidden sm:px-6 lg:flex lg:py-1"
             style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
             <p className="eyebrow min-w-0 flex-1 break-words leading-snug">{currentLabel}</p>
             <div className="flex shrink-0 items-center gap-2" style={{ color: "var(--text)" }}>{controls(false)}</div>
@@ -290,12 +291,12 @@ export function Shell(props: {
           </div>
         )}
         {!SUPABASE_MODE && (
-          <aside aria-label="Demo mode notice" className="no-print bg-amber-50 px-3 py-1.5 text-center text-[11px] leading-snug text-amber-800 dark:bg-amber-950 dark:text-amber-200 sm:text-xs" role="note">
+          <aside aria-label="Demo mode notice" className="no-print bg-amber-50 px-3 py-1 text-center text-[11px] leading-snug text-amber-800 dark:bg-amber-950 dark:text-amber-200 sm:text-xs" role="note">
             Demo mode — fictional seed data, everything stays in this browser (localStorage). Set Supabase env vars for real accounts. Signed in as {props.userLabel}.
           </aside>
         )}
         </section>
-        <main id="main-content" ref={mainRef} tabIndex={-1} className={`mx-auto px-4 pb-[calc(7.5rem+env(safe-area-inset-bottom))] pt-4 sm:px-6 lg:py-5 lg:pb-10 ${sidebar ? "max-w-[1240px]" : "max-w-6xl sm:pb-8"}`}>{props.children}</main>
+        <main id="main-content" ref={mainRef} tabIndex={-1} className={`mx-auto px-4 pb-[calc(7.5rem+env(safe-area-inset-bottom))] pt-3 sm:px-6 sm:pt-4 lg:py-5 lg:pb-10 ${sidebar ? "max-w-[1240px]" : "max-w-6xl sm:pb-8"}`}>{props.children}</main>
         <footer className={`no-print mx-auto px-4 pb-24 text-center text-xs text-slate-500 lg:pb-8 ${sidebar ? "max-w-[1240px]" : "max-w-6xl"}`}>
           ORBIS — Your Financial Universe. Recording a payment or transfer does not move bank funds. Balances are user-recorded, not live bank balances.
         </footer>

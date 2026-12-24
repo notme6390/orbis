@@ -204,7 +204,7 @@ function Dashboard({ state, ws, month, metrics, catName, go }: {
       <section className="hero-panel p-4 sm:p-7" aria-label="Net worth summary">
         <div className="relative z-10 flex flex-wrap items-end justify-between gap-4">
           <div>
-            <p className="text-[11px] font-bold tracking-[.14em] text-emerald-300">Net worth</p>
+            <p className="obs-networth-label text-[11px] font-bold tracking-[.14em] text-emerald-300">Net worth</p>
             <p className="font-display mt-1 text-[40px] font-semibold leading-none sm:text-6xl">{formatINR(metrics.netWorthPaise)}</p>
             <p className="mt-3 text-sm text-slate-300">Assets minus liabilities · Total balance (assets) <strong className="text-white">{formatINR(metrics.totalBalancePaise)}</strong></p>
             <p className="mt-1 text-xs text-slate-400">User-recorded, not live bank balance · {month} (Asia/Kolkata)</p>

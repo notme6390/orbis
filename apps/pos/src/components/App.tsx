@@ -992,7 +992,6 @@ function Checkout({ state, ws, user, apply, run, businessDate, held, setHeld,
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
             {products.map((p) => (
               <button key={p.id} onClick={() => add(p.id)}
-                aria-label={`${p.name}${cart.find((l) => l.productId === p.id) ? ` In cart ×${cart.find((l) => l.productId === p.id)!.quantity}` : ""} ${formatINR(p.pricePaise)} ${(p.pricingMode ?? state.pos.profile.defaultPricingMode ?? "tax_exclusive") === "tax_inclusive" ? "incl." : "+"} ${(p.taxBps / 100).toFixed(p.taxBps % 100 ? 2 : 0)}% tax${p.stockStatus ? ` ${stockStatusLabel(p.stockStatus)}` : p.stockQty !== null ? ` ${state.role === "cashier" ? stockLabelForRole(p.stockQty, state.role) : `Stock: ${p.stockQty}`}` : ""}`}
                 className="product-tile obs-tile">
                 <span className="block font-semibold leading-snug">{p.name}</span>
                 {cart.find((l) => l.productId === p.id) && <span className="obs-tile-cart">In cart ×{cart.find((l) => l.productId === p.id)!.quantity}</span>}

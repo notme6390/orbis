@@ -775,8 +775,8 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
         <span className="hidden text-xs text-slate-500 sm:inline">{SUPABASE_MODE ? "Role from workspace membership." : "Demo role switch — cashier sees only their own sales today (10% discount cap, no refunds/expenses/settings/exports)."}</span>
       </div>
 
-      <div className="mb-3">
-        <p className="eyebrow">Orbis POS · {state.pos.profile.name}</p>
+      <div className="obs-page-head obs-pos-head mb-3">
+        <p className="eyebrow">Orbis POS · {state.pos.profile.name} · <span className="obs-pos-date">{businessDate}</span></p>
         <h2 className="font-display mt-0.5 text-[26px] font-semibold leading-tight sm:text-4xl">{isCashier && effectiveView === "dashboard" ? "My sales today" : VIEW_META[effectiveView]?.title}</h2>
         <p className="muted mt-0.5 max-w-xl text-[13px] leading-snug sm:text-sm">{isCashier && effectiveView === "dashboard" ? "Your own orders for the current business day only." : VIEW_META[effectiveView]?.hint}</p>
       </div>
@@ -812,8 +812,14 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
               <p className="mt-1 text-sm text-slate-300">{today.orderCount} order(s) · gross {formatINR(today.grossPaise)} · refunds {formatINR(today.refundsPaise)}</p></div>
               <button className="btn" onClick={() => setView("checkout")}>Open checkout</button>
             </div>
+            <dl className="obs-pos-breakdown relative z-10">
+              <div><dt>Gross</dt><dd>{formatINR(today.grossPaise)}</dd></div>
+              <div><dt>Refunds</dt><dd>{formatINR(today.refundsPaise)}</dd></div>
+              <div><dt>Tax inside totals</dt><dd>{formatINR(today.taxPaise)}</dd></div>
+              <div><dt>Average order</dt><dd>{formatINR(today.orderCount ? Math.round(today.netPaise / today.orderCount) : 0)}</dd></div>
+            </dl>
           </section>
-          <div className={`grid grid-cols-2 gap-3 ${canViewBusinessBalances(state.role) ? "lg:grid-cols-5" : "lg:grid-cols-4"}`}>
+          <div className={`obs-pos-kpi grid grid-cols-2 gap-3 ${canViewBusinessBalances(state.role) ? "lg:grid-cols-5" : "lg:grid-cols-4"}`}>
             <Stat label="Today's sales (net)" value={formatINR(today.netPaise)} sub={`${today.orderCount} order(s), gross ${formatINR(today.grossPaise)}`} tone="pos" />
             <Stat label="Refunds today" value={formatINR(today.refundsPaise)} sub={`${today.refundCount} refund(s)`} tone={today.refundsPaise ? "neg" : undefined} />
             <Stat label="Tax collected today" value={formatINR(today.taxPaise)} sub="Inside sale totals" />
@@ -823,6 +829,14 @@ function PosApp({ user }: { user: { id: string; email: string } }) {
           <Card><BarChart title="Today by payment method (recorded only)"
             data={Object.entries(today.byMethod).map(([k, v]) => ({ label: k.toUpperCase(), value: v, display: formatINR(v) }))} />
             <p className="mt-2 text-xs text-slate-500">Cash/UPI/card are recorded, never processed or verified by Orbis POS.</p></Card>
+          <Card><h2 className="section-title mb-2 font-semibold">Recent activity</h2>
+            {state.pos.orders.filter((o) => o.workspaceId === ws && o.businessDate === businessDate).length === 0
+              ? <p className="text-sm text-slate-500">No orders yet today.</p>
+              : <ul className="divide-y divide-slate-100 text-sm dark:divide-slate-800">{[...state.pos.orders].filter((o) => o.workspaceId === ws && o.businessDate === businessDate).slice(-5).reverse().map((o) => (
+                <li key={o.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                  <span>{o.orderType === "dine_in" ? "Dine-in" : "Takeaway"} · {o.items.reduce((a, i) => a + i.quantity, 0)} item(s) · {o.status.replaceAll("_", " ")}</span>
+                  <strong className="tabular-nums">{formatINR(o.totalPaise)}</strong></li>))}</ul>}
+          </Card>
           <Card>
             <h2 className="mb-2 font-semibold">Low stock</h2>
             {state.pos.products.filter((p) => p.stockQty !== null && p.stockQty <= 5 && !p.archivedAt).length === 0
@@ -967,7 +981,7 @@ function Checkout({ state, ws, user, apply, run, businessDate, held, setHeld,
   return (
     <div className="grid items-start gap-4 lg:grid-cols-5">
       <div className="space-y-3 lg:col-span-3">
-        <div className="no-print flex gap-2">
+        <div className="obs-pos-toolbar no-print flex gap-2">
           <input aria-label="Search products" placeholder="Search products…" value={search} onChange={(e) => setSearch(e.target.value)} />
           <select aria-label="Category" value={catFilter} onChange={(e) => setCatFilter(e.target.value)} className="w-44">
             <option value="all">All categories</option>
@@ -978,12 +992,13 @@ function Checkout({ state, ws, user, apply, run, businessDate, held, setHeld,
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
             {products.map((p) => (
               <button key={p.id} onClick={() => add(p.id)}
-                className="product-tile">
+                className="product-tile obs-tile">
+                {cart.find((l) => l.productId === p.id) && <span className="obs-tile-cart">In cart ×{cart.find((l) => l.productId === p.id)!.quantity}</span>}
                 <span className="block font-semibold leading-snug">{p.name}</span>
                 <span className="font-display mt-1 block text-xl font-semibold tabular-nums">{formatINR(p.pricePaise)}<span className="block whitespace-nowrap font-sans text-xs font-normal text-slate-500"> {(p.pricingMode ?? state.pos.profile.defaultPricingMode ?? "tax_exclusive") === "tax_inclusive" ? "incl." : "+"} {(p.taxBps / 100).toFixed(p.taxBps % 100 ? 2 : 0)}% tax</span></span>
                 {p.stockStatus
-                  ? <span className={`block text-xs ${p.stockStatus === "out_of_stock" || p.stockStatus === "low_stock" ? "font-semibold text-red-600" : "text-slate-500"}`}>{stockStatusLabel(p.stockStatus)}</span>
-                  : p.stockQty !== null && <span className={`block text-xs ${p.stockQty <= 5 ? "font-semibold text-red-600" : "text-slate-500"}`}>{state.role === "cashier" ? stockLabelForRole(p.stockQty, state.role) : `Stock: ${p.stockQty}`}</span>}
+                  ? <span className={`obs-stock-pill text-xs ${p.stockStatus === "out_of_stock" || p.stockStatus === "low_stock" ? "font-semibold text-red-600" : "text-slate-500"}`}>{stockStatusLabel(p.stockStatus)}</span>
+                  : p.stockQty !== null && <span className={`obs-stock-pill text-xs ${p.stockQty <= 5 ? "font-semibold text-red-600" : "text-slate-500"}`}>{state.role === "cashier" ? stockLabelForRole(p.stockQty, state.role) : `Stock: ${p.stockQty}`}</span>}
               </button>))}
           </div>)}
         {heldOrders.length > 0 && (
@@ -1041,12 +1056,12 @@ function Checkout({ state, ws, user, apply, run, businessDate, held, setHeld,
             <div className="flex justify-between"><dt>Subtotal</dt><dd>{formatINR(totals.subtotalPaise)}</dd></div>
             <div className="flex justify-between"><dt>Discount</dt><dd>−{formatINR(totals.discountPaise)}</dd></div>
             <div className="flex justify-between"><dt>Tax</dt><dd>{formatINR(totals.taxPaise)}</dd></div>
-            <div className="flex justify-between border-t pt-2 text-xl font-bold"><dt>Total payable</dt><dd>{formatINR(totals.totalPaise)}</dd></div>
+            <div className="obs-payable flex justify-between border-t pt-2 text-2xl font-bold"><dt>Total payable</dt><dd>{formatINR(totals.totalPaise)}</dd></div>
             {method === "cash" && tendered && (() => { try { const ch = parseRupees(tendered) - totals.totalPaise;
               return <div className="flex justify-between"><dt>Change</dt><dd>{ch >= 0 ? formatINR(ch) : "Insufficient"}</dd></div>; } catch { return null; } })()}
           </dl>)}
         <div className="mt-4 flex gap-2">
-          <button className="btn flex-1 justify-center" disabled={!cart.length} onClick={complete}>Complete sale</button>
+          <button className="btn obs-complete-sale flex-1 justify-center" disabled={!cart.length} onClick={complete}>Complete sale</button>
           <button className="btn-ghost" disabled={!cart.length} onClick={hold}>Hold</button>
           <button className="btn-ghost" disabled={!cart.length} onClick={() => setCart([])}>Clear</button>
         </div>

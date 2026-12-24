@@ -195,7 +195,7 @@ function Dashboard({ state, ws, month, metrics, catName, go }: {
   const cashflow = useMemo(() => {
     const months: string[] = []; let m = month;
     for (let i = 0; i < 6; i++) { months.unshift(m); m = prevMonth(m); }
-    return months.map((mm) => { const f = monthlyFlows(state, ws, mm); return { label: new Date(`${mm}-02T00:00:00`).toLocaleDateString("en-IN", { month: "short" }), value: f.incomePaise - f.expensePaise, display: formatINR(f.incomePaise - f.expensePaise) }; });
+    return months.map((mm) => { const f = monthlyFlows(state, ws, mm); return { label: new Date(`${mm}-02T00:00:00`).toLocaleDateString("en-IN", { month: "short", year: "2-digit" }), value: f.incomePaise - f.expensePaise, display: `${f.incomePaise - f.expensePaise >= 0 ? "+" : "−"}${formatINR(Math.abs(f.incomePaise - f.expensePaise))}` }; });
   }, [state, ws, month]);
   const amountOf = (txnId: string) => state.entries.filter((e) => e.transactionId === txnId)
     .reduce((s, e) => s + Math.abs(e.amountPaise), 0) / (state.transactions.find((t) => t.id === txnId)?.type === "transfer" ? 2 : 1);
@@ -208,6 +208,7 @@ function Dashboard({ state, ws, month, metrics, catName, go }: {
             <p className="font-display mt-1 text-[40px] font-semibold leading-none sm:text-6xl">{formatINR(metrics.netWorthPaise)}</p>
             <p className="mt-3 text-sm text-slate-300">Assets minus liabilities · Total balance (assets) <strong className="text-white">{formatINR(metrics.totalBalancePaise)}</strong></p>
             <p className="mt-1 text-xs text-slate-400">User-recorded, not live bank balance · {month} (Asia/Kolkata)</p>
+            <dl className="obs-hero-breakdown"><div><dt>Assets</dt><dd>{formatINR(metrics.totalBalancePaise)}</dd></div><div><dt>Liabilities</dt><dd>{formatINR(metrics.totalBalancePaise - metrics.netWorthPaise)}</dd></div><div><dt>Net worth</dt><dd>{formatINR(metrics.netWorthPaise)}</dd></div></dl>
           </div>
           <div className="border-t border-slate-700 pt-3 sm:border-l sm:border-t-0 sm:pl-4 sm:pt-0">
             <p className="text-[11px] font-bold uppercase tracking-widest text-slate-400">Savings rate</p>
@@ -216,14 +217,14 @@ function Dashboard({ state, ws, month, metrics, catName, go }: {
           </div>
         </div>
       </section>
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-3">
+      <div className="obs-kpi-grid grid grid-cols-2 gap-3 lg:grid-cols-3">
         <Stat label="Income this month" value={formatINR(metrics.incomePaise)} tone="pos" />
         <Stat label="Expenses this month" value={formatINR(metrics.expensePaise)} tone="neg" />
         <Stat label="Savings this month" value={formatINR(metrics.savingsPaise)} tone={metrics.savingsPaise >= 0 ? "pos" : "neg"} />
       </div>
       <div className="grid gap-4 lg:grid-cols-2">
         <Card><BarChart title="Spending by category" data={[...spending].sort((a, b) => b.spentPaise - a.spentPaise).map((s) => { const total = spending.reduce((sum, x) => sum + x.spentPaise, 0); return { label: catName(s.categoryId), value: s.spentPaise, display: total > 0 ? `${formatINR(s.spentPaise)} · ${Math.round((s.spentPaise / total) * 100)}%` : formatINR(s.spentPaise) }; })} /></Card>
-        <Card><BarChart title="Monthly cash flow (income − expenses), last 6 months" data={cashflow} /></Card>
+        <Card><BarChart title="Monthly cash flow (income − expenses), last 6 months" data={cashflow} /><p className="obs-chart-note">Net per month (income − expenses). Zero-activity months shown as ₹0. Exact values in bar labels.</p></Card>
       </div>
       <div className="grid gap-4 lg:grid-cols-2">
         <Card>

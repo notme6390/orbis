@@ -88,3 +88,28 @@ body[data-app="pos"] td,body[data-app="pos"] dd{font-variant-numeric:tabular-num
 body[data-app="pos"] .btn,body[data-app="pos"] .btn-ghost{min-height:44px}
 @media(min-width:1024px) and (max-width:1279px){body[data-app="pos"] .panel{padding:.9rem}}
 @media(max-width:480px){body[data-app="pos"] .panel{padding:.9rem}.obs-pos-toolbar{flex-direction:column}.obs-pos-toolbar select{width:100%}}
+/* 021.1 POS visual corrections (ORB-129..132) — CSS only, no markup/logic change */
+/* ORB-129: reserve a dedicated top row inside tiles that carry the in-cart
+   badge, so the badge never overlays name, price or stock. Badge stays
+   absolute in that reserved row; long names wrap below it; multi-digit
+   quantities stay on one line within the tile width. */
+body[data-app="pos"] .obs-tile:has(.obs-tile-cart){padding-top:2.1rem}
+body[data-app="pos"] .obs-tile-cart{white-space:nowrap;max-width:calc(100% - 1rem);overflow:hidden;text-overflow:ellipsis;z-index:1;line-height:1.35}
+/* ORB-130: BarChart SVG viewBox is 320 wide; uncapped w-full in a wide card
+   scaled 11px labels to ~37px. Cap rendered width at 440px => labels render
+   ~15px (13-16px band), bar ~19px, row pitch ~47px. Values/table unchanged.
+   Scoped to POS figures (BarChart is the only <figure> in POS). */
+body[data-app="pos"] figure svg{width:min(100%,440px);height:auto;display:block}
+/* ORB-131: keep the whole business date together; the eyebrow line wraps at
+   spaces, so the date moves intact onto its own line when space is tight. */
+.obs-pos-date{white-space:nowrap;overflow-wrap:normal;word-break:keep-all;hyphens:none}
+.obs-pos-head .eyebrow{overflow-wrap:normal;hyphens:none}
+/* ORB-132: cart footer is a flex sibling of the scroll region (not an
+   overlay); add scroll padding so keyboard/touch focus at the end of the
+   form (customer, settlement) is never hidden under the pinned footer,
+   while Total payable + Complete sale stay pinned at 1024x768. */
+@media(min-width:1024px){
+body[data-app="pos"] .cart-scroll{padding-bottom:.75rem;scroll-padding-block:1rem}
+body[data-app="pos"] .cart-footer{flex:0 0 auto}
+body[data-app="pos"] .cart-scroll :focus-visible{scroll-margin-block:1rem}
+}

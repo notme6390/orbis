@@ -56,3 +56,12 @@ body[data-app="money"] .hero-panel .font-display{letter-spacing:-.02em}
 .dark body[data-app="one"]{--accent:#8AB4FF;--focus:#8AB4FF;--accent-ink:#0A1F44}
 .dark .eyebrow{color:var(--accent)}
 .dark .btn{background:var(--accent);color:var(--accent-ink)}
+/* 020.2 Money refinement */
+.obs-kpi-grid>*:nth-child(3){grid-column:span 2}
+@media(min-width:1024px){.obs-kpi-grid>*:nth-child(3){grid-column:auto}}
+.obs-hero-breakdown{display:flex;flex-wrap:wrap;gap:1.25rem;margin-top:1rem;border-top:1px solid rgba(255,255,255,.16);padding-top:.85rem}
+.obs-hero-breakdown dt{font-size:11px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:#A9BBAD}
+.obs-hero-breakdown dd{font-variant-numeric:tabular-nums;font-weight:600;color:#fff;margin-top:.15rem}
+.obs-chart-note{font-size:12px;color:var(--text-muted);margin-top:.5rem}
+body[data-app="money"] .panel{padding:1.1rem}
+@media(max-width:480px){body[data-app="money"] .panel{padding:.9rem}.hero-panel{padding:1rem!important}}

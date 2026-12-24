@@ -113,3 +113,23 @@ body[data-app="pos"] .cart-scroll{padding-bottom:.75rem;scroll-padding-block:1re
 body[data-app="pos"] .cart-footer{flex:0 0 auto}
 body[data-app="pos"] .cart-scroll :focus-visible{scroll-margin-block:1rem}
 }
+/* 022 One Observatory: executive blue identity, emerald Personal / amber Business */
+body[data-app="one"] .panel{padding:1.1rem}
+body[data-app="one"] .section-title,body[data-app="one"] .section-head{border-left:3px solid var(--accent);padding-left:.55rem}
+.obs-one-head{border-bottom:2px solid var(--border);padding-bottom:.85rem}
+body[data-app="one"] .hero-panel .font-display{letter-spacing:-.02em}
+.obs-one-breakdown{display:grid;gap:.75rem;margin-top:1rem;border-top:1px solid rgba(255,255,255,.16);padding-top:.85rem}
+@media(min-width:640px){.obs-one-breakdown{grid-template-columns:1fr 1fr}}
+.obs-one-side{border-left:3px solid;padding:.15rem 0 .15rem .75rem;min-width:0}
+.obs-one-side dt{font-size:11px;font-weight:700;letter-spacing:.14em;text-transform:uppercase}
+.obs-one-side dd{font-variant-numeric:tabular-nums;font-weight:600;color:#fff;margin-top:.15rem;overflow-wrap:anywhere}
+.obs-one-status{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem 1rem}
+.obs-one-recent li{min-width:0}
+body[data-app="one"] figure svg{width:min(100%,440px);height:auto;display:block}
+body[data-app="one"] table th{position:sticky;top:0;background:var(--surface-2);text-align:left}
+body[data-app="one"] td,body[data-app="one"] dd{font-variant-numeric:tabular-nums}
+body[data-app="one"] .btn,body[data-app="one"] .btn-ghost{min-height:44px}
+body[data-app="one"] :focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.obs-transfer-route{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem;font-variant-numeric:tabular-nums}
+.obs-transfer-route .obs-route-acc{border:1px solid var(--border);border-radius:var(--r-badge);padding:.2rem .5rem;background:var(--surface-2);overflow-wrap:anywhere}
+@media(max-width:480px){body[data-app="one"] .panel{padding:.9rem}.obs-one-breakdown{gap:.6rem}}

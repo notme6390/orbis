@@ -65,3 +65,26 @@ body[data-app="money"] .hero-panel .font-display{letter-spacing:-.02em}
 .obs-chart-note{font-size:12px;color:var(--text-muted);margin-top:.5rem}
 body[data-app="money"] .panel{padding:1.1rem}
 @media(max-width:480px){body[data-app="money"] .panel{padding:.9rem}.hero-panel{padding:1rem!important}}
+/* Money hero label: preserve sentence case (eyebrow/Tailwind uppercase must not transform) */
+.obs-networth-label{text-transform:none!important}
+/* 021 POS Observatory: amber counter identity */
+body[data-app="pos"] .panel{padding:1.1rem}
+body[data-app="pos"] .section-title{border-left:3px solid var(--accent);padding-left:.55rem}
+.obs-pos-head{border-bottom:2px solid var(--border);padding-bottom:.85rem}
+.obs-pos-date{font-variant-numeric:tabular-nums}
+body[data-app="pos"] .hero-panel .font-display{letter-spacing:-.02em}
+.obs-pos-breakdown{display:flex;flex-wrap:wrap;gap:1.25rem;margin-top:1rem;border-top:1px solid rgba(255,255,255,.16);padding-top:.85rem}
+.obs-pos-breakdown dt{font-size:11px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:#D8C7A8}
+.obs-pos-breakdown dd{font-variant-numeric:tabular-nums;font-weight:600;color:#fff;margin-top:.15rem}
+.obs-pos-kpi>*{min-width:0}
+.obs-pos-toolbar{position:sticky;top:0;z-index:10;background:var(--bg);padding-block:.5rem}
+.obs-tile{position:relative}
+.obs-tile-cart{position:absolute;top:.5rem;right:.5rem;background:var(--accent);color:var(--accent-ink,#fff);border-radius:var(--r-badge);padding:.1rem .45rem;font-size:11px;font-weight:700}
+.obs-stock-pill{display:inline-block;margin-top:.35rem;border:1px solid var(--border);border-radius:var(--r-badge);padding:.08rem .4rem}
+.obs-payable{font-variant-numeric:tabular-nums}
+.obs-complete-sale{min-height:52px;font-size:16px;font-weight:700;width:100%}
+body[data-app="pos"] table th{position:sticky;top:0;background:var(--surface-2);text-align:left}
+body[data-app="pos"] td,body[data-app="pos"] dd{font-variant-numeric:tabular-nums}
+body[data-app="pos"] .btn,body[data-app="pos"] .btn-ghost{min-height:44px}
+@media(min-width:1024px) and (max-width:1279px){body[data-app="pos"] .panel{padding:.9rem}}
+@media(max-width:480px){body[data-app="pos"] .panel{padding:.9rem}.obs-pos-toolbar{flex-direction:column}.obs-pos-toolbar select{width:100%}}

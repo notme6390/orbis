@@ -23,9 +23,9 @@ export function demoSeed(): OneAppState {
     { id: PER_WS, type: "personal", name: "Personal (demo)", timezone: "Asia/Kolkata", archivedAt: null },
   ];
   const cat = (ws: string, name: string) => ledger.categories.find((c) => c.workspaceId === ws && c.name === name)!.id;
-  const biz = createAccountWithOpening(ledger, { workspaceId: BIZ_WS, name: "Business Bank", type: "bank", openingPaise: 8000000, openingOn: d(1), actorId: "demo-owner", idempotencyKey: "one-biz-open" });
+  const biz = createAccountWithOpening(ledger, { workspaceId: BIZ_WS, name: "Business Bank", type: "bank", openingPaise: 6700000, openingOn: d(1), actorId: "demo-owner", idempotencyKey: "one-biz-open" });
   ledger = biz.state;
-  const bizCash = createAccountWithOpening(ledger, { workspaceId: BIZ_WS, name: "Business Cash", type: "cash", openingPaise: 1200000, openingOn: d(1), actorId: "demo-owner", idempotencyKey: "one-bizcash-open" });
+  const bizCash = createAccountWithOpening(ledger, { workspaceId: BIZ_WS, name: "Business Cash", type: "cash", openingPaise: 2500000, openingOn: d(1), actorId: "demo-owner", idempotencyKey: "one-bizcash-open" });
   ledger = bizCash.state;
   const per = createAccountWithOpening(ledger, { workspaceId: PER_WS, name: "Personal Bank", type: "bank", openingPaise: 2500000, openingOn: d(1), actorId: "demo-owner", idempotencyKey: "one-per-open" });
   ledger = per.state;

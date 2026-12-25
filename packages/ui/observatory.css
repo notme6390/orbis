@@ -133,3 +133,22 @@ body[data-app="one"] :focus-visible{outline:2px solid var(--focus);outline-offse
 .obs-transfer-route{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem;font-variant-numeric:tabular-nums}
 .obs-transfer-route .obs-route-acc{border:1px solid var(--border);border-radius:var(--r-badge);padding:.2rem .5rem;background:var(--surface-2);overflow-wrap:anywhere}
 @media(max-width:480px){body[data-app="one"] .panel{padding:.9rem}.obs-one-breakdown{gap:.6rem}}
+/* 023 Cross-app consistency — CSS only, no markup/logic/label change.
+   Unifies rules that 020/021/022 scoped per app so Money, POS and One
+   share density, chart scale, focus, numerals and table behaviour. */
+.panel{padding:1.1rem}
+@media(max-width:480px){.panel{padding:.9rem}}
+.panel:empty{display:none}
+.section-head{border-left:3px solid var(--accent);padding-left:.55rem}
+figure svg{width:min(100%,440px);height:auto;display:block}
+table th{position:sticky;top:0;background:var(--surface-2);text-align:left}
+td,dd{font-variant-numeric:tabular-nums}
+.btn,.btn-ghost{min-height:44px}
+:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.table-scroll,.recon-scroll{scroll-padding-inline:1rem}
+.table-scroll:focus-visible,.recon-scroll:focus-visible{outline-offset:-2px}
+/* KPI values: long Indian-grouped amounts wrap instead of overflowing
+   narrow cards (Stat value is nowrap by utility class). */
+.panel .font-display.tnum{white-space:normal;overflow-wrap:anywhere}
+.obs-kpi-grid>*,.obs-pos-kpi>*{min-width:0}
+time{white-space:nowrap;font-variant-numeric:tabular-nums}

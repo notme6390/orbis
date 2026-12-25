@@ -187,7 +187,7 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
           <span className="hidden pr-1 text-xs text-slate-500 md:inline">Reporting month<br />(Asia/Kolkata dates)</span>
         </div>
       </div>
-      <div className="no-print -mx-1 mb-3 flex flex-wrap items-center gap-1.5 px-1 pb-1 text-xs sm:mb-4 sm:gap-2 sm:text-sm" aria-label="Workspace and acting role">
+      <div className="no-print -mx-1 mb-3 flex flex-wrap items-center gap-1.5 px-1 pb-1 text-xs sm:mb-4 sm:gap-2 sm:text-sm" role="group" aria-label="Workspace and acting role">
         <span className="chip min-w-0 max-w-full break-words" title={state.businessName} style={{ borderTop: "3px solid #9A5B13" }}>{state.businessName}</span>
         {isOwner && <>
           <span aria-hidden="true" className="font-display text-base">+</span>
@@ -489,7 +489,7 @@ function Transfers({ state, bizWs, perWs, user, apply, run }: {
           <span aria-hidden="true">{kind === "draw" ? "Business → Personal" : "Personal → Business"}</span>
           <span className="muted text-xs">Not external income, revenue or expense; eliminated in consolidation.</span>
         </p>
-        <p className="obs-transfer-route mb-3 text-sm" aria-label="Transfer route">
+        <p className="obs-transfer-route mb-3 text-sm">
           <span className="obs-route-acc" style={{ borderTop: `3px solid ${kind === "draw" ? "#9A5B13" : "#0B7A55"}` }}>{kind === "draw" ? (bizAccounts.find((a) => a.id === bizAcc)?.name ?? bizAccounts[0]?.name ?? "Business account") : (perAccounts.find((a) => a.id === perAcc)?.name ?? perAccounts[0]?.name ?? "Personal account")}</span>
           <span aria-hidden="true" className="font-display text-lg">→</span>
           <span className="obs-route-acc" style={{ borderTop: `3px solid ${kind === "draw" ? "#0B7A55" : "#9A5B13"}` }}>{kind === "draw" ? (perAccounts.find((a) => a.id === perAcc)?.name ?? perAccounts[0]?.name ?? "Personal account") : (bizAccounts.find((a) => a.id === bizAcc)?.name ?? bizAccounts[0]?.name ?? "Business account")}</span>
@@ -615,7 +615,7 @@ function Reconcile({ state, bizWs, perWs, month }: { state: OneAppState; bizWs: 
       <Card>
         <h2 className="section-head mb-2 font-semibold">Reconciliation (all-time)</h2>
         <p className="mb-3 text-sm text-slate-500">Identity per workspace: opening + external receipts − external outflows ± owner transfers − unlinked-debt outstanding = closing net position. Consolidated, the owner-transfer term cancels to zero — that cancellation is the elimination check.</p>
-        <p className="muted mb-1 text-xs sm:hidden">Scroll sideways — all columns preserved; workspace column stays pinned.</p><div className="recon-scroll table-scroll overflow-x-auto" tabIndex={0} aria-label="Reconciliation table, scrollable"><table className="recon-table w-full text-sm">
+        <p className="muted mb-1 text-xs sm:hidden">Scroll sideways — all columns preserved; workspace column stays pinned.</p><div className="recon-scroll table-scroll overflow-x-auto" tabIndex={0} role="region" aria-label="Reconciliation table, scrollable"><table className="recon-table w-full text-sm">
           <thead><tr className="text-left text-slate-500"><th className="py-1">Workspace</th><th>Opening</th><th>External in</th><th>External out</th><th>Owner transfers net</th><th>Unlinked debt</th><th>Closing net position</th><th>Balanced</th></tr></thead>
           <tbody>{rows.map(({ label, r }) => (
             <tr key={label} className="border-t border-slate-100 dark:border-slate-800">

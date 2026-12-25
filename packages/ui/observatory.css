@@ -1,0 +1,154 @@
+/* ORBIS Observatory 2.1 (Directive 020) — adapted foundation.
+   Rectangular geometry preserved: nav 0 / badge 2 / control 4 / dialog 6.
+   Newsreader display + Inter UI preserved; warm paper light, deep navy dark. */
+:root{--navy:#0B1925;--bg:#F7F4EE;--surface:#FFFDF8;--surface-2:#F0E9DA;--border:#DED2BC;--text:#16211B;--text-muted:#526157;--shadow:0 1px 2px rgba(11,25,37,.07),0 8px 24px -18px rgba(11,25,37,.35);--r-nav:0px;--r-badge:2px;--r-control:4px;--r-dialog:6px;--radius:4px}
+body[data-app="money"]{--accent:#0B7A55;--focus:#0B7A55}
+body[data-app="pos"]{--accent:#9A5B13;--focus:#9A5B13}
+body[data-app="one"]{--accent:#1D4ED8;--focus:#1D4ED8}
+.dark{--bg:#0B1925;--surface:#10222F;--surface-2:#16303F;--border:#29475A;--text:#EEF3EE;--text-muted:#A9BBAD;--shadow:0 1px 2px rgba(0,0,0,.35)}
+body{letter-spacing:-.006em}
+.font-display{font-family:var(--font-display)}
+.panel{border-radius:var(--r-control);box-shadow:var(--shadow)}
+.btn,.btn-ghost{border-radius:var(--r-control);transition:filter .18s ease,background .18s ease,transform .18s ease}
+.btn:active,.btn-ghost:active{transform:translateY(1px)}
+input,select,textarea{border-radius:var(--r-control);transition:border-color .18s ease,box-shadow .18s ease}
+input:focus,select:focus,textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 22%,transparent);outline:none}
+.chip{border-radius:var(--r-badge)}
+.section-title{font-size:24px;letter-spacing:-.01em}
+.eyebrow{letter-spacing:.16em}
+.hero-panel{background:linear-gradient(135deg,#0B1925 55%,#10301F);border-color:#1E3D2C;border-radius:var(--r-control)}
+body[data-app="pos"] .hero-panel{background:linear-gradient(135deg,#0B1925 55%,#33200A)}
+body[data-app="one"] .hero-panel{background:linear-gradient(135deg,#0B1925 55%,#12294D)}
+.hero-panel::after{border-color:color-mix(in srgb,var(--accent) 45%,transparent)}
+.accent-top{border-top:3px solid var(--accent)}
+.ledger-row:hover{background:var(--surface-2)}
+table tbody tr{transition:background .15s ease}
+table tbody tr:hover{background:var(--surface-2)}
+/* Shell polish */
+.obs-shell{background:var(--navy)!important;border-radius:var(--r-nav)}
+nav[aria-label="Main"]{border-radius:var(--r-nav)}
+nav[aria-label="Main"] button{border-radius:var(--r-nav);white-space:nowrap;overflow-wrap:normal;word-break:normal;transition:background .18s ease,color .18s ease}
+nav[aria-label="Main"] button:hover{background:rgba(255,255,255,.07);color:#fff}
+nav[aria-label="Main"] button[aria-current="page"]{background:rgba(255,255,255,.13)!important;box-shadow:inset 3px 0 0 var(--accent)}
+@media(max-width:1023px){nav[aria-label="Main"] button[aria-current="page"]{box-shadow:inset 0 3px 0 var(--accent)}}
+@media(min-width:768px) and (max-width:1023px){main{padding-inline:1.5rem}}
+/* Money redesign surfaces */
+.obs-page-head{border-bottom:2px solid var(--border);padding-bottom:.85rem;margin-bottom:1.1rem!important}
+.obs-page-head h2{letter-spacing:-.02em}
+body[data-app="money"] .panel{border-top:1px solid var(--border)}
+body[data-app="money"] .accent-top{border-top:3px solid var(--accent)}
+body[data-app="money"] .section-title{border-left:3px solid var(--accent);padding-left:.55rem}
+body[data-app="money"] .hero-panel .font-display{letter-spacing:-.02em}
+.auth-shell{background-image:radial-gradient(700px 340px at 85% -5%,color-mix(in srgb,var(--accent) 18%,transparent),transparent 60%)}
+[role="dialog"]{border-radius:var(--r-dialog)}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{transition-duration:.01ms!important;animation-duration:.01ms!important}}
+@media(max-width:389px){.section-title{font-size:21px}nav[aria-label="Main"] button{font-size:11px}}
+/* Dark KPI contrast fix: #c6e7d6 on #7fae95 was <4.5 — darken hero/KPI surfaces */
+.dark .hero-panel{background:linear-gradient(135deg,#0B1925 55%,#0A2417);color:#E6F4EC}
+.dark .hero-panel .text-muted,.dark .hero-panel small{color:#C6E7D6!important}
+/* Dark kb-value contrast: #2563eb on #1e293b = 2.83:1 — override #93c5fd = 8.11:1 */
+.dark .kb-value{color:#93c5fd!important}
+/* Dark eyebrow/btn contrast: body[data-app] accent (#0B7A55) clobbered lighter .dark accent
+   -> eyebrow 3.33:1 on #0B1925, btn dark ink 3.11:1. Restore light dark-mode accents:
+   money #34D399 eyebrow 9.26/8.46/7.15:1 on bg/surface/surface-2, btn ink #06231A 8.65:1 */
+.dark body[data-app="money"]{--accent:#34D399;--focus:#34D399;--accent-ink:#06231A}
+.dark body[data-app="pos"]{--accent:#E8A44C;--focus:#E8A44C;--accent-ink:#2A1A02}
+.dark body[data-app="one"]{--accent:#8AB4FF;--focus:#8AB4FF;--accent-ink:#0A1F44}
+.dark .eyebrow{color:var(--accent)}
+.dark .btn{background:var(--accent);color:var(--accent-ink)}
+/* 020.2 Money refinement */
+.obs-kpi-grid>*:nth-child(3){grid-column:span 2}
+@media(min-width:1024px){.obs-kpi-grid>*:nth-child(3){grid-column:auto}}
+.obs-hero-breakdown{display:flex;flex-wrap:wrap;gap:1.25rem;margin-top:1rem;border-top:1px solid rgba(255,255,255,.16);padding-top:.85rem}
+.obs-hero-breakdown dt{font-size:11px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:#A9BBAD}
+.obs-hero-breakdown dd{font-variant-numeric:tabular-nums;font-weight:600;color:#fff;margin-top:.15rem}
+.obs-chart-note{font-size:12px;color:var(--text-muted);margin-top:.5rem}
+body[data-app="money"] .panel{padding:1.1rem}
+@media(max-width:480px){body[data-app="money"] .panel{padding:.9rem}.hero-panel{padding:1rem!important}}
+/* Money hero label: preserve sentence case (eyebrow/Tailwind uppercase must not transform) */
+.obs-networth-label{text-transform:none!important}
+/* 021 POS Observatory: amber counter identity */
+body[data-app="pos"] .panel{padding:1.1rem}
+body[data-app="pos"] .section-title{border-left:3px solid var(--accent);padding-left:.55rem}
+.obs-pos-head{border-bottom:2px solid var(--border);padding-bottom:.85rem}
+.obs-pos-date{font-variant-numeric:tabular-nums}
+body[data-app="pos"] .hero-panel .font-display{letter-spacing:-.02em}
+.obs-pos-breakdown{display:flex;flex-wrap:wrap;gap:1.25rem;margin-top:1rem;border-top:1px solid rgba(255,255,255,.16);padding-top:.85rem}
+.obs-pos-breakdown dt{font-size:11px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:#D8C7A8}
+.obs-pos-breakdown dd{font-variant-numeric:tabular-nums;font-weight:600;color:#fff;margin-top:.15rem}
+.obs-pos-kpi>*{min-width:0}
+.obs-pos-toolbar{position:sticky;top:0;z-index:10;background:var(--bg);padding-block:.5rem}
+.obs-tile{position:relative}
+.obs-tile-cart{position:absolute;top:.5rem;right:.5rem;background:var(--accent);color:var(--accent-ink,#fff);border-radius:var(--r-badge);padding:.1rem .45rem;font-size:11px;font-weight:700}
+.obs-stock-pill{display:inline-block;margin-top:.35rem;border:1px solid var(--border);border-radius:var(--r-badge);padding:.08rem .4rem}
+.obs-payable{font-variant-numeric:tabular-nums}
+.obs-complete-sale{min-height:52px;font-size:16px;font-weight:700;width:100%}
+body[data-app="pos"] table th{position:sticky;top:0;background:var(--surface-2);text-align:left}
+body[data-app="pos"] td,body[data-app="pos"] dd{font-variant-numeric:tabular-nums}
+body[data-app="pos"] .btn,body[data-app="pos"] .btn-ghost{min-height:44px}
+@media(min-width:1024px) and (max-width:1279px){body[data-app="pos"] .panel{padding:.9rem}}
+@media(max-width:480px){body[data-app="pos"] .panel{padding:.9rem}.obs-pos-toolbar{flex-direction:column}.obs-pos-toolbar select{width:100%}}
+/* 021.1 POS visual corrections (ORB-129..132) — CSS only, no markup/logic change */
+/* ORB-129: reserve a dedicated top row inside tiles that carry the in-cart
+   badge, so the badge never overlays name, price or stock. Badge stays
+   absolute in that reserved row; long names wrap below it; multi-digit
+   quantities stay on one line within the tile width. */
+body[data-app="pos"] .obs-tile:has(.obs-tile-cart){padding-top:2.1rem}
+body[data-app="pos"] .obs-tile-cart{white-space:nowrap;max-width:calc(100% - 1rem);overflow:hidden;text-overflow:ellipsis;z-index:1;line-height:1.35}
+/* ORB-130: BarChart SVG viewBox is 320 wide; uncapped w-full in a wide card
+   scaled 11px labels to ~37px. Cap rendered width at 440px => labels render
+   ~15px (13-16px band), bar ~19px, row pitch ~47px. Values/table unchanged.
+   Scoped to POS figures (BarChart is the only <figure> in POS). */
+body[data-app="pos"] figure svg{width:min(100%,440px);height:auto;display:block}
+/* ORB-131: keep the whole business date together; the eyebrow line wraps at
+   spaces, so the date moves intact onto its own line when space is tight. */
+.obs-pos-date{white-space:nowrap;overflow-wrap:normal;word-break:keep-all;hyphens:none}
+.obs-pos-head .eyebrow{overflow-wrap:normal;hyphens:none}
+/* ORB-132: cart footer is a flex sibling of the scroll region (not an
+   overlay); add scroll padding so keyboard/touch focus at the end of the
+   form (customer, settlement) is never hidden under the pinned footer,
+   while Total payable + Complete sale stay pinned at 1024x768. */
+@media(min-width:1024px){
+body[data-app="pos"] .cart-scroll{padding-bottom:.75rem;scroll-padding-block:1rem}
+body[data-app="pos"] .cart-footer{flex:0 0 auto}
+body[data-app="pos"] .cart-scroll :focus-visible{scroll-margin-block:1rem}
+}
+/* 022 One Observatory: executive blue identity, emerald Personal / amber Business */
+body[data-app="one"] .panel{padding:1.1rem}
+body[data-app="one"] .section-title,body[data-app="one"] .section-head{border-left:3px solid var(--accent);padding-left:.55rem}
+.obs-one-head{border-bottom:2px solid var(--border);padding-bottom:.85rem}
+body[data-app="one"] .hero-panel .font-display{letter-spacing:-.02em}
+.obs-one-breakdown{display:grid;gap:.75rem;margin-top:1rem;border-top:1px solid rgba(255,255,255,.16);padding-top:.85rem}
+@media(min-width:640px){.obs-one-breakdown{grid-template-columns:1fr 1fr}}
+.obs-one-side{border-left:3px solid;padding:.15rem 0 .15rem .75rem;min-width:0}
+.obs-one-side dt{font-size:11px;font-weight:700;letter-spacing:.14em;text-transform:uppercase}
+.obs-one-side dd{font-variant-numeric:tabular-nums;font-weight:600;color:#fff;margin-top:.15rem;overflow-wrap:anywhere}
+.obs-one-status{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem 1rem}
+.obs-one-recent li{min-width:0}
+body[data-app="one"] figure svg{width:min(100%,440px);height:auto;display:block}
+body[data-app="one"] table th{position:sticky;top:0;background:var(--surface-2);text-align:left}
+body[data-app="one"] td,body[data-app="one"] dd{font-variant-numeric:tabular-nums}
+body[data-app="one"] .btn,body[data-app="one"] .btn-ghost{min-height:44px}
+body[data-app="one"] :focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.obs-transfer-route{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem;font-variant-numeric:tabular-nums}
+.obs-transfer-route .obs-route-acc{border:1px solid var(--border);border-radius:var(--r-badge);padding:.2rem .5rem;background:var(--surface-2);overflow-wrap:anywhere}
+@media(max-width:480px){body[data-app="one"] .panel{padding:.9rem}.obs-one-breakdown{gap:.6rem}}
+/* 023 Cross-app consistency — CSS only, no markup/logic/label change.
+   Unifies rules that 020/021/022 scoped per app so Money, POS and One
+   share density, chart scale, focus, numerals and table behaviour. */
+.panel{padding:1.1rem}
+@media(max-width:480px){.panel{padding:.9rem}}
+.panel:empty{display:none}
+.section-head{border-left:3px solid var(--accent);padding-left:.55rem}
+figure svg{width:min(100%,440px);height:auto;display:block}
+table th{position:sticky;top:0;background:var(--surface-2);text-align:left}
+td,dd{font-variant-numeric:tabular-nums}
+.btn,.btn-ghost{min-height:44px}
+:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.table-scroll,.recon-scroll{scroll-padding-inline:1rem}
+.table-scroll:focus-visible,.recon-scroll:focus-visible{outline-offset:-2px}
+/* KPI values: long Indian-grouped amounts wrap instead of overflowing
+   narrow cards (Stat value is nowrap by utility class). */
+.panel .font-display.tnum{white-space:normal;overflow-wrap:anywhere}
+.obs-kpi-grid>*,.obs-pos-kpi>*{min-width:0}
+time{white-space:nowrap;font-variant-numeric:tabular-nums}

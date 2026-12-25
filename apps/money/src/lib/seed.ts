@@ -1,6 +1,6 @@
 import {
   emptyLedger, seedCategories, createAccountWithOpening, postTransaction, postTransfer,
-  currentMonthIST, uid, createDebtWithLiability, type LedgerState,
+  currentMonthIST, nextMonth, uid, createDebtWithLiability, type LedgerState,
 } from "@orbis/personal";
 
 export const WORKSPACE_ID = "ws_personal_demo";
@@ -36,9 +36,11 @@ export function demoSeed(): LedgerState {
   const goalId = uid("goal");
   s.goals.push({ id: goalId, workspaceId: WORKSPACE_ID, name: "Emergency Fund (demo)", targetPaise: 20000000, deadline: `${Number(month.slice(0, 4)) + 1}-${month.slice(5)}-01`, archivedAt: null });
   s.goalContributions.push({ id: uid("gc"), goalId, workspaceId: WORKSPACE_ID, amountPaise: 4500000, occurredOn: d(2), note: "Demo contribution (earmark, not an expense)" });
+  // ORB-127: rent is already paid on day 3 (seed-rent expense), so the
+  // next due date is next month — not day 3 again, which read as overdue.
   s.recurring.push(
     { id: uid("rec"), workspaceId: WORKSPACE_ID, name: "Demo streaming subscription", kind: "subscription", amountPaise: 49900, categoryId: cat("Subscriptions"), accountId: card.account.id, frequency: "monthly", nextDueOn: d(20), lastPaidOn: null, archivedAt: null },
-    { id: uid("rec"), workspaceId: WORKSPACE_ID, name: "Demo rent", kind: "bill", amountPaise: 1500000, categoryId: cat("Housing & Rent"), accountId: bank.account.id, frequency: "monthly", nextDueOn: d(3), lastPaidOn: d(3), archivedAt: null },
+    { id: uid("rec"), workspaceId: WORKSPACE_ID, name: "Demo rent", kind: "bill", amountPaise: 1500000, categoryId: cat("Housing & Rent"), accountId: bank.account.id, frequency: "monthly", nextDueOn: `${nextMonth(month)}-03`, lastPaidOn: d(3), archivedAt: null },
   );
   s = createDebtWithLiability(s, { workspaceId: WORKSPACE_ID, name: "Demo personal loan", lender: "Demo Bank", principalPaise: 20000000, outstandingPaise: 16400000, interestRateBps: 1100, emiPaise: 870000, dueDay: 5, openedOn: d(1), actorId: "demo-user", idempotencyKey: "seed-debt" }).state;
   return s;

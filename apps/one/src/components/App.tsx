@@ -173,7 +173,7 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
       layout="sidebar" icons={VIEW_ICONS}>
       {error && <NoticeBanner kind="error">{error}</NoticeBanner>}
       {notice && <NoticeBanner kind="notice">{notice}</NoticeBanner>}
-      <div className="mb-2 flex flex-wrap items-end justify-between gap-x-4 gap-y-1.5 sm:mb-3">
+      <div className="obs-one-head mb-2 flex flex-wrap items-end justify-between gap-x-4 gap-y-1.5 sm:mb-3">
         <div className="min-w-0">
           <p className="eyebrow">Orbis One · {month}</p>
           <h2 className="font-display mt-0.5 text-[22px] font-semibold leading-tight sm:text-4xl">{VIEW_META[effectiveView]?.title}</h2>
@@ -187,13 +187,13 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
           <span className="hidden pr-1 text-xs text-slate-500 md:inline">Reporting month<br />(Asia/Kolkata dates)</span>
         </div>
       </div>
-      <div className="no-print -mx-1 mb-3 flex flex-wrap items-center gap-1.5 px-1 pb-1 text-xs sm:mb-4 sm:gap-2 sm:text-sm" aria-label="Workspace and acting role">
+      <div className="no-print -mx-1 mb-3 flex flex-wrap items-center gap-1.5 px-1 pb-1 text-xs sm:mb-4 sm:gap-2 sm:text-sm" role="group" aria-label="Workspace and acting role">
         <span className="chip min-w-0 max-w-full break-words" title={state.businessName} style={{ borderTop: "3px solid #9A5B13" }}>{state.businessName}</span>
         {isOwner && <>
           <span aria-hidden="true" className="font-display text-base">+</span>
           <span className="chip shrink-0" style={{ borderTop: "3px solid #0B7A55" }}>Personal</span>
         </>}
-        <span className="shrink-0 font-semibold">Acting role:</span>
+        <span className="inline-flex shrink-0 flex-nowrap items-center gap-1.5"><span className="font-semibold">Acting role:</span>
         {(["owner", "cashier"] as const).map((r) => (
           <button key={r} disabled={SUPABASE_MODE} aria-pressed={state.role === r} onClick={() => {
             setError(""); setNotice("");
@@ -203,6 +203,7 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
             className={`chip min-h-[44px] shrink-0 whitespace-nowrap px-3 capitalize ${state.role === r ? "" : "bg-slate-200 dark:bg-slate-800"}`}
             style={state.role === r ? { background: "var(--accent)", color: "var(--accent-ink)" } : undefined}>{r}</button>
         ))}
+        </span>
         {!isOwner && <span className="min-w-0 basis-full break-words text-xs font-medium leading-snug text-red-600 sm:basis-auto">Staff view: personal data, owner transfers, consolidated totals, balances and P&amp;L are hidden.</span>}
         {isOwner && <span className="hidden text-xs text-slate-500 sm:inline">Owner view: personal data visible to you only.</span>}
       </div>
@@ -240,6 +241,27 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
             <Stat label={`External outflows ${month}`} value={formatINR(extOut)} tone="neg" />
             <Stat label="External net" value={formatINR(extIn - extOut)} tone={extIn - extOut >= 0 ? "pos" : "neg"} />
           </div>
+          {(() => { const rb = reconciliationSummary(state.ledger, bizWs); const rp = reconciliationSummary(state.ledger, perWs);
+            const recent = [...state.ledger.transactions].sort((a, b) => b.occurredOn.localeCompare(a.occurredOn) || b.createdAt.localeCompare(a.createdAt)).slice(0, 5);
+            return (<>
+          <p className="panel obs-one-status px-3 py-2 text-xs sm:text-sm" role="note">
+            <span className="font-bold uppercase tracking-wider" style={{ color: "var(--accent)" }}>Reconciliation status</span>
+            <span>{rb.balanced && rp.balanced ? "✓ Both workspaces balance" : "⚠ A workspace needs checking"}</span>
+            <span className="muted">Owner-transfer net consolidated <strong className="tabular-nums">{formatINR(rb.ownerNetPaise + rp.ownerNetPaise, { sign: true })}</strong> — elimination holds when this is ₹0.</span>
+          </p>
+          <Card>
+            <h2 className="section-head mb-2 font-semibold">Latest movement across both workspaces</h2>
+            {recent.length === 0 ? <EmptyState title="No transactions yet" /> : (
+            <ul className="obs-one-recent divide-y divide-slate-100 dark:divide-slate-800">
+              {recent.map((t) => (
+                <li key={t.id} className="ledger-row flex justify-between gap-3 px-1 py-2 text-sm" style={{ borderLeft: `3px solid ${t.workspaceId === bizWs ? "#9A5B13" : "#0B7A55"}` }}>
+                  <span className="min-w-0 pl-2"><span className={`chip mr-2 ${t.workspaceId === bizWs ? "bg-amber-100 text-amber-900" : "bg-emerald-100 text-emerald-900"}`}>{t.workspaceId === bizWs ? "◆ Business side" : "● Personal side"}</span>{t.description}
+                    <span className="block text-xs text-slate-500">{t.occurredOn} · {t.type.replaceAll("_", " ")}</span></span>
+                  <span className="shrink-0 text-right font-semibold tabular-nums">{state.ledger.entries.filter((e) => e.transactionId === t.id).map((e) => formatINR(e.amountPaise, { sign: true })).join(" · ")}</span>
+                </li>))}
+            </ul>)}
+          </Card>
+            </>); })()}
           <Card><div className="max-w-[560px]"><BarChart title="External flows by workspace (owner transfers excluded)" data={[
             { label: "Business in", value: bizFlows.incomePaise, display: formatINR(bizFlows.incomePaise) },
             { label: "Business out", value: -bizFlows.expensePaise, display: formatINR(bizFlows.expensePaise) },
@@ -268,7 +290,7 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
         <Reconcile key={scopeKey} state={state} bizWs={bizWs} perWs={perWs} month={month} />
       )}
       {effectiveView === "settings" && (
-        <Card>
+        <Card className="max-w-3xl">
           <h2 className="section-head mb-2 font-semibold">Separation & privacy controls</h2>
           <p className="text-sm text-slate-500">
             One account, two workspaces, strict separation. Staff (admin/manager/cashier) can never see personal balances,
@@ -277,6 +299,11 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
             Classification scope: sole proprietor only (drawings / capital introduced). Partnership/company
             treatment, owner loans with interest, salary and distributions are out of scope until separately reviewed.
           </p>
+          <ul className="mt-3 space-y-1.5 text-sm">
+            <li className="ledger-row px-1 py-1.5"><strong>Owner</strong> <span className="muted">— consolidated overview, both workspaces, owner transfers, reconciliation and exports.</span></li>
+            <li className="ledger-row px-1 py-1.5"><strong>Admin / manager</strong> <span className="muted">— business summary without balances, management P&amp;L or any personal-side data.</span></li>
+            <li className="ledger-row px-1 py-1.5"><strong>Cashier</strong> <span className="muted">— restricted business presentation only; no recent activity, balances, transfers or exports in One.</span></li>
+          </ul>
           {!SUPABASE_MODE && isOwner && <button className="btn-ghost mt-3 border-red-300 text-red-600" onClick={() => {
             if (window.confirm("Delete all Orbis One demo data in this browser and reseed?")) { localStorage.removeItem("orbis-one-demo-v1"); setLocal(demoSeed()); }
           }}>Delete demo data & reseed</button>}
@@ -368,9 +395,19 @@ function WorkspaceSummary({ state, ws, month, title, note, hideFlows, tone }: {
         {isPersonal ? "Personal · emerald workspace" : "Business · amber workspace"}
         <span className="muted font-medium normal-case tracking-normal">{isPersonal ? "Owner-only in One" : "Café operations workspace"}</span>
       </p>
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        {!hideFlows && canViewBusinessBalances(state.role) && <Stat label="Cash (assets)" value={formatINR(totalBalance(state.ledger, ws))} />}
-        {!hideFlows && canViewBusinessBalances(state.role) && <Stat label="Net position" value={formatINR(netWorth(state.ledger, ws))} />}
+      {!hideFlows && canViewBusinessBalances(state.role) ? (
+      <section className="hero-panel p-4 sm:p-6" aria-label={`${title} summary`}>
+        <div className="relative z-10">
+          <p className="text-[11px] font-bold uppercase tracking-[.14em]" style={{ color: isPersonal ? "#6EE7B7" : "#FCD34D" }}>{isPersonal ? "Personal net position" : "Business net position"}</p>
+          <p className="font-display mt-1 text-4xl font-semibold leading-none tabular-nums sm:text-5xl">{formatINR(netWorth(state.ledger, ws))}</p>
+          <p className="mt-2 text-xs text-slate-400">Assets minus liabilities in this workspace only — never merged into the other side · {month} flows below (Asia/Kolkata)</p>
+        </div>
+      </section>) : (
+      <p className="panel px-3 py-2 text-sm" role="note"><strong>Restricted presentation.</strong> <span className="muted">Balances, flows and owner movements for this workspace are owner-only; nothing here is estimated or partially shown.</span></p>)}
+      {/* 023: hero already shows net position; KPI row must not repeat it.
+          Cash (assets) stays — it differs from net when liabilities exist. */}
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-3">
+        {!hideFlows && canViewBusinessBalances(state.role) && <Stat label="Cash (assets)" value={formatINR(totalBalance(state.ledger, ws))} sub="Assets only — net incl. liabilities is in the hero above" />}
         {!hideFlows && <Stat label={`External in ${month}`} value={formatINR(flows.incomePaise)} tone="pos" />}
         {!hideFlows && <Stat label={`External out ${month}`} value={formatINR(flows.expensePaise)} tone="neg" />}
       </div>
@@ -444,13 +481,19 @@ function Transfers({ state, bizWs, perWs, user, apply, run }: {
     }, "Owner transfer reversed.");
   };
   return (
-    <div className="space-y-4">
+    <div className="max-w-5xl space-y-4">
       <Card>
         <h2 className="section-head mb-3 font-semibold">New owner transfer (owner only, atomic both sides)</h2>
         <p className="mb-3 flex flex-wrap items-center gap-2 rounded-[4px] border px-3 py-2 text-sm" style={{ borderColor: kind === "draw" ? "#9A5B13" : "#0B7A55" }} role="note">
           <strong>{kind === "draw" ? "Owner draw — drawings" : "Owner contribution — capital introduced"}</strong>
           <span aria-hidden="true">{kind === "draw" ? "Business → Personal" : "Personal → Business"}</span>
           <span className="muted text-xs">Not external income, revenue or expense; eliminated in consolidation.</span>
+        </p>
+        <p className="obs-transfer-route mb-3 text-sm">
+          <span className="obs-route-acc" style={{ borderTop: `3px solid ${kind === "draw" ? "#9A5B13" : "#0B7A55"}` }}>{kind === "draw" ? (bizAccounts.find((a) => a.id === bizAcc)?.name ?? bizAccounts[0]?.name ?? "Business account") : (perAccounts.find((a) => a.id === perAcc)?.name ?? perAccounts[0]?.name ?? "Personal account")}</span>
+          <span aria-hidden="true" className="font-display text-lg">→</span>
+          <span className="obs-route-acc" style={{ borderTop: `3px solid ${kind === "draw" ? "#0B7A55" : "#9A5B13"}` }}>{kind === "draw" ? (perAccounts.find((a) => a.id === perAcc)?.name ?? perAccounts[0]?.name ?? "Personal account") : (bizAccounts.find((a) => a.id === bizAcc)?.name ?? bizAccounts[0]?.name ?? "Business account")}</span>
+          <span className="muted text-xs">Source and destination post together, or not at all.</span>
         </p>
         <form onSubmit={submit} className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           <div><label htmlFor="ok">Kind</label>
@@ -524,6 +567,11 @@ function History({ state, bizWs, perWs }: { state: OneAppState; bizWs: string; p
         <div><label htmlFor="hs">Search</label><input id="hs" value={search} onChange={(e) => setSearch(e.target.value)} /></div>
         <div className="flex items-end"><button className="btn w-full justify-center" onClick={exportCsv}>Export CSV</button></div>
       </div>
+      <p className="panel obs-one-status mb-3 px-3 py-2 text-xs sm:text-sm" role="note">
+        <span><strong className="tabular-nums">{list.length}</strong> matching entries shown (max 100)</span>
+        <span><strong className="tabular-nums">{list.filter((t) => t.type.startsWith("owner_")).length}</strong> owner-transfer rows · eliminated in consolidation</span>
+        <span className="muted">Amber edge = business side · emerald edge = personal side · signed amounts per account.</span>
+      </p>
       {list.length === 0 ? <EmptyState title="No transactions match" /> : (
         <ul className="divide-y divide-slate-100 dark:divide-slate-800">
           {list.slice(0, 100).map((t) => {
@@ -560,10 +608,14 @@ function Reconcile({ state, bizWs, perWs, month }: { state: OneAppState; bizWs: 
   const consolidatedOwnerNet = biz.ownerNetPaise + per.ownerNetPaise;
   return (
     <div className="space-y-4">
+      <p className="panel obs-one-status px-3 py-2 text-sm" role="note">
+        <span className="font-bold uppercase tracking-wider" style={{ color: "var(--accent)" }}>Identity check</span>
+        <span>{biz.balanced && per.balanced && consolidatedOwnerNet === 0 ? "✓ Balanced — owner transfers cancel consolidated" : "⚠ Discrepancy present — investigate, never auto-fixed"}</span>
+      </p>
       <Card>
         <h2 className="section-head mb-2 font-semibold">Reconciliation (all-time)</h2>
         <p className="mb-3 text-sm text-slate-500">Identity per workspace: opening + external receipts − external outflows ± owner transfers − unlinked-debt outstanding = closing net position. Consolidated, the owner-transfer term cancels to zero — that cancellation is the elimination check.</p>
-        <p className="muted mb-1 text-xs sm:hidden">Scroll sideways — all columns preserved; workspace column stays pinned.</p><div className="recon-scroll table-scroll overflow-x-auto" tabIndex={0} aria-label="Reconciliation table, scrollable"><table className="recon-table w-full text-sm">
+        <p className="muted mb-1 text-xs sm:hidden">Scroll sideways — all columns preserved; workspace column stays pinned.</p><div className="recon-scroll table-scroll overflow-x-auto" tabIndex={0} role="region" aria-label="Reconciliation table, scrollable"><table className="recon-table w-full text-sm">
           <thead><tr className="text-left text-slate-500"><th className="py-1">Workspace</th><th>Opening</th><th>External in</th><th>External out</th><th>Owner transfers net</th><th>Unlinked debt</th><th>Closing net position</th><th>Balanced</th></tr></thead>
           <tbody>{rows.map(({ label, r }) => (
             <tr key={label} className="border-t border-slate-100 dark:border-slate-800">

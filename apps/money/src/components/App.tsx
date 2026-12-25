@@ -135,7 +135,7 @@ function MoneyApp({ user }: { user: { id: string; email: string } }) {
       {error && <NoticeBanner kind="error">{error}</NoticeBanner>}
       {notice && <NoticeBanner kind="notice">{notice}</NoticeBanner>}
 
-      <div className="mb-3 flex flex-wrap items-end justify-between gap-x-4 gap-y-2">
+      <div className="obs-page-head mb-3 flex flex-wrap items-end justify-between gap-x-4 gap-y-2">
         <div className="min-w-0">
           <p className="eyebrow">Orbis Money · {month}</p>
           <h2 className="font-display mt-0.5 text-[26px] font-semibold leading-tight sm:text-4xl">{VIEW_META[view]?.title}</h2>
@@ -195,19 +195,20 @@ function Dashboard({ state, ws, month, metrics, catName, go }: {
   const cashflow = useMemo(() => {
     const months: string[] = []; let m = month;
     for (let i = 0; i < 6; i++) { months.unshift(m); m = prevMonth(m); }
-    return months.map((mm) => { const f = monthlyFlows(state, ws, mm); return { label: new Date(`${mm}-02T00:00:00`).toLocaleDateString("en-IN", { month: "short" }), value: f.incomePaise - f.expensePaise, display: formatINR(f.incomePaise - f.expensePaise) }; });
+    return months.map((mm) => { const f = monthlyFlows(state, ws, mm); return { label: new Date(`${mm}-02T00:00:00`).toLocaleDateString("en-IN", { month: "short", year: "2-digit" }), value: f.incomePaise - f.expensePaise, display: f.incomePaise - f.expensePaise === 0 ? formatINR(0) : `${f.incomePaise - f.expensePaise > 0 ? "+" : "−"}${formatINR(Math.abs(f.incomePaise - f.expensePaise))}` }; });
   }, [state, ws, month]);
   const amountOf = (txnId: string) => state.entries.filter((e) => e.transactionId === txnId)
     .reduce((s, e) => s + Math.abs(e.amountPaise), 0) / (state.transactions.find((t) => t.id === txnId)?.type === "transfer" ? 2 : 1);
   return (
-    <div className="space-y-4">
+    <div className="space-y-3 sm:space-y-4">
       <section className="hero-panel p-4 sm:p-7" aria-label="Net worth summary">
         <div className="relative z-10 flex flex-wrap items-end justify-between gap-4">
           <div>
-            <p className="text-[11px] font-bold uppercase tracking-[.14em] text-emerald-300">Net worth</p>
+            <p className="obs-networth-label text-[11px] font-bold tracking-[.14em] text-emerald-300">Net worth</p>
             <p className="font-display mt-1 text-[40px] font-semibold leading-none sm:text-6xl">{formatINR(metrics.netWorthPaise)}</p>
-            <p className="mt-3 text-sm text-slate-300">Assets minus liabilities · Total balance (assets) <strong className="text-white">{formatINR(metrics.totalBalancePaise)}</strong></p>
+            <p className="mt-3 text-sm text-slate-300">Assets minus liabilities</p>
             <p className="mt-1 text-xs text-slate-400">User-recorded, not live bank balance · {month} (Asia/Kolkata)</p>
+            <dl className="obs-hero-breakdown"><div><dt>Total balance (assets)</dt><dd>{formatINR(metrics.totalBalancePaise)}</dd></div><div><dt>Liabilities</dt><dd>{formatINR(metrics.totalBalancePaise - metrics.netWorthPaise)}</dd></div></dl>
           </div>
           <div className="border-t border-slate-700 pt-3 sm:border-l sm:border-t-0 sm:pl-4 sm:pt-0">
             <p className="text-[11px] font-bold uppercase tracking-widest text-slate-400">Savings rate</p>
@@ -216,18 +217,19 @@ function Dashboard({ state, ws, month, metrics, catName, go }: {
           </div>
         </div>
       </section>
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-3">
+      <div className="obs-kpi-grid grid grid-cols-2 gap-3 lg:grid-cols-3">
         <Stat label="Income this month" value={formatINR(metrics.incomePaise)} tone="pos" />
         <Stat label="Expenses this month" value={formatINR(metrics.expensePaise)} tone="neg" />
         <Stat label="Savings this month" value={formatINR(metrics.savingsPaise)} tone={metrics.savingsPaise >= 0 ? "pos" : "neg"} />
       </div>
       <div className="grid gap-4 lg:grid-cols-2">
         <Card><BarChart title="Spending by category" data={[...spending].sort((a, b) => b.spentPaise - a.spentPaise).map((s) => { const total = spending.reduce((sum, x) => sum + x.spentPaise, 0); return { label: catName(s.categoryId), value: s.spentPaise, display: total > 0 ? `${formatINR(s.spentPaise)} · ${Math.round((s.spentPaise / total) * 100)}%` : formatINR(s.spentPaise) }; })} /></Card>
-        <Card><BarChart title="Monthly cash flow (income − expenses), last 6 months" data={cashflow} /></Card>
+        <Card><BarChart title="Monthly cash flow (income − expenses), last 6 months" data={cashflow} /><p className="obs-chart-note">Net per month (income − expenses). Zero-activity months shown as ₹0. Exact values in bar labels.</p></Card>
       </div>
       <div className="grid gap-4 lg:grid-cols-2">
         <Card>
           <h2 className="section-title mb-2">Budget utilization</h2>
+          {budgets.length > 0 && (()=>{const spent=budgets.reduce((s,b)=>s+budgetUtilization(state,b).spentPaise,0);const limit=budgets.reduce((s,b)=>s+b.limitPaise,0);return <p className="mb-3 text-sm"><strong>{formatINR(spent)}</strong> spent of <strong>{formatINR(limit)}</strong> budgeted{limit>0?` (${formatPercent((spent/limit)*100)})`:""}</p>;})()}
           {budgets.length === 0 ? <EmptyState title="No budgets for this month" hint="Add one in Budgets." /> :
             budgets.map((b) => { const u = budgetUtilization(state, b); return (
               <div key={b.id} className="mb-3">

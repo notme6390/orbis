@@ -323,7 +323,16 @@ export function AuthGate(props: { appName: string; children: (user: { id: string
     if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => undefined);
     if (!SUPABASE_MODE) {
       const saved = localStorage.getItem("orbis-demo-user");
-      if (saved) setUser(JSON.parse(saved));
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        // Demo display name is generic: migrate profiles saved as the
+        // founder's name (or the old default) to "User".
+        if (["suhail", "suhail pm", "demo user"].includes(String(parsed.email ?? "").trim().toLowerCase())) {
+          parsed.email = "User";
+          localStorage.setItem("orbis-demo-user", JSON.stringify(parsed));
+        }
+        setUser(parsed);
+      }
       return;
     }
     const sb = supabaseBrowserClient();
@@ -366,7 +375,8 @@ export function AuthGate(props: { appName: string; children: (user: { id: string
     e.preventDefault(); setBusy(true); setMsg("");
     try {
       if (!SUPABASE_MODE) {
-        const u = { id: "demo-user", email: demoName.trim() || "Demo User" };
+        const entered = demoName.trim();
+        const u = { id: "demo-user", email: !entered || ["suhail", "suhail pm", "demo user"].includes(entered.toLowerCase()) ? "User" : entered };
         localStorage.setItem("orbis-demo-user", JSON.stringify(u)); setUser(u); return;
       }
       const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
@@ -423,7 +433,7 @@ export function AuthGate(props: { appName: string; children: (user: { id: string
             <p className="mb-3 rounded-[4px] border border-amber-500/40 bg-amber-500/15 p-3 text-sm text-amber-200">
               Demo mode: no Supabase project is configured, so this is a local profile only — not real authentication. Data stays in this browser.
             </p>
-            <label className="text-slate-300">Your name (demo profile)<input value={demoName} onChange={(e) => setDemoName(e.target.value)} placeholder="e.g. Suhail" /></label>
+            <label className="text-slate-300">Your name (demo profile)<input value={demoName} onChange={(e) => setDemoName(e.target.value)} placeholder="e.g. User" /></label>
             <button className="btn mt-5 w-full justify-center" disabled={busy}>Enter demo workspace</button>
           </>
         )}

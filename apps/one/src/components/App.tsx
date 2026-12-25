@@ -289,7 +289,7 @@ function OneApp({ user }: { user: { id: string; email: string } }) {
         <Reconcile key={scopeKey} state={state} bizWs={bizWs} perWs={perWs} month={month} />
       )}
       {effectiveView === "settings" && (
-        <Card>
+        <Card className="max-w-3xl">
           <h2 className="section-head mb-2 font-semibold">Separation & privacy controls</h2>
           <p className="text-sm text-slate-500">
             One account, two workspaces, strict separation. Staff (admin/manager/cashier) can never see personal balances,
@@ -403,9 +403,10 @@ function WorkspaceSummary({ state, ws, month, title, note, hideFlows, tone }: {
         </div>
       </section>) : (
       <p className="panel px-3 py-2 text-sm" role="note"><strong>Restricted presentation.</strong> <span className="muted">Balances, flows and owner movements for this workspace are owner-only; nothing here is estimated or partially shown.</span></p>)}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        {!hideFlows && canViewBusinessBalances(state.role) && <Stat label="Cash (assets)" value={formatINR(totalBalance(state.ledger, ws))} />}
-        {!hideFlows && canViewBusinessBalances(state.role) && <Stat label="Net position" value={formatINR(netWorth(state.ledger, ws))} />}
+      {/* 023: hero already shows net position; KPI row must not repeat it.
+          Cash (assets) stays — it differs from net when liabilities exist. */}
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-3">
+        {!hideFlows && canViewBusinessBalances(state.role) && <Stat label="Cash (assets)" value={formatINR(totalBalance(state.ledger, ws))} sub="Assets only — net incl. liabilities is in the hero above" />}
         {!hideFlows && <Stat label={`External in ${month}`} value={formatINR(flows.incomePaise)} tone="pos" />}
         {!hideFlows && <Stat label={`External out ${month}`} value={formatINR(flows.expensePaise)} tone="neg" />}
       </div>
@@ -479,7 +480,7 @@ function Transfers({ state, bizWs, perWs, user, apply, run }: {
     }, "Owner transfer reversed.");
   };
   return (
-    <div className="space-y-4">
+    <div className="max-w-5xl space-y-4">
       <Card>
         <h2 className="section-head mb-3 font-semibold">New owner transfer (owner only, atomic both sides)</h2>
         <p className="mb-3 flex flex-wrap items-center gap-2 rounded-[4px] border px-3 py-2 text-sm" style={{ borderColor: kind === "draw" ? "#9A5B13" : "#0B7A55" }} role="note">

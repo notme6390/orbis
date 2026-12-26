@@ -1,5 +1,5 @@
 "use client";
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { formatINR, parseRupees } from "@orbis/money";
 import { accountBalance, calculateTrueBalance, todayIST, uid, type LedgerState, type TrueBalanceResult } from "@orbis/personal";
 import { Card, Stat, EmptyState, NoticeBanner } from "@orbis/ui";
@@ -28,6 +28,36 @@ export interface FIPromise { id: string; obligationId: string; amountPaise: numb
 export interface FIState {
   contacts: FIContact[]; obligations: FIObligation[]; settlements: FISettlement[];
   reserves: FIReserve[]; commitments: FICommitment[]; promises: FIPromise[];
+}
+
+/* Migration-18 row shapes (connected mode). bigint paise columns may arrive
+   as number or string from PostgREST, hence PaiseValue. */
+type PaiseValue = number | string;
+interface ContactRow { id: string; display_name: string; phone: string | null; archived_at: string | null }
+interface ObligationRow {
+  id: string; contact_id: string | null; direction: "payable" | "receivable";
+  principal_paise: PaiseValue; outstanding_principal_paise: PaiseValue;
+  interest_payable_paise: PaiseValue; fees_payable_paise: PaiseValue;
+  due_on: string | null; classification: string;
+  status: "active" | "settled" | "archived"; created_at: string;
+}
+interface SettlementRow {
+  id: string; obligation_id: string; principal_paise: PaiseValue;
+  interest_paise: PaiseValue; fee_paise: PaiseValue; occurred_on: string;
+  reversal_of_id: string | null; idempotency_key: string; created_at: string;
+}
+interface ReserveRow {
+  id: string; amount_paise: PaiseValue; released_paise: PaiseValue;
+  purpose: string; status: "active" | "released"; obligation_id: string | null;
+}
+interface CommitmentRow { id: string; label: string; amount_paise: PaiseValue; due_on: string }
+interface CoverageRow {
+  commitment_id: string; status: "active" | "released";
+  amount_paise: PaiseValue; source_reserve_id: string | null;
+}
+interface PromiseRow {
+  id: string; obligation_id: string; amount_paise: PaiseValue;
+  promised_on: string; note: string | null;
 }
 
 export function fiDemoSeed(): FIState {
@@ -96,21 +126,24 @@ export function FinancialIntelligence({ state, ws, metrics }: {
   const [promise, setPromise] = useState<Record<string,{amount:string;date:string}>>({});
   const [cover, setCover] = useState<Record<string,{reserveId:string;amount:string}>>({});
   const cashAccountId = state.accounts.find(a=>a.workspaceId===ws && a.kind==="asset" && !a.archivedAt)?.id ?? "";
-  const view: FIState = SUPABASE_MODE ? (remote ?? {contacts:[],obligations:[],settlements:[],reserves:[],commitments:[],promises:[]}) : fi;
+  const view: FIState = useMemo(
+    () => SUPABASE_MODE ? (remote ?? {contacts:[],obligations:[],settlements:[],reserves:[],commitments:[],promises:[]}) : fi,
+    [remote, fi],
+  );
   const rpc = async (name:string, args:Record<string,unknown>) => { const sb=supabaseBrowserClient(); if(!sb) throw new Error("Supabase not configured"); const {data,error}=await sb.rpc(name,args); if(error) throw new Error(error.message); return data; };
-  const loadConnected = async () => {
+  const loadConnected = useCallback(async () => {
     const sb=supabaseBrowserClient(); if(!sb) throw new Error("Supabase not configured");
-    const q=async(t:string)=>{const {data,error}=await sb.from(t).select("*").eq("workspace_id",ws); if(error) throw new Error(error.message); return data??[];};
-    const [contacts,obs,sets,reserves,commits,covs,proms]=await Promise.all([q("personal_contacts"),q("financial_obligations"),q("settlement_events"),q("reserve_allocations"),q("financial_commitments"),q("coverage_allocations"),q("payment_promises")]);
+    const q=async<T,>(t:string):Promise<T[]>=>{const {data,error}=await sb.from(t).select("*").eq("workspace_id",ws); if(error) throw new Error(error.message); return (data??[]) as T[];};
+    const [contacts,obs,sets,reserves,commits,covs,proms]=await Promise.all([q<ContactRow>("personal_contacts"),q<ObligationRow>("financial_obligations"),q<SettlementRow>("settlement_events"),q<ReserveRow>("reserve_allocations"),q<CommitmentRow>("financial_commitments"),q<CoverageRow>("coverage_allocations"),q<PromiseRow>("payment_promises")]);
     setRemote({
-      contacts:contacts.map((c:any)=>({id:c.id,name:c.display_name,phone:c.phone??undefined,archived:!!c.archived_at})),
-      obligations:obs.map((o:any)=>({id:o.id,contactId:o.contact_id??"",direction:o.direction,principalPaise:Number(o.principal_paise),outstandingPaise:Number(o.outstanding_principal_paise),interestPaise:Number(o.interest_payable_paise)+Number(o.fees_payable_paise),dueOn:o.due_on??undefined,classification:o.classification,status:o.status==="settled"?"settled":"active",createdOn:String(o.created_at).slice(0,10)})),
-      settlements:sets.map((x:any)=>({id:x.id,obligationId:x.obligation_id,principalPaise:Number(x.principal_paise),interestPaise:Number(x.interest_paise)+Number(x.fee_paise),occurredOn:x.occurred_on??String(x.created_at).slice(0,10),reversed:!!x.reversal_of_id,idempotencyKey:x.idempotency_key??x.id})),
-      reserves:reserves.map((x:any)=>({id:x.id,amountPaise:Number(x.amount_paise)-Number(x.released_paise),purpose:x.purpose,status:x.status,obligationId:x.obligation_id??undefined})),
-      commitments:commits.map((c:any)=>{const cov=covs.filter((v:any)=>v.commitment_id===c.id&&v.status==="active");return{id:c.id,label:c.label,amountPaise:Number(c.amount_paise),dueOn:c.due_on,coveredPaise:cov.reduce((a:number,v:any)=>a+Number(v.amount_paise),0),coveredByReserveId:cov[0]?.source_reserve_id??undefined};}),
-      promises:proms.map((x:any)=>({id:x.id,obligationId:x.obligation_id,amountPaise:Number(x.amount_paise),promisedOn:x.promised_on,note:x.note??undefined})),
+      contacts:contacts.map((c)=>({id:c.id,name:c.display_name,phone:c.phone??undefined,archived:!!c.archived_at})),
+      obligations:obs.map((o)=>({id:o.id,contactId:o.contact_id??"",direction:o.direction,principalPaise:Number(o.principal_paise),outstandingPaise:Number(o.outstanding_principal_paise),interestPaise:Number(o.interest_payable_paise)+Number(o.fees_payable_paise),dueOn:o.due_on??undefined,classification:o.classification,status:o.status==="settled"?"settled":"active",createdOn:String(o.created_at).slice(0,10)})),
+      settlements:sets.map((x)=>({id:x.id,obligationId:x.obligation_id,principalPaise:Number(x.principal_paise),interestPaise:Number(x.interest_paise)+Number(x.fee_paise),occurredOn:x.occurred_on??String(x.created_at).slice(0,10),reversed:!!x.reversal_of_id,idempotencyKey:x.idempotency_key??x.id})),
+      reserves:reserves.map((x)=>({id:x.id,amountPaise:Number(x.amount_paise)-Number(x.released_paise),purpose:x.purpose,status:x.status,obligationId:x.obligation_id??undefined})),
+      commitments:commits.map((c)=>{const cov=covs.filter((v)=>v.commitment_id===c.id&&v.status==="active");return{id:c.id,label:c.label,amountPaise:Number(c.amount_paise),dueOn:c.due_on,coveredPaise:cov.reduce((a,v)=>a+Number(v.amount_paise),0),coveredByReserveId:cov[0]?.source_reserve_id??undefined};}),
+      promises:proms.map((x)=>({id:x.id,obligationId:x.obligation_id,amountPaise:Number(x.amount_paise),promisedOn:x.promised_on,note:x.note??undefined})),
     });
-  };
+  }, [ws]);
 
   // Connected mode: verify owner-only snapshot access; clear on ws change.
   useEffect(() => {
@@ -127,7 +160,7 @@ export function FinancialIntelligence({ state, ws, metrics }: {
       } catch (e) { if (live) setConnected(`Unavailable: ${e instanceof Error ? e.message : "error"}`); }
     })();
     return () => { live = false; };
-  }, [ws]);
+  }, [ws, loadConnected]);
 
   const result = useMemo(() => {
     try { return { r: computeDemoTrueBalance(state, ws, view), error: "" }; }

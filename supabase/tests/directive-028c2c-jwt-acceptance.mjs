@@ -30,10 +30,11 @@ const assert = (c, m) => { if (!c) throw new Error(m); };
 const eq = (a, b, m) => assert(Number(a) === Number(b), `${m}: got ${a}, want ${b}`);
 async function must(p, what) { const { data, error } = await p; if (error) throw new Error(`${what}: ${error.message}`); return data; }
 // ORB-240: a denial must be a permission/RLS denial, not an infra error.
-const DENIAL = /owner-only|permission denied|not authorized|unauthorized|row-level security|violates row-level|42501|PGRST/i;
+const DENIAL = /personal financial intelligence is owner-only|authentication required|permission denied for|row-level security/i;
+const isDenial=(e)=>e && (e.code==='42501' || DENIAL.test(e.message||''));
 async function mustDeny(p, what) { const { data, error } = await p;
   assert(error, `${what}: unexpectedly succeeded ${JSON.stringify(data)?.slice(0, 160)}`);
-  assert(DENIAL.test(`${error.code ?? ''} ${error.message}`), `${what}: non-permission error rejected as evidence: ${error.message}`);
+  assert(isDenial(error), `${what}: non-permission error rejected as evidence: ${error.code} ${error.message}`);
   return error.message; }
 async function balance(c, id) { const rows = await must(c.from('account_balances').select('balance_paise').eq('account_id', id), 'balance');
   assert(rows.length === 1, `balance rows ${rows.length}`); return Number(rows[0].balance_paise); }
@@ -275,14 +276,20 @@ async function main() {
       const rows = await must(O.from(t).select('id').eq('workspace_id', sampleWs[t]).limit(1), `owner sees ${t}`);
       assert(rows.length === 1, `owner fixture missing in ${t}`);
     }
+    // Role fixtures in every tested workspace: member/viewer personal; business roles via biz membership already, add to fixture personal too as member-equivalents? Keep business roles only in biz and test them as outsiders to personal fixtures, labelled in matrix.
+    for (const w of new Set(Object.values(sampleWs))) {
+      await must(O.rpc('set_workspace_member', { p_workspace_id: w, p_user_id: U.member.id, p_role: 'member' }), 'fixture member');
+      await must(O.rpc('set_workspace_member', { p_workspace_id: w, p_user_id: U.viewer.id, p_role: 'viewer' }), 'fixture viewer');
+    }
+    const countsBefore={}; for(const t of TABLES) countsBefore[t]=(await must(O.from(t).select('id').eq('workspace_id',sampleWs[t]),'count '+t)).length;
     const before = await balance(O, cash);
     for (const label of ['member','viewer','admin','manager','cashier','outsider']) {
       const c = U[label].client;
       // Structurally valid requests; owner equivalents above succeeded.
       for (const t of TABLES) {
-        const { data, error } = await c.from(t).select('id').eq('workspace_id', ws).limit(1);
+        const { data, error } = await c.from(t).select('id').eq('workspace_id', sampleWs[t]).limit(1);
         assert(error || (data ?? []).length === 0, `${label} saw ${t}`);
-        if (error) assert(DENIAL.test(`${error.code ?? ''} ${error.message}`), `${label} ${t} infra error: ${error.message}`);
+        if (error) assert(isDenial(error), `${label} ${t} infra error rejected: ${error.code} ${error.message}`);
       }
       await mustDeny(c.rpc('fi_create_contact', { p_workspace_id: ws, p_name: 'Hack' }), `${label} fi_create_contact`);
       await mustDeny(c.rpc('fi_truebalance_snapshot', { p_workspace_id: ws, p_as_of: AS_OF, p_horizon_end: HORIZON }), `${label} snapshot`);
@@ -291,6 +298,7 @@ async function main() {
         p_occurred_on: '2026-01-20', p_idempotency_key: `hack-${label}-${run}` }), `${label} settlement`);
     }
     eq(await balance(O, cash), before, 'unauthorized attempts changed cash');
+    for(const t of TABLES) eq((await must(O.from(t).select('id').eq('workspace_id',sampleWs[t]),'count after '+t)).length, countsBefore[t], `unauthorized attempts changed ${t}`);
     return '6 roles x 10 tables + 3 RPCs denied; cash unchanged';
   });
 
@@ -302,10 +310,10 @@ async function main() {
       'service-role key must not be present in verification environment');
     const { error } = await O.from('personal_contacts')
       .insert({ workspace_id: ws, display_name: 'Hack', created_by: U.owner.id }).select('id');
-    assert(error, 'owner direct insert succeeded');
+    assert(error && isDenial(error), `owner direct insert not strict denial: ${error?.code} ${error?.message}`);
     const anon = createClient(URL, KEY, { auth: { persistSession: false } });
     const r = await anon.from('financial_obligations').select('id').eq('workspace_id', ws);
-    assert(r.error || (r.data ?? []).length === 0, 'anon saw obligations');
+    assert((r.error && isDenial(r.error)) || (!r.error && (r.data ?? []).length === 0), `anon non-denial: ${r.error?.code} ${r.error?.message}`);
     await mustDeny(anon.rpc('fi_truebalance_snapshot', { p_workspace_id: ws, p_as_of: AS_OF, p_horizon_end: HORIZON }), 'anon snapshot');
     return `direct write: ${error.message}`;
   });
@@ -316,15 +324,15 @@ async function main() {
     eq(pre.length, 1, 'member permitted workspace read before removal');
     await must(O.rpc('remove_workspace_member', { p_workspace_id: ws, p_user_id: U.member.id }), 'remove member');
     const post = await U.member.client.from('workspaces').select('id').eq('id', ws);
-    assert(post.error || (post.data ?? []).length === 0, 'removed member still reads workspace');
+    assert((post.error && isDenial(post.error)) || (!post.error && (post.data ?? []).length === 0), 'removed member workspace read not strict denial/zero');
     const { data, error } = await U.member.client.from('financial_obligations').select('id').eq('workspace_id', ws);
-    assert(error || (data ?? []).length === 0, 'removed member still sees obligations');
+    assert((error && isDenial(error)) || (!error && (data ?? []).length === 0), 'removed member obligations not strict denial/zero');
     await mustDeny(U.member.client.rpc('fi_truebalance_snapshot', { p_workspace_id: ws, p_as_of: AS_OF, p_horizon_end: HORIZON }), 'removed snapshot');
     return 'revocation effective with existing JWT';
   });
 
   const failed = results.filter((r) => !r.ok);
-  console.log(`\n028C.2C.2 FI JWT acceptance: ${results.length - failed.length}/${results.length} passed, ${failed.length} failed, 0 skipped, 0 blocked`);
+  console.log(`\n028C.2C.3 FI JWT acceptance: ${results.length - failed.length}/${results.length} passed, ${failed.length} failed, 0 skipped, 0 blocked`);
   console.log('RESULT_JSON ' + JSON.stringify({ run, total: results.length, passed: results.length - failed.length, failed: failed.map((f) => f.name) }));
   process.exit(failed.length ? 1 : 0);
 }

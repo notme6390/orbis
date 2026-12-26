@@ -21,6 +21,8 @@ export interface FinancialAccount {
   id: string; workspaceId: string; name: string; type: AccountType;
   kind: "asset" | "liability"; currency: "INR"; archivedAt: string | null;
   creditLimitPaise?: Paise; dueDay?: number;
+  /** FI counterparty balance account: never an eligible cash account. */
+  isCounterparty?: boolean;
 }
 export interface Category { id: string; workspaceId: string; name: string; kind: "income" | "expense"; isSystem: boolean; archivedAt: string | null; }
 export interface Transaction {
@@ -33,6 +35,8 @@ export interface Transaction {
   payloadHash?: string;
   /** Debt payment split (ORB-001): interest is the only expense portion. */
   debtId?: string | null; principalPaise?: Paise; interestPaise?: Paise;
+  /** FI-07: originated by Financial Intelligence; generic reversal/mutation forbidden. */
+  fiManaged?: boolean;
 }
 export interface Entry { id: string; transactionId: string; accountId: string; amountPaise: Paise; }
 export interface Budget { id: string; workspaceId: string; categoryId: string; month: string; limitPaise: Paise; }
@@ -153,6 +157,18 @@ function clone(state: LedgerState): LedgerState { return JSON.parse(JSON.stringi
 export function assertWorkspaceWritable(state: LedgerState, workspaceId: string): void {
   const ws = (state.workspaces ?? []).find((w) => w.id === workspaceId);
   if (ws?.archivedAt) throw new Error("Workspace is archived and read-only");
+}
+/** FI-08: counterparty accounts report in net worth but only FI handlers may mutate them. */
+export function isCounterpartyAccount(a: FinancialAccount | undefined): boolean { return !!a?.isCounterparty; }
+export function assertNotCounterpartyAccount(a: FinancialAccount | undefined, action = "modify"): void {
+  if (a?.isCounterparty) throw new Error(`Financial Intelligence counterparty account cannot be ${action} directly — use the People ledger workflow`);
+}
+/** FI-07: FI-originated txn (explicit marker, legacy fi- key, or counterparty entry). */
+export function isFIManagedTransaction(state: LedgerState, txn: Transaction): boolean {
+  if (txn.fiManaged) return true;
+  if (/^fi(-(obligation|settlement|reversal))?:/.test(txn.idempotencyKey)) return true;
+  const cp = new Set(state.accounts.filter((a) => a.isCounterparty).map((a) => a.id));
+  return state.entries.some((e) => e.transactionId === txn.id && cp.has(e.accountId));
 }
 export function workspaceTimezone(state: LedgerState, workspaceId: string): string {
   return (state.workspaces ?? []).find((w) => w.id === workspaceId)?.timezone ?? DEFAULT_TIMEZONE;
@@ -392,6 +408,7 @@ export function postTransaction(state: LedgerState, input: PostInput): PostResul
   if (input.amountPaise <= 0) throw new Error("Amount must be greater than zero");
   const account = state.accounts.find((a) => a.id === input.accountId && a.workspaceId === input.workspaceId);
   if (!account) throw new Error("Account not found in this workspace");
+  assertNotCounterpartyAccount(account, "used for generic income/expense/refund/import entries");
   if (account.archivedAt) throw new Error("Account is archived");
   if (input.categoryId) {
     const cat = state.categories.find((c) => c.id === input.categoryId && c.workspaceId === input.workspaceId);
@@ -410,6 +427,7 @@ export function postTransaction(state: LedgerState, input: PostInput): PostResul
     if (!original) throw new Error("Original expense not found");
     if (original.workspaceId !== input.workspaceId) throw new Error("Original expense is in another workspace");
     if (original.type !== "expense" && original.type !== "business_expense") throw new Error("Refunds must link to an expense");
+    if (isFIManagedTransaction(state, original)) throw new Error("Financial Intelligence transactions cannot be refunded generically — use the People ledger workflow");
     if (original.status !== "posted") throw new Error("Original expense is not posted (reversed expenses cannot be refunded)");
     if (input.occurredOn < original.occurredOn) throw new Error("Refund date cannot be before the original expense date");
     if (input.categoryId && original.categoryId && input.categoryId !== original.categoryId) {
@@ -458,6 +476,7 @@ export function postTransfer(
   for (const id of [input.fromAccountId, input.toAccountId]) {
     const a = state.accounts.find((x) => x.id === id && x.workspaceId === input.workspaceId);
     if (!a) throw new Error("Account not found in this workspace");
+    assertNotCounterpartyAccount(a, "used in ordinary transfers");
     if (a.archivedAt) throw new Error(`Account ${a.name} is archived`);
   }
   const next = clone(state);
@@ -483,6 +502,11 @@ export function postTransfer(
 export function reverseTransaction(
   state: LedgerState,
   input: { workspaceId: string; transactionId: string; occurredOn: string; reason: string; actorId: string; idempotencyKey: string },
+): PostResult { return reverseTransactionInternal(state, input, false); }
+function reverseTransactionInternal(
+  state: LedgerState,
+  input: { workspaceId: string; transactionId: string; occurredOn: string; reason: string; actorId: string; idempotencyKey: string },
+  allowFIManaged: boolean,
 ): PostResult {
   const fingerprint = payloadFingerprint("reverse_transaction", { ...input, idempotencyKey: undefined });
   const dup = checkIdempotency(state, input.workspaceId, input.idempotencyKey, fingerprint);
@@ -491,6 +515,9 @@ export function reverseTransaction(
   assertValidDate(input.occurredOn, "reversal date");
   const original = state.transactions.find((t) => t.id === input.transactionId && t.workspaceId === input.workspaceId);
   if (!original) throw new Error("Transaction not found");
+  if (!allowFIManaged && isFIManagedTransaction(state, original)) {
+    throw new Error("Financial Intelligence transactions cannot be reversed generically — reverse the settlement in the People ledger so the obligation stays synchronized");
+  }
   if (original.status === "reversed") throw new Error("Transaction is already reversed");
   if (original.type === "reversal") throw new Error("A reversal cannot be reversed; post a new transaction instead");
   // Single-sided reversal would break the paired workspace / POS records:
@@ -517,7 +544,7 @@ export function reverseTransaction(
     status: "posted", reversalOfId: original.id, refundOfId: null,
     transferGroupId: original.transferGroupId, idempotencyKey: input.idempotencyKey,
     createdBy: input.actorId, createdAt: new Date().toISOString(), payloadHash: fingerprint,
-    debtId: original.debtId ?? null,
+    debtId: original.debtId ?? null, fiManaged: original.fiManaged,
     principalPaise: original.principalPaise, interestPaise: original.interestPaise,
   };
   next.transactions.push(reversal);
@@ -809,6 +836,7 @@ export function createDebtWithLiability(
   if (proceeds > 0) {
     const acc = state.accounts.find((a) => a.id === input.proceedsAccountId && a.workspaceId === input.workspaceId);
     if (!acc || acc.kind !== "asset" || acc.archivedAt) throw new Error("Proceeds account must be an active asset account in this workspace");
+    assertNotCounterpartyAccount(acc, "used as a debt proceeds account");
     if (proceeds !== input.outstandingPaise) throw new Error("New borrowing proceeds must equal the initial outstanding amount");
   }
   const next = clone(state);
@@ -868,12 +896,14 @@ export function recordDebtPayment(
   if (!debt || debt.archivedAt) throw new Error("Debt not found in this workspace");
   if (!debt.accountId) throw new Error("Debt has no linked liability account — migrate it before recording payments");
   const liability = state.accounts.find((a) => a.id === debt.accountId && a.workspaceId === input.workspaceId);
+  assertNotCounterpartyAccount(liability, "paid through the generic debt workflow");
   if (!liability || liability.kind !== "liability") {
     throw new Error("Linked liability account is missing or not a liability in this workspace");
   }
   if (liability.archivedAt) throw new Error("Linked liability account is archived");
   const from = state.accounts.find((a) => a.id === input.fromAccountId && a.workspaceId === input.workspaceId);
   if (!from || from.kind !== "asset" || from.archivedAt) throw new Error("Payment account must be an active asset account in this workspace");
+  assertNotCounterpartyAccount(from, "used as a debt payment account");
   const principalPaise = input.totalPaise - input.interestPaise;
   if (principalPaise > debt.outstandingPaise) {
     throw new Error(`Principal portion exceeds outstanding (${debt.outstandingPaise} paise)`);
@@ -1012,6 +1042,7 @@ export function createRecurringItem(
   if (input.accountId) {
     const acc = state.accounts.find((a) => a.id === input.accountId && a.workspaceId === input.workspaceId);
     if (!acc || acc.archivedAt) throw new Error("Account not found in this workspace");
+    assertNotCounterpartyAccount(acc, "used for recurring items");
   }
   if (input.categoryId) {
     const cat = state.categories.find((c) => c.id === input.categoryId && c.workspaceId === input.workspaceId);
@@ -1246,7 +1277,11 @@ export function migrateLegacyDebts(
   };
   const next = clone(state);
   for (const debt of next.debts.filter((d) => d.workspaceId === input.workspaceId && !d.archivedAt)) {
-    if (debt.accountId) { report.alreadyLinkedDebtIds.push(debt.id); continue; }
+    if (debt.accountId) {
+      const linked = next.accounts.find((a) => a.id === debt.accountId);
+      if (linked?.isCounterparty) { report.manualCorrection.push({ debtId: debt.id, name: debt.name, reason: "Linked to a Financial Intelligence counterparty account — manage in the People ledger" }); continue; }
+      report.alreadyLinkedDebtIds.push(debt.id); continue;
+    }
     if (!Number.isSafeInteger(debt.outstandingPaise) || debt.outstandingPaise < 0
         || !Number.isSafeInteger(debt.principalPaise) || debt.principalPaise < 0) {
       report.manualCorrection.push({ debtId: debt.id, name: debt.name, reason: "Invalid principal/outstanding amount" });
@@ -1283,6 +1318,290 @@ export function migrateLegacyDebts(
     throw new Error("Legacy debt migration would change net worth — aborted");
   }
   return { state: next, report };
+}
+
+// ---------- Financial Intelligence demo/domain operations (028E.4) ----------
+// Demo borrowing/lending/settlements post through THIS ledger (transactions +
+// entries + counterparty liability/receivable accounts), never a parallel
+// balance system. Connected mode uses migration-18 RPCs, which post the same
+// shapes server-side. Borrowed/lent principal is a transfer, never income or
+// expense; only settled interest/fees flow through monthlyFlows.
+export interface FIContact { id: string; name: string; phone?: string; archived?: boolean }
+export interface FIObligation {
+  id: string; contactId: string; direction: "payable" | "receivable";
+  principalPaise: Paise; outstandingPaise: Paise; interestPaise: Paise; feePaise: Paise;
+  dueOn?: string; classification: string; status: "active" | "settled";
+  createdOn: string; note?: string; cashAccountId?: string; balanceAccountId?: string;
+  idempotencyKey?: string;
+}
+export interface FISettlement {
+  id: string; obligationId: string; principalPaise: Paise; interestPaise: Paise; feePaise: Paise;
+  reversalOfId?: string; occurredOn: string; reversed?: boolean;
+  /** FI-09: portion deducted from previously recorded interest/fees (connected parity). */
+  interestDeductedPaise?: Paise; feeDeductedPaise?: Paise;
+  idempotencyKey: string; cashAccountId?: string; transactionId?: string;
+}
+export interface FIReserve { id: string; amountPaise: Paise; purpose: string; status: "active" | "released"; obligationId?: string; idempotencyKey?: string }
+export interface FICommitment { id: string; label: string; amountPaise: Paise; dueOn: string; coveredPaise: Paise; coveredByReserveId?: string; occurrenceKey?: string; coverageKeys?: string[] }
+export interface FIPromise { id: string; obligationId: string; amountPaise: Paise; promisedOn: string; note?: string; idempotencyKey?: string }
+export interface FIState {
+  contacts: FIContact[]; obligations: FIObligation[]; settlements: FISettlement[];
+  reserves: FIReserve[]; commitments: FICommitment[]; promises: FIPromise[];
+}
+export const emptyFIState = (): FIState => ({ contacts: [], obligations: [], settlements: [], reserves: [], commitments: [], promises: [] });
+const cloneFI = (fi: FIState): FIState => JSON.parse(JSON.stringify(fi)) as FIState;
+
+function assertEligibleCashAccount(state: LedgerState, ws: string, accountId: string): FinancialAccount {
+  const a = state.accounts.find((x) => x.id === accountId && x.workspaceId === ws);
+  if (!a || a.kind !== "asset" || a.archivedAt || a.isCounterparty || !["cash", "bank", "wallet", "savings"].includes(a.type)) {
+    throw new Error("Choose an eligible active cash, bank, wallet or savings account in this workspace");
+  }
+  return a;
+}
+function fiPost(state: LedgerState, input: {
+  workspaceId: string; type: TxnType; occurredOn: string; description: string; notes: string;
+  actorId: string; idempotencyKey: string; principalPaise: Paise; interestPaise: Paise;
+  entries: { accountId: string; amountPaise: Paise }[];
+}): { state: LedgerState; transaction: Transaction } {
+  const fingerprint = payloadFingerprint("fi_post", { ...input, idempotencyKey: undefined });
+  const dup = checkIdempotency(state, input.workspaceId, input.idempotencyKey, fingerprint);
+  if (dup) return { state, transaction: dup };
+  assertWorkspaceWritable(state, input.workspaceId);
+  assertValidDate(input.occurredOn);
+  const next = clone(state);
+  const txn: Transaction = {
+    id: uid("txn"), workspaceId: input.workspaceId, type: input.type, categoryId: null,
+    occurredOn: input.occurredOn, description: input.description, notes: input.notes,
+    status: "posted", reversalOfId: null, refundOfId: null, transferGroupId: null,
+    idempotencyKey: input.idempotencyKey, createdBy: input.actorId,
+    createdAt: new Date().toISOString(), payloadHash: fingerprint,
+    principalPaise: input.principalPaise, interestPaise: input.interestPaise, fiManaged: true,
+  };
+  next.transactions.push(txn);
+  for (const e of input.entries) if (e.amountPaise !== 0) next.entries.push({ id: uid("ent"), transactionId: txn.id, accountId: e.accountId, amountPaise: e.amountPaise });
+  recordIdempotency(next, input.workspaceId, input.idempotencyKey, fingerprint, txn.id);
+  audit(next, input.workspaceId, input.actorId, `fi.${input.type}`, "transaction", txn.id, input.description);
+  return { state: next, transaction: txn };
+}
+
+export function fiCreateObligation(ledger: LedgerState, fi: FIState, input: {
+  workspaceId: string; contactId: string; direction: "payable" | "receivable";
+  principalPaise: Paise; interestPaise?: Paise; feePaise?: Paise; dueOn?: string; note?: string;
+  cashAccountId: string; occurredOn: string; actorId: string; idempotencyKey: string;
+}): { ledger: LedgerState; fi: FIState; obligation: FIObligation; duplicate: boolean } {
+  const prior = fi.obligations.find((o) => o.idempotencyKey === input.idempotencyKey);
+  if (prior) {
+    if (prior.contactId !== input.contactId || prior.direction !== input.direction || prior.principalPaise !== input.principalPaise || prior.cashAccountId !== input.cashAccountId || prior.interestPaise !== (input.interestPaise ?? 0) || prior.feePaise !== (input.feePaise ?? 0) || (prior.dueOn ?? undefined) !== (input.dueOn ?? undefined) || (prior.note ?? undefined) !== (input.note ?? undefined)) {
+      throw new Error("Idempotency key reused with a different payload");
+    }
+    return { ledger, fi, obligation: prior, duplicate: true };
+  }
+  const contact = fi.contacts.find((c) => c.id === input.contactId && !c.archived);
+  if (!contact) throw new Error("Choose an active contact");
+  assertPaise(input.principalPaise, "principal");
+  if (input.principalPaise <= 0) throw new Error("Principal must be greater than zero");
+  const interest = input.interestPaise ?? 0; const fee = input.feePaise ?? 0;
+  assertPaise(interest, "interest"); assertPaise(fee, "fee");
+  if (interest < 0 || fee < 0) throw new Error("Interest and fees cannot be negative");
+  assertEligibleCashAccount(ledger, input.workspaceId, input.cashAccountId);
+  const nextFi = cloneFI(fi);
+  const counterparty: FinancialAccount = {
+    id: uid("acc"), workspaceId: input.workspaceId,
+    name: input.direction === "payable" ? `Money to return — ${contact.name}` : `Money to receive — ${contact.name}`,
+    type: input.direction === "payable" ? "loan" : "savings",
+    kind: input.direction === "payable" ? "liability" : "asset",
+    currency: "INR", archivedAt: null, isCounterparty: true,
+  };
+  const withAccount: LedgerState = { ...ledger, accounts: [...ledger.accounts, counterparty] };
+  const p = input.principalPaise;
+  const posted = fiPost(withAccount, {
+    workspaceId: input.workspaceId, type: "transfer", occurredOn: input.occurredOn,
+    description: input.direction === "payable" ? `Borrowed from ${contact.name}` : `Lent to ${contact.name}`,
+    notes: "Financial Intelligence principal — not income, not expense.",
+    actorId: input.actorId, idempotencyKey: `fi-obligation:${input.idempotencyKey}`,
+    principalPaise: p, interestPaise: 0,
+    entries: input.direction === "payable"
+      ? [{ accountId: input.cashAccountId, amountPaise: p }, { accountId: counterparty.id, amountPaise: -p }]
+      : [{ accountId: input.cashAccountId, amountPaise: -p }, { accountId: counterparty.id, amountPaise: p }],
+  });
+  const obligation: FIObligation = {
+    id: uid("fio"), contactId: input.contactId, direction: input.direction,
+    principalPaise: p, outstandingPaise: p, interestPaise: interest, feePaise: fee,
+    dueOn: input.dueOn, classification: input.direction === "payable" ? "personal_borrowing" : "personal_lending",
+    status: "active", createdOn: input.occurredOn, note: input.note,
+    cashAccountId: input.cashAccountId, balanceAccountId: counterparty.id, idempotencyKey: input.idempotencyKey,
+  };
+  nextFi.obligations.push(obligation);
+  return { ledger: posted.state, fi: nextFi, obligation, duplicate: false };
+}
+
+export function fiRecordSettlement(ledger: LedgerState, fi: FIState, input: {
+  workspaceId: string; obligationId: string; cashAccountId: string;
+  principalPaise: Paise; interestPaise: Paise; feePaise: Paise;
+  occurredOn: string; actorId: string; idempotencyKey: string;
+}): { ledger: LedgerState; fi: FIState; settlement: FISettlement; duplicate: boolean } {
+  const prior = fi.settlements.find((s) => s.idempotencyKey === input.idempotencyKey && !s.reversalOfId);
+  if (prior) {
+    if (prior.obligationId !== input.obligationId || prior.principalPaise !== input.principalPaise || prior.interestPaise !== input.interestPaise || prior.feePaise !== input.feePaise || prior.cashAccountId !== input.cashAccountId) {
+      throw new Error("Idempotency key reused with a different payload");
+    }
+    return { ledger, fi, settlement: prior, duplicate: true };
+  }
+  const ob = fi.obligations.find((o) => o.id === input.obligationId);
+  if (!ob || ob.status !== "active") throw new Error("Obligation is not active");
+  if (!ob.balanceAccountId) throw new Error("Obligation has no ledger balance account — reconciliation required");
+  for (const [v, label] of [[input.principalPaise, "principal"], [input.interestPaise, "interest"], [input.feePaise, "fee"]] as const) {
+    assertPaise(v, label); if (v < 0) throw new Error(`${label} cannot be negative`);
+  }
+  const total = input.principalPaise + input.interestPaise + input.feePaise;
+  if (total <= 0) throw new Error("Enter a settlement amount");
+  if (input.principalPaise > ob.outstandingPaise) throw new Error("Principal exceeds outstanding — overpayment blocked");
+  // FI-09 / connected parity: interest/fees may arise at settlement beyond
+  // previously recorded amounts. Only the deducted portion reduces recorded
+  // outstanding interest/fees; reversal restores exactly that portion.
+  const interestDeductedPaise = Math.min(input.interestPaise, ob.interestPaise);
+  const feeDeductedPaise = Math.min(input.feePaise, ob.feePaise);
+  assertEligibleCashAccount(ledger, input.workspaceId, input.cashAccountId);
+  const contact = fi.contacts.find((c) => c.id === ob.contactId);
+  const payable = ob.direction === "payable";
+  const posted = fiPost(ledger, {
+    workspaceId: input.workspaceId, type: payable ? "debt_payment" : "transfer", occurredOn: input.occurredOn,
+    description: payable ? `Repayment to ${contact?.name ?? "contact"}` : `Collection from ${contact?.name ?? "contact"}`,
+    notes: `Principal ${input.principalPaise} paise, interest ${input.interestPaise} paise, fee ${input.feePaise} paise.`,
+    actorId: input.actorId, idempotencyKey: `fi-settlement:${input.idempotencyKey}`,
+    principalPaise: input.principalPaise, interestPaise: input.interestPaise + input.feePaise,
+    entries: payable
+      ? [{ accountId: input.cashAccountId, amountPaise: -total }, { accountId: ob.balanceAccountId, amountPaise: input.principalPaise }]
+      : [{ accountId: input.cashAccountId, amountPaise: total }, { accountId: ob.balanceAccountId, amountPaise: -input.principalPaise }],
+  });
+  const nextFi = cloneFI(fi);
+  const target = nextFi.obligations.find((o) => o.id === ob.id)!;
+  target.outstandingPaise -= input.principalPaise;
+  target.interestPaise -= interestDeductedPaise;
+  target.feePaise -= feeDeductedPaise;
+  if (target.outstandingPaise === 0 && target.interestPaise === 0 && target.feePaise === 0) target.status = "settled";
+  const settlement: FISettlement = {
+    id: uid("fis"), obligationId: ob.id, principalPaise: input.principalPaise,
+    interestPaise: input.interestPaise, feePaise: input.feePaise, occurredOn: input.occurredOn,
+    idempotencyKey: input.idempotencyKey, cashAccountId: input.cashAccountId, transactionId: posted.transaction.id,
+    interestDeductedPaise, feeDeductedPaise,
+  };
+  nextFi.settlements.push(settlement);
+  return { ledger: posted.state, fi: nextFi, settlement, duplicate: false };
+}
+
+export function fiReverseSettlement(ledger: LedgerState, fi: FIState, input: {
+  workspaceId: string; settlementId: string; occurredOn: string; actorId: string; idempotencyKey: string;
+}): { ledger: LedgerState; fi: FIState; reversal: FISettlement; duplicate: boolean } {
+  const prior = fi.settlements.find((s) => s.idempotencyKey === input.idempotencyKey && s.reversalOfId);
+  if (prior) {
+    if (prior.reversalOfId !== input.settlementId) throw new Error("Idempotency key reused with a different payload");
+    return { ledger, fi, reversal: prior, duplicate: true };
+  }
+  const original = fi.settlements.find((s) => s.id === input.settlementId);
+  if (!original) throw new Error("Settlement not found");
+  if (original.reversalOfId) throw new Error("A reversal entry cannot be reversed");
+  if (original.reversed || fi.settlements.some((s) => s.reversalOfId === original.id)) throw new Error("Settlement is already reversed");
+  if (!original.transactionId) throw new Error("Settlement has no ledger transaction — reconciliation required");
+  const reversed = reverseTransactionInternal(ledger, {
+    workspaceId: input.workspaceId, transactionId: original.transactionId,
+    occurredOn: input.occurredOn, reason: "Financial Intelligence settlement reversal",
+    actorId: input.actorId, idempotencyKey: `fi-reversal:${input.idempotencyKey}`,
+  }, true);
+  const nextFi = cloneFI(fi);
+  const orig = nextFi.settlements.find((s) => s.id === original.id)!;
+  orig.reversed = true;
+  const ob = nextFi.obligations.find((o) => o.id === original.obligationId)!;
+  ob.outstandingPaise += original.principalPaise;
+  ob.interestPaise += original.interestDeductedPaise ?? original.interestPaise;
+  ob.feePaise += original.feeDeductedPaise ?? original.feePaise;
+  ob.status = "active";
+  const reversal: FISettlement = {
+    id: uid("fis"), obligationId: original.obligationId, principalPaise: original.principalPaise,
+    interestPaise: original.interestPaise, feePaise: original.feePaise, reversalOfId: original.id,
+    occurredOn: input.occurredOn, idempotencyKey: input.idempotencyKey,
+    cashAccountId: original.cashAccountId, transactionId: reversed.transaction.id,
+  };
+  nextFi.settlements.push(reversal);
+  return { ledger: reversed.state, fi: nextFi, reversal, duplicate: false };
+}
+
+/** FI-08: domain guard for account archive/edit/opening-balance adjustment paths. */
+export function assertAccountMutable(state: LedgerState, workspaceId: string, accountId: string): FinancialAccount {
+  const a = state.accounts.find((x) => x.id === accountId && x.workspaceId === workspaceId);
+  if (!a) throw new Error("Account not found in this workspace");
+  assertNotCounterpartyAccount(a, "edited, archived or balance-adjusted");
+  return a;
+}
+export function fiCreatePromise(fi: FIState, input: { obligationId: string; amountPaise: Paise; promisedOn: string; note?: string; idempotencyKey: string }): { fi: FIState; promise: FIPromise; duplicate: boolean } {
+  const prior = fi.promises.find((x) => x.idempotencyKey === input.idempotencyKey);
+  if (prior) {
+    if (prior.obligationId !== input.obligationId || prior.amountPaise !== input.amountPaise || prior.promisedOn !== input.promisedOn) throw new Error("Idempotency key reused with a different payload");
+    return { fi, promise: prior, duplicate: true };
+  }
+  const ob = fi.obligations.find((o) => o.id === input.obligationId && o.status === "active");
+  if (!ob) throw new Error("Obligation is not active");
+  assertPaise(input.amountPaise, "promise amount");
+  if (input.amountPaise <= 0) throw new Error("Promise amount must be greater than zero");
+  assertValidDate(input.promisedOn, "promise date");
+  const next = cloneFI(fi);
+  const promise: FIPromise = { id: uid("fip"), obligationId: input.obligationId, amountPaise: input.amountPaise, promisedOn: input.promisedOn, note: input.note, idempotencyKey: input.idempotencyKey };
+  next.promises.push(promise);
+  return { fi: next, promise, duplicate: false };
+}
+export function fiCreateReserve(fi: FIState, input: { amountPaise: Paise; purpose: string; obligationId?: string; idempotencyKey: string }): { fi: FIState; reserve: FIReserve; duplicate: boolean } {
+  const prior = fi.reserves.find((r) => r.idempotencyKey === input.idempotencyKey);
+  if (prior) {
+    if (prior.amountPaise !== input.amountPaise || prior.purpose !== input.purpose) throw new Error("Idempotency key reused with a different payload");
+    return { fi, reserve: prior, duplicate: true };
+  }
+  assertPaise(input.amountPaise, "reserve amount");
+  if (input.amountPaise <= 0) throw new Error("Reserve amount must be greater than zero");
+  const next = cloneFI(fi);
+  const reserve: FIReserve = { id: uid("fir"), amountPaise: input.amountPaise, purpose: input.purpose || "emergency", status: "active", obligationId: input.obligationId, idempotencyKey: input.idempotencyKey };
+  next.reserves.push(reserve);
+  return { fi: next, reserve, duplicate: false };
+}
+export function fiReleaseReserve(fi: FIState, reserveId: string): FIState {
+  const next = cloneFI(fi);
+  const r = next.reserves.find((x) => x.id === reserveId);
+  if (!r) throw new Error("Reserve not found");
+  if (r.status === "released") return fi; // idempotent replay
+  r.status = "released";
+  return next;
+}
+export function fiCreateCommitment(fi: FIState, input: { label: string; amountPaise: Paise; dueOn: string; occurrenceKey: string }): { fi: FIState; commitment: FICommitment; duplicate: boolean } {
+  const prior = fi.commitments.find((c) => c.occurrenceKey === input.occurrenceKey);
+  if (prior) {
+    if (prior.label !== input.label.trim() || prior.amountPaise !== input.amountPaise || prior.dueOn !== input.dueOn) throw new Error("Idempotency key reused with a different payload");
+    return { fi, commitment: prior, duplicate: true };
+  }
+  if (!input.label.trim()) throw new Error("Enter a commitment label");
+  assertPaise(input.amountPaise, "commitment amount");
+  if (input.amountPaise <= 0) throw new Error("Commitment amount must be greater than zero");
+  assertValidDate(input.dueOn, "due date");
+  const next = cloneFI(fi);
+  const commitment: FICommitment = { id: uid("fic"), label: input.label.trim(), amountPaise: input.amountPaise, dueOn: input.dueOn, coveredPaise: 0, occurrenceKey: input.occurrenceKey };
+  next.commitments.push(commitment);
+  return { fi: next, commitment, duplicate: false };
+}
+export function fiAllocateCoverage(fi: FIState, input: { commitmentId: string; reserveId: string; amountPaise: Paise; idempotencyKey?: string }): FIState {
+  if (input.idempotencyKey && fi.commitments.some((c) => c.coverageKeys?.includes(input.idempotencyKey!))) return fi;
+  assertPaise(input.amountPaise, "coverage amount");
+  if (input.amountPaise <= 0) throw new Error("Coverage amount must be greater than zero");
+  const reserve = fi.reserves.find((r) => r.id === input.reserveId && r.status === "active");
+  if (!reserve) throw new Error("Choose an active reserve");
+  const commitment = fi.commitments.find((c) => c.id === input.commitmentId);
+  if (!commitment) throw new Error("Commitment not found");
+  if (input.amountPaise > commitment.amountPaise - commitment.coveredPaise) throw new Error("Coverage exceeds uncovered amount");
+  const alreadyFromReserve = fi.commitments.filter((c) => c.coveredByReserveId === reserve.id).reduce((s, c) => s + c.coveredPaise, 0);
+  if (alreadyFromReserve + input.amountPaise > reserve.amountPaise) throw new Error("Coverage exceeds reserve amount");
+  const next = cloneFI(fi);
+  const target = next.commitments.find((c) => c.id === commitment.id)!;
+  target.coveredPaise += input.amountPaise;
+  target.coveredByReserveId = reserve.id;
+  if (input.idempotencyKey) target.coverageKeys = [...(target.coverageKeys ?? []), input.idempotencyKey];
+  return next;
 }
 
 export * from "./truebalance/index";

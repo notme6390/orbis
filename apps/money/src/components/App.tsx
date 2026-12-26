@@ -8,7 +8,7 @@ import {
   monthlyFlows, refundableRemainingPaise, createDebtWithLiability, recordDebtPayment,
   upsertBudget, createGoal, addGoalContribution, createRecurringItem, markRecurringPaid,
   migrateLegacyDebts, monthlyEquivalentPaise, parseTransactionImportRow, planTransactionImport,
-  type RecurringFrequency,
+  type RecurringFrequency, isFIManagedTransaction, assertAccountMutable,
 } from "@orbis/personal";
 import { Card, Stat, EmptyState, ProgressBar, BarChart, Skeleton, StatusStamp, NoticeBanner } from "@orbis/ui";
 import { LayoutDashboard, ArrowLeftRight, Landmark, Wallet, Target, Receipt, CreditCard, TrendingUp, ArrowUpDown, Settings as SettingsIcon } from "lucide-react";
@@ -74,9 +74,9 @@ function MoneyApp({ user }: { user: { id: string; email: string } }) {
         setShellScope({ userId: user.id, workspaceId: wsId });
       });
       setWorkspaceId(r.workspaceId); setRemote(r.state);
-    } catch (e) { setError(e instanceof Error ? e.message : "Failed to load data"); }
+    } catch (e) { setError(e instanceof Error ? e.message : "Failed to load data"); throw e; }
   };
-  useEffect(() => { setRemote(null); setShellScope(null); void reload(); },
+  useEffect(() => { setRemote(null); setShellScope(null); void reload().catch(() => undefined); },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [user.id]);
 
@@ -171,7 +171,7 @@ function MoneyApp({ user }: { user: { id: string; email: string } }) {
         <Recurring state={state} ws={ws} accounts={accounts} categories={categories} user={user} apply={apply} run={run} />
       )}
       {view === "debts" && <Debts state={state} ws={ws} accounts={accounts} user={user} apply={apply} run={run} />}
-      {view === "intelligence" && <FinancialIntelligence state={state} ws={ws} metrics={metrics} />}
+      {view === "intelligence" && <FinancialIntelligence state={state} ws={ws} metrics={metrics} applyLedger={apply} onConnectedRefresh={reload} actorId={user.id} />}
       {view === "reports" && <Reports state={state} ws={ws} month={month} catName={catName} metrics={metrics} />}
       {view === "import" && (
         <ImportExport state={state} ws={ws} accounts={accounts} categories={categories} user={user} apply={apply} run={run} catName={catName} accName={accName} />
@@ -265,6 +265,11 @@ function Dashboard({ state, ws, month, metrics, catName, go }: {
   );
 }
 
+// FI-08: counterparty accounts (demo flag, or connected server names) are
+// reporting-only here; People ledger workflows mutate them.
+const isCounterparty = (a: LedgerState["accounts"][0]) =>
+  !!a.isCounterparty || a.name === "Borrowing (liability)" || a.name === "Lending (receivable)" || /^Money to (return|receive) —/.test(a.name);
+
 function Transactions({ state, ws, month, accounts, categories, catName, accName, user, apply, run }: Ctx & {
   month: string; accounts: LedgerState["accounts"]; categories: LedgerState["categories"];
   catName: (id: string | null) => string; accName: (id: string) => string; user: { id: string };
@@ -277,7 +282,7 @@ function Transactions({ state, ws, month, accounts, categories, catName, accName
   const [search, setSearch] = useState(""); const [filterType, setFilterType] = useState("all");
   const [filterMonth, setFilterMonth] = useState(month);
   const [detail, setDetail] = useState<string | null>(null);
-  const activeAccounts = accounts.filter((a) => !a.archivedAt);
+  const activeAccounts = accounts.filter((a) => !a.archivedAt && !isCounterparty(a));
   const cats = categories.filter((c) => !c.archivedAt && c.kind === (type === "income" ? "income" : "expense"));
   const formKey = useFormIdempotencyKey("idem",
     JSON.stringify([type, amount, desc, date, accountId, toAccountId, categoryId]));
@@ -390,8 +395,9 @@ function Transactions({ state, ws, month, accounts, categories, catName, accName
                     <span className="block text-xs text-slate-500">{t.occurredOn} · {catName(t.categoryId)}{t.status === "reversed" ? " · reversed" : ""}</span></span>
                   <span className="flex items-center gap-2">
                     <span className={`min-w-[5.5rem] text-right font-display text-lg font-semibold ${t.type === "income" || t.type === "refund" ? "text-[var(--pos)]" : t.type === "expense" ? "text-[var(--neg)]" : ""}`}>{t.type === "expense" ? "−" : t.type === "income" || t.type === "refund" ? "+" : ""}{formatINR(amountOf(t))}</span>
-                    {t.type === "expense" && t.status === "posted" && <button className="btn-ghost" onClick={() => refund(t.id)}>Refund</button>}
-                    {t.status === "posted" && t.type !== "reversal" && <button className="btn-ghost" onClick={() => reverse(t.id)}>Reverse</button>}
+                    {t.type === "expense" && t.status === "posted" && !isFIManagedTransaction(state, t) && <button className="btn-ghost" onClick={() => refund(t.id)}>Refund</button>}
+                    {t.status === "posted" && t.type !== "reversal" && !isFIManagedTransaction(state, t) && <button className="btn-ghost" onClick={() => reverse(t.id)}>Reverse</button>}
+                    {isFIManagedTransaction(state, t) && t.status === "posted" && <span className="text-xs text-slate-500">Financial Intelligence — manage in TrueBalance / People ledger</span>}
                   </span>
                 </div>
                 {detail === t.id && (
@@ -423,6 +429,9 @@ function Accounts({ state, ws, accounts, user, apply, run }: Ctx & { accounts: L
     }, "Account created. Opening balance is excluded from income.");
   };
   const archive = (id: string) => void run(async () => {
+    const target = accounts.find((a) => a.id === id);
+    if (target && isCounterparty(target)) throw new Error("Financial Intelligence counterparty accounts cannot be archived — manage them in the People ledger");
+    if (!SUPABASE_MODE) assertAccountMutable(state, ws, id);
     if (SUPABASE_MODE) await db.updateRow("financial_accounts", id, { archived_at: new Date().toISOString() });
     else { const next = JSON.parse(JSON.stringify(state)) as LedgerState; const a = next.accounts.find((x) => x.id === id); if (a) a.archivedAt = new Date().toISOString(); apply(next); }
   }, "Account archived (history preserved).");
@@ -431,11 +440,11 @@ function Accounts({ state, ws, accounts, user, apply, run }: Ctx & { accounts: L
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
         {accounts.map((a) => { const bal = accountBalance(state, a.id); return (
           <Card key={a.id} className={`accent-top ${a.archivedAt ? "opacity-60" : ""}`}>
-            <p className="text-xs uppercase tracking-wide text-slate-500">{a.type.replace("_", " ")} · {a.kind}{a.archivedAt ? " · archived" : ""}</p>
+            <p className="text-xs uppercase tracking-wide text-slate-500">{a.type.replace("_", " ")} · {a.kind}{a.archivedAt ? " · archived" : ""}{isCounterparty(a) ? " · Financial Intelligence counterparty (People ledger only)" : ""}</p>
             <h3 className="font-semibold">{a.name}</h3>
             <p className={`font-display mt-1 text-3xl font-semibold ${bal < 0 ? "text-[var(--neg)]" : ""}`}>{formatINR(bal)}</p>
             {a.kind === "liability" && <p className="text-xs text-slate-500">{formatINR(Math.abs(bal))} owed{a.creditLimitPaise ? ` of ${formatINR(a.creditLimitPaise)} limit` : ""}{a.dueDay ? ` · due day ${a.dueDay}` : ""}. Repay via Transfer to this card — repayment is not an expense; interest is.</p>}
-            {!a.archivedAt && <button className="btn-ghost mt-3" onClick={() => archive(a.id)}>Archive</button>}
+            {!a.archivedAt && !isCounterparty(a) && <button className="btn-ghost mt-3" onClick={() => archive(a.id)}>Archive</button>}
           </Card>); })}
       </div>
       <Card>
@@ -638,7 +647,7 @@ function Recurring({ state, ws, accounts, categories, user, apply, run }: Ctx & 
           <div><label htmlFor="racc">Account</label>
             <select id="racc" value={accountId} onChange={(e) => setAccountId(e.target.value)}>
               <option value="">Select account</option>
-              {accounts.filter((a) => !a.archivedAt).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+              {accounts.filter((a) => !a.archivedAt && !isCounterparty(a)).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
             </select></div>
           <div><label htmlFor="rcat">Category</label>
             <select id="rcat" value={categoryId} onChange={(e) => setCategoryId(e.target.value)}>
@@ -659,7 +668,7 @@ function Debts({ state, ws, accounts, user, apply, run }: Ctx & { accounts: Ledg
   const [isNewLoan, setIsNewLoan] = useState(false); const [proceedsAccountId, setProceedsAccountId] = useState("");
   const debts = state.debts.filter((d) => d.workspaceId === ws && !d.archivedAt);
   const legacyDebts = debts.filter((d) => !d.accountId);
-  const assetAccounts = accounts.filter((a) => a.kind === "asset" && !a.archivedAt);
+  const assetAccounts = accounts.filter((a) => a.kind === "asset" && !a.archivedAt && !isCounterparty(a));
   const formKey = useFormIdempotencyKey("idem",
     JSON.stringify([name, lender, principal, outstanding, rate, emi, dueDay, isNewLoan, proceedsAccountId]));
   const promptKey = usePromptIdempotencyKeys();
@@ -681,7 +690,7 @@ function Debts({ state, ws, accounts, user, apply, run }: Ctx & { accounts: Ledg
   };
   const repay = (debtId: string) => {
     const debt = debts.find((d) => d.id === debtId); if (!debt) return;
-    const asset = accounts.find((a) => a.kind === "asset" && !a.archivedAt);
+    const asset = accounts.find((a) => a.kind === "asset" && !a.archivedAt && !isCounterparty(a));
     if (!asset) { window.alert("Add an asset account first."); return; }
     const total = window.prompt(`EMI payment from ${asset.name} in ₹ (principal + interest):`, String(debt.emiPaise / 100));
     if (!total) return;
@@ -868,6 +877,7 @@ function ImportExport({ state, ws, accounts, categories, user, apply, run, catNa
   // Expected columns (header row optional): date,type,description,category,amount_rupees
   const doImport = () => void run(async () => {
     if (!importAccount) throw new Error("Choose the account these rows belong to");
+    { const ia = accounts.find((a) => a.id === importAccount); if (ia && isCounterparty(ia)) throw new Error("CSV imports cannot post into a Financial Intelligence counterparty account"); }
     const errs: string[] = []; let next = state; let imported = 0; let duplicates = 0;
     const dataRows = rows.filter((r) => !/^date$/i.test(r[0]?.trim() ?? ""));
     // Parse every row first, then plan occurrence-aware against the keys
@@ -928,7 +938,7 @@ function ImportExport({ state, ws, accounts, categories, user, apply, run, catNa
           <div><label htmlFor="imp-acc">Import into account</label>
             <select id="imp-acc" value={importAccount} onChange={(e) => setImportAccount(e.target.value)}>
               <option value="">Select account</option>
-              {accounts.filter((a) => !a.archivedAt).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+              {accounts.filter((a) => !a.archivedAt && !isCounterparty(a)).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
             </select></div>
           <div><label htmlFor="imp-file">CSV file</label>
             <input id="imp-file" type="file" accept=".csv,text/csv" onChange={(e) => { const f = e.target.files?.[0]; if (f) void onFile(f); }} /></div>
@@ -971,6 +981,7 @@ function Settings({ state, ws, categories, user, apply, run, setLocal }: Ctx & {
   const wipeDemo = () => {
     if (!window.confirm("Delete all demo data in this browser and reseed fictional demo data?")) return;
     localStorage.removeItem("orbis-money-demo-v1");
+    localStorage.removeItem("orbis-money-fi-demo-v2");
     setLocal(demoSeed());
     window.alert("Demo data reset.");
   };

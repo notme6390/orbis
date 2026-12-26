@@ -66,6 +66,7 @@ async function computed(O, ws, label, exp) {
 }
 
 const U = {}; let ws, biz, cash, contact, borrow;
+const fixtureWs = {}; // ORB-243: workspace holding owner-visible sample per FI table
 const TABLES = ['personal_contacts','financial_obligations','obligation_statements','obligation_instalments',
   'settlement_events','reserve_allocations','financial_commitments','coverage_allocations',
   'fi_legacy_payment_sync','payment_promises'];
@@ -128,7 +129,7 @@ async function main() {
 
   // Independent fictional fixture for the statement scenario (ORB-236).
   await check('ORB-236 statement fixture: pay 4000/6000, reverse 6000/4000, computed safe 35000 each', async () => {
-    const w = await newWs('personal', 'FI Statement', 'fi-ws-stmt');
+    const w = fixtureWs.statement = await newWs('personal', 'FI Statement', 'fi-ws-stmt');
     const c = await newCash(w, 45000, 'fi-cash-stmt');
     const card = await must(O.rpc('fi_create_obligation', { p_workspace_id: w, p_direction: 'payable',
       p_principal_paise: R(20000), p_contact_id: null, p_cash_account_id: null, p_with_cash: false,
@@ -161,7 +162,7 @@ async function main() {
   });
 
   await check('ORB-239 lending 8000 collect 8200: principal not income/expense, no netting', async () => {
-    const w = await newWs('personal', 'FI Lending', 'fi-ws-lend');
+    const w = fixtureWs.lending = await newWs('personal', 'FI Lending', 'fi-ws-lend');
     const c = await newCash(w, 50000, 'fi-cash-lend');
     const ct = await must(O.rpc('fi_create_contact', { p_workspace_id: w, p_name: 'Fictional Bala' }), 'contact');
     const lend = await must(O.rpc('fi_create_obligation', { p_workspace_id: w, p_direction: 'receivable',
@@ -176,11 +177,16 @@ async function main() {
     const summary = await must(O.rpc('fi_contact_summary', { p_workspace_id: w, p_contact_id: ct }), 'summary');
     eq(summary.receivable_outstanding_paise, 0, 'receivable settled');
     eq(summary.payable_outstanding_paise, 0, 'no payable created/netted');
+    // ORB-243 reporting: exactly one interest-bearing collection tx (200);
+    // principal round-trip carries no income-type transaction.
+    const txs = await must(O.from('transactions').select('type,principal_paise,interest_paise').eq('workspace_id', w), 'lending txs');
+    eq(txs.filter((t) => Number(t.interest_paise) > 0).reduce((a, t) => a + Number(t.interest_paise), 0), R(200), 'interest income reported once');
+    eq(txs.filter((t) => t.type === 'income').length, 0, 'principal not recorded as income');
     return 'cash +200 net; 8000 principal round-trip, 200 interest only';
   });
 
   await check('ORB-239 emergency reserve + commitment coverage, over-coverage rejected, no double deduction', async () => {
-    const w = await newWs('personal', 'FI Reserve', 'fi-ws-res');
+    const w = fixtureWs.reserve = await newWs('personal', 'FI Reserve', 'fi-ws-res');
     const c = await newCash(w, 45000, 'fi-cash-res');
     const reserve = await must(O.rpc('fi_create_reserve', { p_workspace_id: w, p_amount_paise: R(5000),
       p_purpose: 'emergency', p_obligation_id: null, p_restricted_account_id: null,
@@ -202,7 +208,7 @@ async function main() {
   });
 
   await check('ORB-239 legacy debt link + legacy payment sync + legacy reversal', async () => {
-    const w = await newWs('personal', 'FI Legacy', 'fi-ws-leg');
+    const w = fixtureWs.legacy = await newWs('personal', 'FI Legacy', 'fi-ws-leg');
     const c = await newCash(w, 45000, 'fi-cash-leg');
     const debtId = await must(O.rpc('create_debt_with_liability', { p_workspace_id: w, p_name: 'Fictional Loan',
       p_lender: 'Fictional Bank', p_principal_paise: R(20000), p_outstanding_paise: R(20000),
@@ -225,6 +231,9 @@ async function main() {
     eq(await balance(O, c), R(45000), 'cash restored by legacy reversal');
     const debt2 = await must(O.from('debts').select('outstanding_paise').eq('id', debtId).single(), 'debt restored');
     eq(debt2.outstanding_paise, R(20000), 'outstanding restored, no duplicate liability');
+    await must(O.rpc('fi_create_instalment_schedule', { p_workspace_id: w, p_obligation_id: ob,
+      p_instalments: [{ sequence_no: 1, due_on: '2026-03-05', principal_paise: R(20000), interest_paise: 0, fee_paise: 0 }],
+      p_complete_through: '2026-03-05' }), 'instalment schedule fixture');
     assert(ob, 'obligation linked'); return 'legacy sync + reversal exact';
   });
 
@@ -252,9 +261,18 @@ async function main() {
   });
 
   await check('ORB-240 owner-only: records exist, 6 roles denied 10 tables + RPCs, no side effects', async () => {
-    // Restricted tables must actually contain records (empty-result validity).
-    for (const t of ['personal_contacts','financial_obligations','settlement_events']) {
-      const rows = await must(O.from(t).select('id').eq('workspace_id', ws).limit(1), `owner sees ${t}`);
+    // ORB-243: owner-visible sample record in ALL ten FI tables, each in
+    // its fixture workspace, before any empty-result denial assertion.
+    await must(O.rpc('fi_record_promise', { p_workspace_id: ws, p_obligation_id: borrow,
+      p_amount_paise: R(1000), p_promised_on: '2026-02-01', p_note: 'fictional' }), 'promise fixture');
+    const sampleWs = { personal_contacts: ws, financial_obligations: ws, settlement_events: ws,
+      payment_promises: ws, obligation_statements: fixtureWs.statement,
+      reserve_allocations: fixtureWs.reserve, financial_commitments: fixtureWs.reserve,
+      coverage_allocations: fixtureWs.reserve, obligation_instalments: fixtureWs.legacy,
+      fi_legacy_payment_sync: fixtureWs.legacy };
+    for (const t of TABLES) {
+      assert(sampleWs[t], `no fixture workspace mapped for ${t}`);
+      const rows = await must(O.from(t).select('id').eq('workspace_id', sampleWs[t]).limit(1), `owner sees ${t}`);
       assert(rows.length === 1, `owner fixture missing in ${t}`);
     }
     const before = await balance(O, cash);
@@ -306,7 +324,7 @@ async function main() {
   });
 
   const failed = results.filter((r) => !r.ok);
-  console.log(`\n028C.2C.1 FI JWT acceptance: ${results.length - failed.length}/${results.length} passed, ${failed.length} failed, 0 skipped, 0 blocked`);
+  console.log(`\n028C.2C.2 FI JWT acceptance: ${results.length - failed.length}/${results.length} passed, ${failed.length} failed, 0 skipped, 0 blocked`);
   console.log('RESULT_JSON ' + JSON.stringify({ run, total: results.length, passed: results.length - failed.length, failed: failed.map((f) => f.name) }));
   process.exit(failed.length ? 1 : 0);
 }

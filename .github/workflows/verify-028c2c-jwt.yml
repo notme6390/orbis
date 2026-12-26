@@ -1,0 +1,58 @@
+name: verify-028c2c-jwt-acceptance
+# Directive 028C.2C.1: genuine JWT FI acceptance + existing 55-check
+# regression, exclusively against disposable orbis-schema-test.
+# Branch-restricted push trigger (workflow_dispatch cannot register off
+# the default branch); narrow paths; read-only repo permissions;
+# existing schema-test secrets only; no service-role key; no deployment.
+on:
+  push:
+    branches: [verify/028c2c-jwt-acceptance]
+    paths:
+      - .github/workflows/verify-028c2c-jwt.yml
+      - supabase/tests/directive-028c2c-jwt-acceptance.mjs
+      - supabase/tests/directive-028c2c-run-55.mjs
+      - packages/personal/src/truebalance/**
+permissions:
+  contents: read
+jobs:
+  jwt-acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SUPABASE_URL: ${{ secrets.ORBIS_SCHEMA_TEST_SUPABASE_URL }}
+      SUPABASE_PUBLISHABLE_KEY: ${{ secrets.ORBIS_SCHEMA_TEST_SUPABASE_PUBLISHABLE_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Verify secret names present (values never printed) and exact target
+        run: |
+          test -n "$SUPABASE_URL" || { echo "ORBIS_SCHEMA_TEST_SUPABASE_URL missing"; exit 2; }
+          test -n "$SUPABASE_PUBLISHABLE_KEY" || { echo "ORBIS_SCHEMA_TEST_SUPABASE_PUBLISHABLE_KEY missing"; exit 2; }
+          if [ "$SUPABASE_URL" != "https://ysmspulzmnfmccfrfdnd.supabase.co" ]; then
+            echo "REFUSED: secret URL is not orbis-schema-test"; exit 2; fi
+          echo "Target verified: orbis-schema-test (ysmspulzmnfmccfrfdnd)"
+      - name: Install dependencies (locked)
+        run: npm ci --ignore-scripts
+      - name: Compile exact production TrueBalance source (ORB-236)
+        run: |
+          mkdir -p /tmp/verify-deps && cd /tmp/verify-deps && npm init -y >/dev/null \
+            && npm install --no-save typescript@5.9.3 >/dev/null
+          cd "$GITHUB_WORKSPACE"
+          sha256sum packages/personal/src/truebalance/*.ts
+          /tmp/verify-deps/node_modules/.bin/tsc packages/personal/src/truebalance/snapshot.ts \
+            --outDir /tmp/tb --module commonjs --target es2022 --moduleResolution node --skipLibCheck
+          ls /tmp/tb
+      - name: Target guards refuse wrong targets locally (ORB-238)
+        run: |
+          if SUPABASE_URL=https://xqpnndiyueowuklpwjil.supabase.co SUPABASE_PUBLISHABLE_KEY=x TB_MODULE=/tmp/tb/snapshot.js \
+              node supabase/tests/directive-028c2c-jwt-acceptance.mjs; then echo "guard FAILED (FI)"; exit 1; fi
+          if SUPABASE_URL=https://xqpnndiyueowuklpwjil.supabase.co SUPABASE_PUBLISHABLE_KEY=x \
+              node supabase/tests/directive-028c2c-run-55.mjs; then echo "guard FAILED (55)"; exit 1; fi
+          echo "Both guards refused orbis-dev target before any network operation"
+      - name: FI genuine JWT acceptance (028C.2C.1)
+        env: { TB_MODULE: /tmp/tb/snapshot.js }
+        run: node supabase/tests/directive-028c2c-jwt-acceptance.mjs
+      - name: Existing 55-check regression (guarded, unmodified suite)
+        if: always()
+        run: node supabase/tests/directive-028c2c-run-55.mjs

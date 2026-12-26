@@ -15,19 +15,21 @@ import { LayoutDashboard, ArrowLeftRight, Landmark, Wallet, Target, Receipt, Cre
 import { Shell, AuthGate, useLocalState, useFormIdempotencyKey, usePromptIdempotencyKeys, download, signOut, SUPABASE_MODE } from "@/lib/shell";
 import { demoSeed, WORKSPACE_ID } from "@/lib/seed";
 import * as db from "@/lib/supabase-data";
+import { FinancialIntelligence } from "@/components/FinancialIntelligence";
+import { ShieldCheck } from "lucide-react";
 
 const VIEWS = [
   { id: "dashboard", label: "Dashboard" }, { id: "transactions", label: "Transactions", mobileLabel: "Ledger" },
   { id: "accounts", label: "Accounts" }, { id: "budgets", label: "Budgets" },
   { id: "goals", label: "Goals" }, { id: "recurring", label: "Bills & Subs" },
-  { id: "debts", label: "Debts" }, { id: "reports", label: "Reports" },
+  { id: "debts", label: "Debts" }, { id: "intelligence", label: "TrueBalance", mobileLabel: "TrueBal." }, { id: "reports", label: "Reports" },
   { id: "import", label: "Import / Export" }, { id: "settings", label: "Settings" },
 ];
 
 const VIEW_ICONS: Record<string, React.ReactNode> = {
   dashboard: <LayoutDashboard size={18} />, transactions: <ArrowLeftRight size={18} />,
   accounts: <Landmark size={18} />, budgets: <Wallet size={18} />, goals: <Target size={18} />,
-  recurring: <Receipt size={18} />, debts: <CreditCard size={18} />, reports: <TrendingUp size={18} />,
+  recurring: <Receipt size={18} />, debts: <CreditCard size={18} />, intelligence: <ShieldCheck size={18} />, reports: <TrendingUp size={18} />,
   import: <ArrowUpDown size={18} />, settings: <SettingsIcon size={18} />,
 };
 const VIEW_META: Record<string, { title: string; hint: string }> = {
@@ -38,6 +40,7 @@ const VIEW_META: Record<string, { title: string; hint: string }> = {
   goals: { title: "Savings goals", hint: "Earmarked inside your accounts, never double-counted as spending." },
   recurring: { title: "Bills & subscriptions", hint: "Upcoming commitments and one-tap mark-paid recording." },
   debts: { title: "Debts & loans", hint: "Liabilities included in net worth. Not a lender statement." },
+  intelligence: { title: "Financial Intelligence", hint: "Safe-to-Spend, people ledger, reserves and commitments — protected money explained." },
   reports: { title: "Reports", hint: "Actual records only — no forecasts mixed in." },
   import: { title: "Import / Export", hint: "Your data, portable. Duplicates detected and skipped." },
   settings: { title: "Settings", hint: "Profile, workspace, categories and audit history." },
@@ -168,6 +171,7 @@ function MoneyApp({ user }: { user: { id: string; email: string } }) {
         <Recurring state={state} ws={ws} accounts={accounts} categories={categories} user={user} apply={apply} run={run} />
       )}
       {view === "debts" && <Debts state={state} ws={ws} accounts={accounts} user={user} apply={apply} run={run} />}
+      {view === "intelligence" && <FinancialIntelligence state={state} ws={ws} metrics={metrics} />}
       {view === "reports" && <Reports state={state} ws={ws} month={month} catName={catName} metrics={metrics} />}
       {view === "import" && (
         <ImportExport state={state} ws={ws} accounts={accounts} categories={categories} user={user} apply={apply} run={run} catName={catName} accName={accName} />
@@ -195,20 +199,20 @@ function Dashboard({ state, ws, month, metrics, catName, go }: {
   const cashflow = useMemo(() => {
     const months: string[] = []; let m = month;
     for (let i = 0; i < 6; i++) { months.unshift(m); m = prevMonth(m); }
-    return months.map((mm) => { const f = monthlyFlows(state, ws, mm); return { label: new Date(`${mm}-02T00:00:00`).toLocaleDateString("en-IN", { month: "short", year: "2-digit" }), value: f.incomePaise - f.expensePaise, display: f.incomePaise - f.expensePaise === 0 ? formatINR(0) : `${f.incomePaise - f.expensePaise > 0 ? "+" : "−"}${formatINR(Math.abs(f.incomePaise - f.expensePaise))}` }; });
+    return months.map((mm) => { const f = monthlyFlows(state, ws, mm); return { label: new Date(`${mm}-02T00:00:00`).toLocaleDateString("en-IN", { month: "short", year: "2-digit" }), value: f.incomePaise - f.expensePaise, display: `${f.incomePaise - f.expensePaise >= 0 ? "+" : "−"}${formatINR(Math.abs(f.incomePaise - f.expensePaise))}` }; });
   }, [state, ws, month]);
   const amountOf = (txnId: string) => state.entries.filter((e) => e.transactionId === txnId)
     .reduce((s, e) => s + Math.abs(e.amountPaise), 0) / (state.transactions.find((t) => t.id === txnId)?.type === "transfer" ? 2 : 1);
   return (
-    <div className="space-y-3 sm:space-y-4">
+    <div className="space-y-4">
       <section className="hero-panel p-4 sm:p-7" aria-label="Net worth summary">
         <div className="relative z-10 flex flex-wrap items-end justify-between gap-4">
           <div>
             <p className="obs-networth-label text-[11px] font-bold tracking-[.14em] text-emerald-300">Net worth</p>
             <p className="font-display mt-1 text-[40px] font-semibold leading-none sm:text-6xl">{formatINR(metrics.netWorthPaise)}</p>
-            <p className="mt-3 text-sm text-slate-300">Assets minus liabilities</p>
+            <p className="mt-3 text-sm text-slate-300">Assets minus liabilities · Total balance (assets) <strong className="text-white">{formatINR(metrics.totalBalancePaise)}</strong></p>
             <p className="mt-1 text-xs text-slate-400">User-recorded, not live bank balance · {month} (Asia/Kolkata)</p>
-            <dl className="obs-hero-breakdown"><div><dt>Total balance (assets)</dt><dd>{formatINR(metrics.totalBalancePaise)}</dd></div><div><dt>Liabilities</dt><dd>{formatINR(metrics.totalBalancePaise - metrics.netWorthPaise)}</dd></div></dl>
+            <dl className="obs-hero-breakdown"><div><dt>Assets</dt><dd>{formatINR(metrics.totalBalancePaise)}</dd></div><div><dt>Liabilities</dt><dd>{formatINR(metrics.totalBalancePaise - metrics.netWorthPaise)}</dd></div></dl>
           </div>
           <div className="border-t border-slate-700 pt-3 sm:border-l sm:border-t-0 sm:pl-4 sm:pt-0">
             <p className="text-[11px] font-bold uppercase tracking-widest text-slate-400">Savings rate</p>
@@ -229,7 +233,6 @@ function Dashboard({ state, ws, month, metrics, catName, go }: {
       <div className="grid gap-4 lg:grid-cols-2">
         <Card>
           <h2 className="section-title mb-2">Budget utilization</h2>
-          {budgets.length > 0 && (()=>{const spent=budgets.reduce((s,b)=>s+budgetUtilization(state,b).spentPaise,0);const limit=budgets.reduce((s,b)=>s+b.limitPaise,0);return <p className="mb-3 text-sm"><strong>{formatINR(spent)}</strong> spent of <strong>{formatINR(limit)}</strong> budgeted{limit>0?` (${formatPercent((spent/limit)*100)})`:""}</p>;})()}
           {budgets.length === 0 ? <EmptyState title="No budgets for this month" hint="Add one in Budgets." /> :
             budgets.map((b) => { const u = budgetUtilization(state, b); return (
               <div key={b.id} className="mb-3">

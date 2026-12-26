@@ -1,0 +1,976 @@
+[
+ {
+  "id": "A2-EX-01",
+  "scenario": "Fully protected borrowing",
+  "source": "Directive 028A.2 VALIDATED_FINANCIAL_EXAMPLES.csv",
+  "note": "028A.2 ex.1: 45k-30k",
+  "input": {
+   "asOf": "2026-01-15",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 4500000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 3000000,
+     "classification": "personal_borrowing"
+    }
+   ],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 16
+  },
+  "expectedSafeToSpendPaise": 1500000
+ },
+ {
+  "id": "A2-EX-02",
+  "scenario": "No obligations",
+  "source": "Directive 028A.2 VALIDATED_FINANCIAL_EXAMPLES.csv",
+  "note": "ex.2",
+  "input": {
+   "asOf": "2026-01-15",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 2000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 16
+  },
+  "expectedSafeToSpendPaise": 2000000
+ },
+ {
+  "id": "A2-EX-03",
+  "scenario": "Partially protected borrowing",
+  "source": "Directive 028A.2 VALIDATED_FINANCIAL_EXAMPLES.csv",
+  "note": "ex.3",
+  "input": {
+   "asOf": "2026-01-15",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 4500000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 3000000,
+     "classification": "personal_borrowing",
+     "protectionMode": "explicit_partial",
+     "protectedPaise": 1000000
+    }
+   ],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 16
+  },
+  "expectedSafeToSpendPaise": 3500000
+ },
+ {
+  "id": "A2-EX-04",
+  "scenario": "Partial repayment 10k principal (ORB-142 after)",
+  "source": "Directive 028A.2 VALIDATED_FINANCIAL_EXAMPLES.csv",
+  "note": "ex.4",
+  "input": {
+   "asOf": "2026-01-15",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 3500000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 2000000,
+     "classification": "personal_borrowing"
+    }
+   ],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 16
+  },
+  "expectedSafeToSpendPaise": 1500000
+ },
+ {
+  "id": "A2-EX-05",
+  "scenario": "Full settlement",
+  "source": "Directive 028A.2 VALIDATED_FINANCIAL_EXAMPLES.csv",
+  "note": "ex.5",
+  "input": {
+   "asOf": "2026-01-15",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 1500000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 0,
+     "classification": "personal_borrowing"
+    }
+   ],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 16
+  },
+  "expectedSafeToSpendPaise": 1500000
+ },
+ {
+  "id": "A2-EX-06",
+  "scenario": "Borrowed money already spent",
+  "source": "Directive 028A.2 VALIDATED_FINANCIAL_EXAMPLES.csv",
+  "note": "ex.6 shortfall",
+  "input": {
+   "asOf": "2026-01-15",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 500000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 3000000,
+     "classification": "personal_borrowing"
+    }
+   ],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 16
+  },
+  "expectedSafeToSpendPaise": -2500000
+ },
+ {
+  "id": "A2-EX-07",
+  "scenario": "Receivable uncollected excluded",
+  "source": "Directive 028A.2 VALIDATED_FINANCIAL_EXAMPLES.csv",
+  "note": "ex.7",
+  "input": {
+   "asOf": "2026-01-15",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 1000000,
+     "eligible": true
+    },
+    {
+     "id": "a2",
+     "kind": "receivable",
+     "grossPaise": 2000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 16
+  },
+  "expectedSafeToSpendPaise": 1000000
+ },
+ {
+  "id": "A2-EX-08",
+  "scenario": "Receivable collected",
+  "source": "Directive 028A.2 VALIDATED_FINANCIAL_EXAMPLES.csv",
+  "note": "ex.8",
+  "input": {
+   "asOf": "2026-01-15",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 3000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 16
+  },
+  "expectedSafeToSpendPaise": 3000000
+ },
+ {
+  "id": "A2-EX-09",
+  "scenario": "Long-term EMI horizon only",
+  "source": "Directive 028A.2 VALIDATED_FINANCIAL_EXAMPLES.csv",
+  "note": "ex.9",
+  "input": {
+   "asOf": "2026-01-15",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 6000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 16400000,
+     "classification": "emi",
+     "instalments": [
+      {
+       "id": "i1",
+       "dueOn": "2026-01-20",
+       "amountPaise": 870000
+      },
+      {
+       "id": "i2",
+       "dueOn": "2026-02-20",
+       "amountPaise": 870000
+      }
+     ]
+    }
+   ],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 16
+  },
+  "expectedSafeToSpendPaise": 5130000
+ },
+ {
+  "id": "A2-EX-10",
+  "scenario": "Overdue EMI one instalment",
+  "source": "Directive 028A.2 VALIDATED_FINANCIAL_EXAMPLES.csv",
+  "note": "ex.10 ORB-144",
+  "input": {
+   "asOf": "2026-01-15",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 6000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 16400000,
+     "classification": "emi",
+     "instalments": [
+      {
+       "id": "i1",
+       "dueOn": "2025-12-20",
+       "amountPaise": 870000
+      },
+      {
+       "id": "i2",
+       "dueOn": "2026-01-20",
+       "amountPaise": 870000
+      }
+     ]
+    }
+   ],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 16
+  },
+  "expectedSafeToSpendPaise": 4260000
+ },
+ {
+  "id": "A2-EX-11",
+  "scenario": "Multiple missed instalments",
+  "source": "Directive 028A.2 VALIDATED_FINANCIAL_EXAMPLES.csv",
+  "note": "ex.11",
+  "input": {
+   "asOf": "2026-01-15",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 6000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 16400000,
+     "classification": "emi",
+     "instalments": [
+      {
+       "id": "i1",
+       "dueOn": "2025-11-20",
+       "amountPaise": 870000
+      },
+      {
+       "id": "i2",
+       "dueOn": "2025-12-20",
+       "amountPaise": 870000
+      },
+      {
+       "id": "i3",
+       "dueOn": "2026-01-20",
+       "amountPaise": 870000
+      }
+     ]
+    }
+   ],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 16
+  },
+  "expectedSafeToSpendPaise": 3390000
+ },
+ {
+  "id": "A2-EX-12",
+  "scenario": "Partial overdue repayment",
+  "source": "Directive 028A.2 VALIDATED_FINANCIAL_EXAMPLES.csv",
+  "note": "ex.12",
+  "input": {
+   "asOf": "2026-01-15",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 6000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 16400000,
+     "classification": "emi",
+     "instalments": [
+      {
+       "id": "i1",
+       "dueOn": "2025-12-20",
+       "amountPaise": 870000,
+       "paidPaise": 500000
+      },
+      {
+       "id": "i2",
+       "dueOn": "2026-01-20",
+       "amountPaise": 870000
+      }
+     ]
+    }
+   ],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 16
+  },
+  "expectedSafeToSpendPaise": 4760000
+ },
+ {
+  "id": "A2-EX-13",
+  "scenario": "Interest-only payment",
+  "source": "Directive 028A.2 VALIDATED_FINANCIAL_EXAMPLES.csv",
+  "note": "ex.13 interest does not reduce principal protection",
+  "input": {
+   "asOf": "2026-01-15",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 6000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 16400000,
+     "classification": "emi",
+     "instalments": [
+      {
+       "id": "i1",
+       "dueOn": "2026-01-20",
+       "amountPaise": 870000
+      }
+     ]
+    }
+   ],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 16
+  },
+  "expectedSafeToSpendPaise": 5130000
+ },
+ {
+  "id": "A2-EX-14",
+  "scenario": "Late fee commitment",
+  "source": "Directive 028A.2 VALIDATED_FINANCIAL_EXAMPLES.csv",
+  "note": "ex.14",
+  "input": {
+   "asOf": "2026-01-15",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 6000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 16400000,
+     "classification": "emi",
+     "instalments": [
+      {
+       "id": "i1",
+       "dueOn": "2026-01-20",
+       "amountPaise": 870000
+      }
+     ]
+    }
+   ],
+   "reserves": [],
+   "commitments": [
+    {
+     "id": "c1",
+     "occurrenceId": "c1-occ",
+     "amountPaise": 50000,
+     "dueOn": "2026-01-20"
+    }
+   ],
+   "remainingDays": 16
+  },
+  "expectedSafeToSpendPaise": 5080000
+ },
+ {
+  "id": "A2-EX-15",
+  "scenario": "Accelerated loan explicitly payable",
+  "source": "Directive 028A.2 VALIDATED_FINANCIAL_EXAMPLES.csv",
+  "note": "ex.15",
+  "input": {
+   "asOf": "2026-01-15",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 9000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 6000000,
+     "classification": "long_term_loan",
+     "accelerated": true
+    }
+   ],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 16
+  },
+  "expectedSafeToSpendPaise": 3000000
+ },
+ {
+  "id": "A2-EX-16",
+  "scenario": "Overlap linked reserve (ORB-143a)",
+  "source": "Directive 028A.2 VALIDATED_FINANCIAL_EXAMPLES.csv",
+  "note": "ex.16",
+  "input": {
+   "asOf": "2026-01-15",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 9000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 3000000,
+     "classification": "personal_borrowing"
+    }
+   ],
+   "reserves": [
+    {
+     "id": "r1",
+     "amountPaise": 1000000,
+     "status": "active",
+     "obligationId": "o1"
+    }
+   ],
+   "commitments": [
+    {
+     "id": "c1",
+     "occurrenceId": "c1-occ",
+     "amountPaise": 1200000,
+     "dueOn": "2026-01-20"
+    }
+   ],
+   "remainingDays": 16
+  },
+  "expectedSafeToSpendPaise": 4800000
+ },
+ {
+  "id": "A2-EX-17",
+  "scenario": "Overlap independent reserve (ORB-143b)",
+  "source": "Directive 028A.2 VALIDATED_FINANCIAL_EXAMPLES.csv",
+  "note": "ex.17",
+  "input": {
+   "asOf": "2026-01-15",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 9000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 3000000,
+     "classification": "personal_borrowing"
+    }
+   ],
+   "reserves": [
+    {
+     "id": "r1",
+     "amountPaise": 1000000,
+     "status": "active"
+    }
+   ],
+   "commitments": [
+    {
+     "id": "c1",
+     "occurrenceId": "c1-occ",
+     "amountPaise": 1200000,
+     "dueOn": "2026-01-20"
+    }
+   ],
+   "remainingDays": 16
+  },
+  "expectedSafeToSpendPaise": 3800000
+ },
+ {
+  "id": "A2-EX-18",
+  "scenario": "Multiple reserves linked same obligation",
+  "source": "Directive 028A.2 VALIDATED_FINANCIAL_EXAMPLES.csv",
+  "note": "ex.18",
+  "input": {
+   "asOf": "2026-01-15",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 9000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 3000000,
+     "classification": "personal_borrowing"
+    }
+   ],
+   "reserves": [
+    {
+     "id": "r1",
+     "amountPaise": 1000000,
+     "status": "active",
+     "obligationId": "o1"
+    },
+    {
+     "id": "r2",
+     "amountPaise": 1500000,
+     "status": "active",
+     "obligationId": "o1"
+    }
+   ],
+   "commitments": [],
+   "remainingDays": 16
+  },
+  "expectedSafeToSpendPaise": 6000000
+ },
+ {
+  "id": "A2-EX-19",
+  "scenario": "Linked reserve exceeds protected",
+  "source": "Directive 028A.2 VALIDATED_FINANCIAL_EXAMPLES.csv",
+  "note": "ex.19 structured interpretation: protected 20k, linked 30k, max=30k (source note 'max=30' preserved; a 35k reserve would contradict the approved 60k result)",
+  "input": {
+   "asOf": "2026-01-15",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 9000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 3000000,
+     "classification": "personal_borrowing",
+     "protectionMode": "explicit_partial",
+     "protectedPaise": 2000000
+    }
+   ],
+   "reserves": [
+    {
+     "id": "r1",
+     "amountPaise": 3000000,
+     "status": "active",
+     "obligationId": "o1"
+    }
+   ],
+   "commitments": [],
+   "remainingDays": 16
+  },
+  "expectedSafeToSpendPaise": 6000000
+ },
+ {
+  "id": "A2-EX-20",
+  "scenario": "Released reserve excluded",
+  "source": "Directive 028A.2 VALIDATED_FINANCIAL_EXAMPLES.csv",
+  "note": "ex.20",
+  "input": {
+   "asOf": "2026-01-15",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 5000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 1000000,
+     "classification": "personal_borrowing"
+    }
+   ],
+   "reserves": [
+    {
+     "id": "r1",
+     "amountPaise": 1500000,
+     "status": "released"
+    }
+   ],
+   "commitments": [],
+   "remainingDays": 16
+  },
+  "expectedSafeToSpendPaise": 4000000
+ },
+ {
+  "id": "A2-EX-21",
+  "scenario": "Emergency independent reserve",
+  "source": "Directive 028A.2 VALIDATED_FINANCIAL_EXAMPLES.csv",
+  "note": "ex.21",
+  "input": {
+   "asOf": "2026-01-15",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 8000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [],
+   "reserves": [
+    {
+     "id": "r1",
+     "amountPaise": 2500000,
+     "status": "active",
+     "purpose": "emergency"
+    }
+   ],
+   "commitments": [],
+   "remainingDays": 16
+  },
+  "expectedSafeToSpendPaise": 5500000
+ },
+ {
+  "id": "A2-EX-22",
+  "scenario": "Credit card due in horizon",
+  "source": "Directive 028A.2 VALIDATED_FINANCIAL_EXAMPLES.csv",
+  "note": "ex.22",
+  "input": {
+   "asOf": "2026-01-15",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 4000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 1800000,
+     "classification": "credit_card_statement",
+     "statementDuePaise": 1800000,
+     "statementDueOn": "2026-01-20"
+    }
+   ],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 16
+  },
+  "expectedSafeToSpendPaise": 2200000
+ },
+ {
+  "id": "A2-EX-23",
+  "scenario": "Own-account transfer neutral",
+  "source": "Directive 028A.2 VALIDATED_FINANCIAL_EXAMPLES.csv",
+  "note": "ex.23",
+  "input": {
+   "asOf": "2026-01-15",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 2500000,
+     "eligible": true
+    },
+    {
+     "id": "a2",
+     "kind": "bank",
+     "grossPaise": 2000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 3000000,
+     "classification": "personal_borrowing"
+    }
+   ],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 16
+  },
+  "expectedSafeToSpendPaise": 1500000
+ },
+ {
+  "id": "A2-EX-24",
+  "scenario": "Restricted account excluded from liquid",
+  "source": "Directive 028A.2 VALIDATED_FINANCIAL_EXAMPLES.csv",
+  "note": "ex.24 gross 50k restricted 20k liquid 30k",
+  "input": {
+   "asOf": "2026-01-15",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 5000000,
+     "eligible": true,
+     "restrictedPaise": 2000000
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 1000000,
+     "classification": "personal_borrowing"
+    }
+   ],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 16
+  },
+  "expectedSafeToSpendPaise": 2000000
+ },
+ {
+  "id": "A2-EX-25",
+  "scenario": "Zero income / zero liquid",
+  "source": "Directive 028A.2 VALIDATED_FINANCIAL_EXAMPLES.csv",
+  "note": "ex.25",
+  "input": {
+   "asOf": "2026-01-15",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 0,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 500000,
+     "classification": "personal_borrowing"
+    }
+   ],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 16
+  },
+  "expectedSafeToSpendPaise": -500000
+ },
+ {
+  "id": "A2-EX-26",
+  "scenario": "Commitments represented in obligation not double",
+  "source": "Directive 028A.2 VALIDATED_FINANCIAL_EXAMPLES.csv",
+  "note": "ex.26 protected 20k + independent rent 5k",
+  "input": {
+   "asOf": "2026-01-15",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 7000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 2000000,
+     "classification": "personal_borrowing"
+    }
+   ],
+   "reserves": [],
+   "commitments": [
+    {
+     "id": "c1",
+     "occurrenceId": "c1-occ",
+     "amountPaise": 2000000,
+     "dueOn": "2026-01-20",
+     "coveredByObligationId": "o1"
+    },
+    {
+     "id": "c2",
+     "occurrenceId": "c2-occ",
+     "amountPaise": 500000,
+     "dueOn": "2026-01-20"
+    }
+   ],
+   "remainingDays": 16
+  },
+  "expectedSafeToSpendPaise": 4500000
+ },
+ {
+  "id": "A2-EX-27",
+  "scenario": "Reversal of repayment",
+  "source": "Directive 028A.2 VALIDATED_FINANCIAL_EXAMPLES.csv",
+  "note": "ex.27 restores ex.1 state",
+  "input": {
+   "asOf": "2026-01-15",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 4500000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 3000000,
+     "classification": "personal_borrowing"
+    }
+   ],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 16
+  },
+  "expectedSafeToSpendPaise": 1500000
+ },
+ {
+  "id": "A2-EX-28",
+  "scenario": "Two obligations overlapping reserves",
+  "source": "Directive 028A.2 VALIDATED_FINANCIAL_EXAMPLES.csv",
+  "note": "ex.28 max30+max20+5",
+  "input": {
+   "asOf": "2026-01-15",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 10000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 3000000,
+     "classification": "personal_borrowing"
+    },
+    {
+     "id": "o2",
+     "outstandingPaise": 2000000,
+     "classification": "personal_borrowing"
+    }
+   ],
+   "reserves": [
+    {
+     "id": "r1",
+     "amountPaise": 1000000,
+     "status": "active",
+     "obligationId": "o1"
+    },
+    {
+     "id": "r2",
+     "amountPaise": 500000,
+     "status": "active"
+    }
+   ],
+   "commitments": [],
+   "remainingDays": 16
+  },
+  "expectedSafeToSpendPaise": 4500000
+ }
+]

@@ -180,12 +180,25 @@ export function adaptTrueBalanceSnapshot(raw: unknown): AdaptedSnapshot {
     if (status === "active" && obligationId !== undefined && !obligationIds.has(obligationId)) {
       fail("ORPHAN_REFERENCE", `${ctx} active reserve references unknown obligation ${obligationId}`, "obligationId");
     }
+    let restrictedAccountId = optStr(r, "restrictedAccountId", ctx);
+    let restrictedOverlapPaise = optPaise(r, "restrictedOverlapPaise", ctx);
+    // ORB-241: SQL emits restrictedOverlapPaise=0 with restrictedAccountId=null
+    // for an unrestricted reserve. Normalize that exact pair to absent.
+    // This is not a global zero-drop: positive overlap without an account is
+    // rejected, and negative/malformed values already failed optPaise above.
+    if (restrictedAccountId === undefined && restrictedOverlapPaise === 0) {
+      restrictedAccountId = undefined;
+      restrictedOverlapPaise = undefined;
+    } else if (restrictedAccountId === undefined && restrictedOverlapPaise !== undefined) {
+      fail("CONTRADICTORY_INPUT",
+        `${ctx}.restrictedOverlapPaise is positive but restrictedAccountId is absent/null`,
+        "restrictedOverlapPaise");
+    }
     return { id: reqStr(r, "id", ctx), workspaceId: checkWs(r, ctx),
       amountPaise: reqPaise(r, "amountPaise", ctx), status,
       obligationId, purpose: optStr(r, "purpose", ctx) as TBReserve["purpose"],
       sourceId: optStr(r, "sourceId", ctx),
-      restrictedAccountId: optStr(r, "restrictedAccountId", ctx),
-      restrictedOverlapPaise: optPaise(r, "restrictedOverlapPaise", ctx) };
+      restrictedAccountId, restrictedOverlapPaise };
   });
 
   // A commitment may have several coverage allocations (different sources);

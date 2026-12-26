@@ -25,7 +25,7 @@ const REMAINING_DAYS = Math.round((Date.parse(HORIZON) - Date.parse(AS_OF)) / 86
 const results = [];
 const record = (name, ok, detail = '') => { results.push({ name, ok });
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? ' — ' + String(detail).slice(0, 300) : ''}`); };
-async function check(name, fn) { try { record(name, true, await fn() ?? ''); } catch (e) { record(name, false, e?.message || e); } }
+async function check(name, fn) { try { record(name, true, await fn() ?? ''); } catch (e) { record(name, false, `${e?.code ?? ''} ${e?.message || e} ${e?.details ?? ''} ${e?.hint ?? ''}`.trim()); } }
 const assert = (c, m) => { if (!c) throw new Error(m); };
 const eq = (a, b, m) => assert(Number(a) === Number(b), `${m}: got ${a}, want ${b}`);
 async function must(p, what) { const { data, error } = await p; if (error) throw new Error(`${what}: ${error.message}`); return data; }
@@ -192,12 +192,11 @@ async function main() {
       p_source_obligation_id: null, p_source_reserve_id: reserve, p_amount_paise: R(5000) }), 'coverage');
     // Covered commitment must not deduct a second time beyond the reserve.
     await computed(O, w, 'covered-commitment', { safe: 40000, eligible: 45000 });
-    const msg = await mustDeny(O.rpc('fi_allocate_coverage', { p_workspace_id: w, p_commitment_id: commit,
-      p_source_obligation_id: null, p_source_reserve_id: reserve, p_amount_paise: R(1) }), 'over-coverage')
-      .catch(async () => { // capacity errors are financial, not permission: accept any rejection
-        const { error } = await O.rpc('fi_allocate_coverage', { p_workspace_id: w, p_commitment_id: commit,
-          p_source_obligation_id: null, p_source_reserve_id: reserve, p_amount_paise: R(1) });
-        assert(error, 'over-coverage unexpectedly succeeded'); return error.message; });
+    // Capacity errors are financial, not permission denials: one call, any rejection.
+    const over = await O.rpc('fi_allocate_coverage', { p_workspace_id: w, p_commitment_id: commit,
+      p_source_obligation_id: null, p_source_reserve_id: reserve, p_amount_paise: R(1) });
+    assert(over.error, 'over-coverage unexpectedly succeeded');
+    const msg = over.error.message;
     eq(await balance(O, c), R(45000), 'cash unchanged by reserve/coverage');
     return `over-coverage rejected: ${msg}`;
   });
@@ -277,7 +276,12 @@ async function main() {
     return '6 roles x 10 tables + 3 RPCs denied; cash unchanged';
   });
 
-  await check('ORB-240 direct writes denied for owner; anonymous denied', async () => {
+  // FI-G: no privileged/service-role client is used or required. The
+  // publishable key alone (anon, no JWT) must not read FI tables or execute
+  // the owner-only snapshot RPC; owner direct writes are also denied.
+  await check('FI-G ORB-240 direct writes denied for owner; anonymous (publishable key, no service-role) denied', async () => {
+    assert(!process.env.SUPABASE_SERVICE_ROLE_KEY && !process.env.SERVICE_ROLE_KEY,
+      'service-role key must not be present in verification environment');
     const { error } = await O.from('personal_contacts')
       .insert({ workspace_id: ws, display_name: 'Hack', created_by: U.owner.id }).select('id');
     assert(error, 'owner direct insert succeeded');

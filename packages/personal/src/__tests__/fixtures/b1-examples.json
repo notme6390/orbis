@@ -1,0 +1,876 @@
+[
+ {
+  "id": "B1-EX-01",
+  "scenario": "fully protected borrowing",
+  "source": "Directive 028B.1 truebalance-examples.test.ts",
+  "note": "preserved separately from A2 set",
+  "input": {
+   "asOf": "2026-01-01",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 4500000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 3000000,
+     "protectedPaise": 3000000
+    }
+   ],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 10
+  },
+  "expectedSafeToSpendPaise": 1500000
+ },
+ {
+  "id": "B1-EX-02",
+  "scenario": "no obligations",
+  "source": "Directive 028B.1 truebalance-examples.test.ts",
+  "note": "preserved separately from A2 set",
+  "input": {
+   "asOf": "2026-01-01",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 2000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 10
+  },
+  "expectedSafeToSpendPaise": 2000000
+ },
+ {
+  "id": "B1-EX-03",
+  "scenario": "partial protection",
+  "source": "Directive 028B.1 truebalance-examples.test.ts",
+  "note": "preserved separately from A2 set",
+  "input": {
+   "asOf": "2026-01-01",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 4500000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 3000000,
+     "protectedPaise": 1000000
+    }
+   ],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 10
+  },
+  "expectedSafeToSpendPaise": 3500000
+ },
+ {
+  "id": "B1-EX-04",
+  "scenario": "partial repayment",
+  "source": "Directive 028B.1 truebalance-examples.test.ts",
+  "note": "preserved separately from A2 set",
+  "input": {
+   "asOf": "2026-01-01",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 3500000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 2000000,
+     "protectedPaise": 2000000
+    }
+   ],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 10
+  },
+  "expectedSafeToSpendPaise": 1500000
+ },
+ {
+  "id": "B1-EX-05",
+  "scenario": "full settlement",
+  "source": "Directive 028B.1 truebalance-examples.test.ts",
+  "note": "preserved separately from A2 set",
+  "input": {
+   "asOf": "2026-01-01",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 1500000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 0,
+     "protectedPaise": 0
+    }
+   ],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 10
+  },
+  "expectedSafeToSpendPaise": 1500000
+ },
+ {
+  "id": "B1-EX-06",
+  "scenario": "borrowed spent",
+  "source": "Directive 028B.1 truebalance-examples.test.ts",
+  "note": "preserved separately from A2 set",
+  "input": {
+   "asOf": "2026-01-01",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 500000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 3000000,
+     "protectedPaise": 3000000
+    }
+   ],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 10
+  },
+  "expectedSafeToSpendPaise": -2500000
+ },
+ {
+  "id": "B1-EX-07",
+  "scenario": "independent reserve",
+  "source": "Directive 028B.1 truebalance-examples.test.ts",
+  "note": "preserved separately from A2 set",
+  "input": {
+   "asOf": "2026-01-01",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 4500000,
+     "eligible": true
+    }
+   ],
+   "obligations": [],
+   "reserves": [
+    {
+     "id": "r1",
+     "amountPaise": 1000000,
+     "status": "active"
+    }
+   ],
+   "commitments": [],
+   "remainingDays": 10
+  },
+  "expectedSafeToSpendPaise": 3500000
+ },
+ {
+  "id": "B1-EX-08",
+  "scenario": "linked reserve smaller",
+  "source": "Directive 028B.1 truebalance-examples.test.ts",
+  "note": "preserved separately from A2 set",
+  "input": {
+   "asOf": "2026-01-01",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 9000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 3000000,
+     "protectedPaise": 3000000
+    }
+   ],
+   "reserves": [
+    {
+     "id": "r1",
+     "amountPaise": 1000000,
+     "status": "active",
+     "obligationId": "o1"
+    }
+   ],
+   "commitments": [
+    {
+     "id": "c1",
+     "occurrenceId": "c1-occ",
+     "amountPaise": 1200000,
+     "dueOn": "2026-01-10"
+    }
+   ],
+   "remainingDays": 10
+  },
+  "expectedSafeToSpendPaise": 4800000
+ },
+ {
+  "id": "B1-EX-09",
+  "scenario": "independent reserve overlap variant",
+  "source": "Directive 028B.1 truebalance-examples.test.ts",
+  "note": "preserved separately from A2 set",
+  "input": {
+   "asOf": "2026-01-01",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 9000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 3000000,
+     "protectedPaise": 3000000
+    }
+   ],
+   "reserves": [
+    {
+     "id": "r1",
+     "amountPaise": 1000000,
+     "status": "active"
+    }
+   ],
+   "commitments": [
+    {
+     "id": "c1",
+     "occurrenceId": "c1-occ",
+     "amountPaise": 1200000,
+     "dueOn": "2026-01-10"
+    }
+   ],
+   "remainingDays": 10
+  },
+  "expectedSafeToSpendPaise": 3800000
+ },
+ {
+  "id": "B1-EX-10",
+  "scenario": "multiple linked allocations",
+  "source": "Directive 028B.1 truebalance-examples.test.ts",
+  "note": "preserved separately from A2 set",
+  "input": {
+   "asOf": "2026-01-01",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 5000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 3000000,
+     "protectedPaise": 2000000
+    }
+   ],
+   "reserves": [
+    {
+     "id": "r1",
+     "amountPaise": 1500000,
+     "status": "active",
+     "obligationId": "o1"
+    },
+    {
+     "id": "r2",
+     "amountPaise": 1000000,
+     "status": "active",
+     "obligationId": "o1"
+    }
+   ],
+   "commitments": [],
+   "remainingDays": 10
+  },
+  "expectedSafeToSpendPaise": 2500000
+ },
+ {
+  "id": "B1-EX-11",
+  "scenario": "emergency reserve",
+  "source": "Directive 028B.1 truebalance-examples.test.ts",
+  "note": "preserved separately from A2 set",
+  "input": {
+   "asOf": "2026-01-01",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 6000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [],
+   "reserves": [
+    {
+     "id": "r1",
+     "amountPaise": 2500000,
+     "status": "active"
+    }
+   ],
+   "commitments": [],
+   "remainingDays": 10
+  },
+  "expectedSafeToSpendPaise": 3500000
+ },
+ {
+  "id": "B1-EX-12",
+  "scenario": "commitment only",
+  "source": "Directive 028B.1 truebalance-examples.test.ts",
+  "note": "preserved separately from A2 set",
+  "input": {
+   "asOf": "2026-01-01",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 3000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [],
+   "reserves": [],
+   "commitments": [
+    {
+     "id": "c1",
+     "occurrenceId": "c1-occ",
+     "amountPaise": 800000,
+     "dueOn": "2026-01-10"
+    }
+   ],
+   "remainingDays": 10
+  },
+  "expectedSafeToSpendPaise": 2200000
+ },
+ {
+  "id": "B1-EX-13",
+  "scenario": "two obligations",
+  "source": "Directive 028B.1 truebalance-examples.test.ts",
+  "note": "preserved separately from A2 set",
+  "input": {
+   "asOf": "2026-01-01",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 10000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 3000000,
+     "protectedPaise": 3000000
+    },
+    {
+     "id": "o2",
+     "outstandingPaise": 2000000,
+     "protectedPaise": 2000000
+    }
+   ],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 10
+  },
+  "expectedSafeToSpendPaise": 5000000
+ },
+ {
+  "id": "B1-EX-14",
+  "scenario": "zero cash debt",
+  "source": "Directive 028B.1 truebalance-examples.test.ts",
+  "note": "preserved separately from A2 set",
+  "input": {
+   "asOf": "2026-01-01",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 0,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 1000000,
+     "protectedPaise": 1000000
+    }
+   ],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 10
+  },
+  "expectedSafeToSpendPaise": -1000000
+ },
+ {
+  "id": "B1-EX-15",
+  "scenario": "negative shortfall",
+  "source": "Directive 028B.1 truebalance-examples.test.ts",
+  "note": "preserved separately from A2 set",
+  "input": {
+   "asOf": "2026-01-01",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 1000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 3000000,
+     "protectedPaise": 3000000
+    }
+   ],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 10
+  },
+  "expectedSafeToSpendPaise": -2000000
+ },
+ {
+  "id": "B1-EX-16",
+  "scenario": "small amounts",
+  "source": "Directive 028B.1 truebalance-examples.test.ts",
+  "note": "preserved separately from A2 set",
+  "input": {
+   "asOf": "2026-01-01",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 10100,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 100,
+     "protectedPaise": 100
+    }
+   ],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 10
+  },
+  "expectedSafeToSpendPaise": 10000
+ },
+ {
+  "id": "B1-EX-17",
+  "scenario": "goal allocation",
+  "source": "Directive 028B.1 truebalance-examples.test.ts",
+  "note": "preserved separately from A2 set",
+  "input": {
+   "asOf": "2026-01-01",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 4000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [],
+   "reserves": [
+    {
+     "id": "r1",
+     "amountPaise": 500000,
+     "status": "active"
+    }
+   ],
+   "commitments": [
+    {
+     "id": "c1",
+     "occurrenceId": "c1-occ",
+     "amountPaise": 500000,
+     "dueOn": "2026-01-10"
+    }
+   ],
+   "remainingDays": 10
+  },
+  "expectedSafeToSpendPaise": 3000000
+ },
+ {
+  "id": "B1-EX-18",
+  "scenario": "reserve exceeds protected",
+  "source": "Directive 028B.1 truebalance-examples.test.ts",
+  "note": "preserved separately from A2 set",
+  "input": {
+   "asOf": "2026-01-01",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 5000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 1000000,
+     "protectedPaise": 500000
+    }
+   ],
+   "reserves": [
+    {
+     "id": "r1",
+     "amountPaise": 1200000,
+     "status": "active",
+     "obligationId": "o1"
+    }
+   ],
+   "commitments": [],
+   "remainingDays": 10
+  },
+  "expectedSafeToSpendPaise": 3800000
+ },
+ {
+  "id": "B1-EX-19",
+  "scenario": "protected exceeds reserve",
+  "source": "Directive 028B.1 truebalance-examples.test.ts",
+  "note": "preserved separately from A2 set",
+  "input": {
+   "asOf": "2026-01-01",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 5000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 1000000,
+     "protectedPaise": 1000000
+    }
+   ],
+   "reserves": [
+    {
+     "id": "r1",
+     "amountPaise": 400000,
+     "status": "active",
+     "obligationId": "o1"
+    }
+   ],
+   "commitments": [],
+   "remainingDays": 10
+  },
+  "expectedSafeToSpendPaise": 4000000
+ },
+ {
+  "id": "B1-EX-20",
+  "scenario": "commitments two",
+  "source": "Directive 028B.1 truebalance-examples.test.ts",
+  "note": "preserved separately from A2 set",
+  "input": {
+   "asOf": "2026-01-01",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 5000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [],
+   "reserves": [],
+   "commitments": [
+    {
+     "id": "c1",
+     "occurrenceId": "c1-occ",
+     "amountPaise": 700000,
+     "dueOn": "2026-01-10"
+    },
+    {
+     "id": "c2",
+     "occurrenceId": "c2-occ",
+     "amountPaise": 300000,
+     "dueOn": "2026-01-10"
+    }
+   ],
+   "remainingDays": 10
+  },
+  "expectedSafeToSpendPaise": 4000000
+ },
+ {
+  "id": "B1-EX-21",
+  "scenario": "borrowing plus reserve independent",
+  "source": "Directive 028B.1 truebalance-examples.test.ts",
+  "note": "preserved separately from A2 set",
+  "input": {
+   "asOf": "2026-01-01",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 8000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 3000000,
+     "protectedPaise": 3000000
+    }
+   ],
+   "reserves": [
+    {
+     "id": "r1",
+     "amountPaise": 1000000,
+     "status": "active"
+    }
+   ],
+   "commitments": [],
+   "remainingDays": 10
+  },
+  "expectedSafeToSpendPaise": 4000000
+ },
+ {
+  "id": "B1-EX-22",
+  "scenario": "lending collected cash",
+  "source": "Directive 028B.1 truebalance-examples.test.ts",
+  "note": "preserved separately from A2 set",
+  "input": {
+   "asOf": "2026-01-01",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 5500000,
+     "eligible": true
+    }
+   ],
+   "obligations": [],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 10
+  },
+  "expectedSafeToSpendPaise": 5500000
+ },
+ {
+  "id": "B1-EX-23",
+  "scenario": "interest fee protected",
+  "source": "Directive 028B.1 truebalance-examples.test.ts",
+  "note": "preserved separately from A2 set",
+  "input": {
+   "asOf": "2026-01-01",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 4500000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 3100000,
+     "protectedPaise": 3100000
+    }
+   ],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 10
+  },
+  "expectedSafeToSpendPaise": 1400000
+ },
+ {
+  "id": "B1-EX-24",
+  "scenario": "overdue protected explicit",
+  "source": "Directive 028B.1 truebalance-examples.test.ts",
+  "note": "preserved separately from A2 set",
+  "input": {
+   "asOf": "2026-01-01",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 5000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 10000000,
+     "protectedPaise": 1500000
+    }
+   ],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 10
+  },
+  "expectedSafeToSpendPaise": 3500000
+ },
+ {
+  "id": "B1-EX-25",
+  "scenario": "accelerated full",
+  "source": "Directive 028B.1 truebalance-examples.test.ts",
+  "note": "preserved separately from A2 set",
+  "input": {
+   "asOf": "2026-01-01",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 5000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 4000000,
+     "protectedPaise": 4000000
+    }
+   ],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 10
+  },
+  "expectedSafeToSpendPaise": 1000000
+ },
+ {
+  "id": "B1-EX-26",
+  "scenario": "credit card statement",
+  "source": "Directive 028B.1 truebalance-examples.test.ts",
+  "note": "preserved separately from A2 set",
+  "input": {
+   "asOf": "2026-01-01",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 5000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [
+    {
+     "id": "o1",
+     "outstandingPaise": 2000000,
+     "protectedPaise": 2000000
+    }
+   ],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 10
+  },
+  "expectedSafeToSpendPaise": 3000000
+ },
+ {
+  "id": "B1-EX-27",
+  "scenario": "zero income reserves",
+  "source": "Directive 028B.1 truebalance-examples.test.ts",
+  "note": "preserved separately from A2 set",
+  "input": {
+   "asOf": "2026-01-01",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 2000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [],
+   "reserves": [
+    {
+     "id": "r1",
+     "amountPaise": 2000000,
+     "status": "active"
+    }
+   ],
+   "commitments": [],
+   "remainingDays": 10
+  },
+  "expectedSafeToSpendPaise": 0
+ },
+ {
+  "id": "B1-EX-28",
+  "scenario": "net worth equals safe",
+  "source": "Directive 028B.1 truebalance-examples.test.ts",
+  "note": "preserved separately from A2 set",
+  "input": {
+   "asOf": "2026-01-01",
+   "horizonEnd": "2026-01-31",
+   "accounts": [
+    {
+     "id": "a1",
+     "kind": "bank",
+     "grossPaise": 3000000,
+     "eligible": true
+    }
+   ],
+   "obligations": [],
+   "reserves": [],
+   "commitments": [],
+   "remainingDays": 10
+  },
+  "expectedSafeToSpendPaise": 3000000
+ }
+]

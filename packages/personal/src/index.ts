@@ -579,6 +579,11 @@ export function monthlyFlows(state: LedgerState, workspaceId: string, month: str
     else if (t.type === "refund") expense -= e.amountPaise;
     else if (t.type === "sale_refund") income += e.amountPaise; // negative entry on refund date (ORB-007)
     else if (t.type === "supplier_payment") expense += -e.amountPaise; // 007B.2: external cash outflow once; NOT operating expense (categorySpending excludes it)
+    else if (t.type === "transfer" && (t.interestPaise ?? 0) > 0 && t.principalPaise !== undefined) {
+      // ORB-193 receivable collection: principal is not income; only the
+      // interest portion is income, counted once on the positive cash entry.
+      if (e.amountPaise > 0) income += t.interestPaise ?? 0;
+    }
     else if (t.type === "debt_payment") {
       // Only the interest portion is an expense (ORB-001); count it once,
       // on the payment-account entry (negative), not the liability entry.
@@ -593,6 +598,7 @@ export function monthlyFlows(state: LedgerState, workspaceId: string, month: str
       else if (orig.type === "sale_refund") income += e.amountPaise;
       else if (orig.type === "supplier_payment") expense += -e.amountPaise;
       else if (orig.type === "debt_payment" && e.amountPaise > 0) expense -= orig.interestPaise ?? 0;
+      else if (orig.type === "transfer" && (orig.interestPaise ?? 0) > 0 && orig.principalPaise !== undefined && e.amountPaise < 0) income -= orig.interestPaise ?? 0;
     }
   }
   assertPaise(income, "monthly income"); assertPaise(expense, "monthly expenses");

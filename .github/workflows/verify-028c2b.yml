@@ -1,0 +1,84 @@
+name: verify-028c2b-concurrency
+on:
+  push:
+    branches: [verify/028c2b-concurrency]
+    paths:
+      - .github/workflows/verify-028c2b.yml
+      - supabase/migrations/20261226000100_directive_028c1_financial_intelligence.sql
+      - supabase/tests/directive-028c1c-concurrency.mjs
+      - supabase/tests/directive-028c2b-statement-pg.mjs
+      - supabase/tests/directive-028c2b-upgrade-pg.mjs
+      - packages/personal/src/truebalance/**
+permissions:
+  contents: read
+jobs:
+  postgres16:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: ci-local-only
+          POSTGRES_DB: orbis_concurrency_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:ci-local-only@localhost:5432/orbis_concurrency_test
+      ORBIS_CONCURRENCY_ISOLATED: "1"
+      PGPASSWORD: ci-local-only
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Install pinned drivers (runner only, outside repo)
+        run: |
+          mkdir -p /tmp/verify-deps && cd /tmp/verify-deps && npm init -y >/dev/null && npm install --no-save typescript@5.9.3
+          cd "$GITHUB_WORKSPACE/supabase/tests" && npm init -y >/dev/null && npm install --no-save pg@8.13.1
+      - name: Compile exact reviewed TrueBalance source
+        run: |
+          sha256sum packages/personal/src/truebalance/*.ts supabase/migrations/20261226000100_directive_028c1_financial_intelligence.sql
+          /tmp/verify-deps/node_modules/.bin/tsc packages/personal/src/truebalance/snapshot.ts --outDir /tmp/tb --module commonjs --target es2022 --moduleResolution node --skipLibCheck
+          ls /tmp/tb
+      - name: Cluster roles once + DB A fresh 1-18 (ORB-230/231)
+        run: |
+          psql "postgres://postgres:ci-local-only@localhost:5432/postgres" -v ON_ERROR_STOP=1 <<'SQL'
+          do $$ begin
+            if not exists (select from pg_roles where rolname='anon') then create role anon; end if;
+            if not exists (select from pg_roles where rolname='authenticated') then create role authenticated; end if;
+            if not exists (select from pg_roles where rolname='service_role') then create role service_role; end if;
+          end $$;
+          SQL
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
+          create schema auth;
+          create table auth.users(id uuid primary key, email text, raw_user_meta_data jsonb default '{}');
+          create or replace function auth.uid() returns uuid language sql stable as
+          $$ select nullif(current_setting('test.uid', true), '')::uuid $$;
+          grant usage on schema auth to anon, authenticated, service_role;
+          SQL
+          for f in supabase/migrations/*.sql; do echo "== $f"; psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -q -f "$f"; done
+          psql "$DATABASE_URL" -Atc "show server_version"
+          psql "$DATABASE_URL" -Atc "select count(*) from pg_tables where schemaname='public' and rowsecurity"
+      - name: Statement computed TrueBalance (ORB-232)
+        env: { TB_MODULE: /tmp/tb/snapshot.js }
+        run: node supabase/tests/directive-028c2b-statement-pg.mjs
+      - name: Concurrency suite (ORB-215/228/229)
+        run: node supabase/tests/directive-028c1c-concurrency.mjs
+      - name: DB B populated upgrade 17 to 18 (ORB-231)
+        run: |
+          psql "postgres://postgres:ci-local-only@localhost:5432/postgres" -v ON_ERROR_STOP=1 -c "create database orbis_upgrade_test"
+          export DATABASE_URL="postgres://postgres:ci-local-only@localhost:5432/orbis_upgrade_test"
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
+          create schema auth;
+          create table auth.users(id uuid primary key, email text, raw_user_meta_data jsonb default '{}');
+          create or replace function auth.uid() returns uuid language sql stable as
+          $$ select nullif(current_setting('test.uid', true), '')::uuid $$;
+          grant usage on schema auth to anon, authenticated, service_role;
+          SQL
+          ls supabase/migrations/*.sql | head -n 17 | while read f; do echo "== $f"; psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -q -f "$f"; done
+          node supabase/tests/directive-028c2b-upgrade-pg.mjs seed > /tmp/before.json
+          cat /tmp/before.json
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -q -f supabase/migrations/20261226000100_directive_028c1_financial_intelligence.sql
+          BEFORE_JSON=/tmp/before.json node supabase/tests/directive-028c2b-upgrade-pg.mjs verify

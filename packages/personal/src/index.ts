@@ -1604,4 +1604,296 @@ export function fiAllocateCoverage(fi: FIState, input: { commitmentId: string; r
   return next;
 }
 
+// ---------- Directive 028E.5B: FI-16 totals + FI-20 pending-submission guard ----------
+// One definition of "money to return / receive" shared by the overview KPI and
+// every People-ledger contact row: outstanding principal + interest + fees for
+// ACTIVE obligations. Payables and receivables are always reported separately,
+// never netted against each other.
+export interface FIDirectionTotals { principalPaise: Paise; interestPaise: Paise; feePaise: Paise; totalPaise: Paise }
+export interface FIContactTotals { payable: FIDirectionTotals; receivable: FIDirectionTotals }
+const emptyDirectionTotals = (): FIDirectionTotals => ({ principalPaise: 0, interestPaise: 0, feePaise: 0, totalPaise: 0 });
+export function fiObligationTotalPaise(o: Pick<FIObligation, "outstandingPaise" | "interestPaise" | "feePaise">): Paise {
+  return o.outstandingPaise + o.interestPaise + o.feePaise;
+}
+export function fiContactTotals(obligations: readonly FIObligation[], contactId: string): FIContactTotals {
+  const totals: FIContactTotals = { payable: emptyDirectionTotals(), receivable: emptyDirectionTotals() };
+  for (const o of obligations) {
+    if (o.contactId !== contactId || o.status !== "active") continue;
+    const d = totals[o.direction];
+    d.principalPaise += o.outstandingPaise; d.interestPaise += o.interestPaise; d.feePaise += o.feePaise;
+    d.totalPaise += fiObligationTotalPaise(o);
+  }
+  return totals;
+}
+export function fiOverviewTotals(obligations: readonly FIObligation[]): { toReturnPaise: Paise; toReceivePaise: Paise } {
+  let toReturnPaise = 0, toReceivePaise = 0;
+  for (const o of obligations) {
+    if (o.status !== "active") continue;
+    if (o.direction === "payable") toReturnPaise += fiObligationTotalPaise(o);
+    else toReceivePaise += fiObligationTotalPaise(o);
+  }
+  return { toReturnPaise, toReceivePaise };
+}
+
+/** FI-20/FI-22: pending-submission recovery state machine (pure, unit-tested).
+ *  One stable idempotency key per logical operation slot, bound to a HASH of
+ *  its payload (payload itself is never retained, so guard metadata can be
+ *  persisted across reload without storing financial data).
+ *  - Ambiguous failure: same payload reuses the key; changed payload blocked.
+ *  - Confirmed server success + failed refresh (saved-pending-refresh): the
+ *    slot is LOCKED. reset()/clear()/clearAll() REFUSE to remove it (FI-22:
+ *    manual reset previously minted a fresh key for the same payload — a
+ *    duplicate-write risk). Only successful reconciliation
+ *    (reconcile()/resolveAfterRefresh()) releases it, after which a
+ *    deliberate identical operation posts with a fresh key.
+ *  - Scope binds records to one workspace+user; tokens bind async completion
+ *    to the initiating record so stale responses cannot touch newer records.
+ *  - FI-23: merge() unions persisted metadata across tabs (saved protection
+ *    never downgrades, stale tabs cannot erase newer records). FI-25:
+ *    captureSaved()/resolveAfterRefresh(captured) release only the exact
+ *    submissions captured when a refresh began. */
+export type FiSubmissionBlockCode = "saved_pending_refresh" | "payload_changed";
+export class FiSubmissionBlockedError extends Error {
+  readonly code: FiSubmissionBlockCode; readonly slot: string;
+  constructor(code: FiSubmissionBlockCode, slot: string, message: string) { super(message); this.code = code; this.slot = slot; }
+}
+interface FiSubmissionRecord { key: string; fingerprint: string; savedPendingRefresh: boolean; token: string; rev: number }
+export interface FiSavedSubmissionRef { slot: string; key: string; token: string }
+/** 028E.5E.1 Task B: complete identity of an unresolved submission, captured
+ *  when the manual-reset action is presented. Reset is bound to this exact
+ *  scope+slot+key+token, never to the slot alone. */
+export interface FiPendingSubmissionRef { scope: string; slot: string; key: string; token: string }
+function fiPayloadFingerprint(payload: unknown): string {
+  const text = JSON.stringify(payload) ?? "null";
+  let h1 = 5381, h2 = 52711;
+  for (let i = 0; i < text.length; i++) { const c = text.charCodeAt(i); h1 = ((h1 * 33) ^ c) >>> 0; h2 = ((h2 * 31) + c) >>> 0; }
+  return `${text.length}:${h1.toString(36)}:${h2.toString(36)}`;
+}
+export class FiSubmissionGuard {
+  private records = new Map<string, FiSubmissionRecord>();
+  private tombstones = new Map<string, number>(); // slot -> deletion revision (FI-23)
+  private nextToken = 1;
+  private revision = 0;
+  // FI-24 (028E.5E): tokens are globally unique per guard instance (tab), not
+  // a per-tab counter — two tabs can no longer mint the same token for
+  // different keys, so a stale completion cannot clear a replacement record.
+  readonly instanceId: string;
+  constructor(readonly scope: string = "", instanceId?: string) {
+    this.instanceId = instanceId ?? `g${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
+  }
+  private identityMatches(r: FiSubmissionRecord, token?: string, key?: string): boolean {
+    return (token === undefined || token === r.token) && (key === undefined || key === r.key);
+  }
+  begin(slot: string, payload: unknown, makeKey: () => string): { key: string; token: string } {
+    const fingerprint = fiPayloadFingerprint(payload);
+    const existing = this.records.get(slot);
+    if (existing) {
+      if (existing.savedPendingRefresh) throw new FiSubmissionBlockedError("saved_pending_refresh", slot,
+        "Your transaction was saved successfully, but the latest financial information could not be loaded. Refresh to update your balance. Please do not submit the transaction again.");
+      if (existing.fingerprint !== fingerprint) throw new FiSubmissionBlockedError("payload_changed", slot,
+        "This form changed after a submission whose outcome is not yet confirmed. Retry the original values with the same key, or refresh to reconcile before entering changed values.");
+      return { key: existing.key, token: existing.token };
+    }
+    const key = makeKey(); const token = `${this.instanceId}.${this.nextToken++}`;
+    this.records.set(slot, { key, fingerprint, savedPendingRefresh: false, token, rev: ++this.revision }); this.tombstones.delete(slot);
+    return { key, token };
+  }
+  keyFor(slot: string, payload: unknown, makeKey: () => string): string { return this.begin(slot, payload, makeKey).key; }
+  /** Confirmed write, refresh failed: lock slot. Stale token = no-op. */
+  markSavedPendingRefresh(slot: string, token?: string, key?: string): boolean {
+    const r = this.records.get(slot); if (!r || !this.identityMatches(r, token, key)) return false;
+    if (!r.savedPendingRefresh) { r.savedPendingRefresh = true; r.rev = ++this.revision; }
+    return true;
+  }
+  isSavedPendingRefresh(slot: string): boolean { return this.records.get(slot)?.savedPendingRefresh ?? false; }
+  /** 028E.5E.1 Task A: record a CONFIRMED server success against the
+   *  initiating submission's original scope and complete identity,
+   *  immediately — before lock release, refresh, or any UI generation check.
+   *  A workspace switch / sign-out / unmount during the RPC therefore cannot
+   *  drop protection and let a queued equivalent submission execute. If the
+   *  record was removed while the RPC was in flight it is recreated as
+   *  saved-pending-refresh; a replacement record (different key/token) is
+   *  preserved untouched and false is returned. Metadata only. */
+  recordConfirmedSave(slot: string, payload: unknown, key: string, token: string): boolean {
+    const r = this.records.get(slot);
+    if (r) {
+      if (!this.identityMatches(r, token, key)) return false; // preserve replacement
+      if (!r.savedPendingRefresh) { r.savedPendingRefresh = true; r.rev = ++this.revision; }
+      return true;
+    }
+    this.records.set(slot, { key, fingerprint: fiPayloadFingerprint(payload), savedPendingRefresh: true, token, rev: ++this.revision });
+    this.tombstones.delete(slot);
+    return true;
+  }
+  /** 028E.5E.1 Task B: capture the complete identity of the unresolved
+   *  record a manual reset would target. Null when absent or confirmed
+   *  saved (no reset is ever offered for a confirmed save, FI-22). */
+  capturePending(slot: string): FiPendingSubmissionRef | null {
+    const r = this.records.get(slot);
+    if (!r || r.savedPendingRefresh) return null;
+    return { scope: this.scope, slot, key: r.key, token: r.token };
+  }
+  /** 028E.5E.1 Task B: identity-bound manual reset. Refuses foreign scope,
+   *  confirmed saves, and stale actions whose record was cancelled,
+   *  reconciled, saved or replaced since capture. Callers re-read shared
+   *  storage (merge) before invoking. */
+  resetIdentity(ref: FiPendingSubmissionRef): boolean {
+    if (ref.scope !== this.scope) return false;
+    return this.clear(ref.slot, ref.token, ref.key);
+  }
+  /** FI-23 (028E.5E): authoritative revalidation immediately before executing
+   *  a (possibly queued) submission, after re-reading shared storage inside
+   *  the lock. Rejects if the record was confirmed-saved, reconciled/cleared,
+   *  cancelled, superseded by a different key/token, or payload-changed —
+   *  a queued duplicate must never execute, nor silently become a new
+   *  legitimate submission. Genuinely ambiguous (unresolved, same identity)
+   *  retries validate ok and reuse the original key. */
+  validateBeforeExecute(slot: string, payload: unknown, key: string, token: string): { ok: true } | { ok: false; reason: "saved_pending_refresh" | "reconciled_or_cancelled" | "superseded" | "payload_changed" } {
+    const r = this.records.get(slot);
+    if (!r) return { ok: false, reason: "reconciled_or_cancelled" };
+    if (r.savedPendingRefresh) return { ok: false, reason: "saved_pending_refresh" };
+    if (r.key !== key || r.token !== token) return { ok: false, reason: "superseded" };
+    if (r.fingerprint !== fiPayloadFingerprint(payload)) return { ok: false, reason: "payload_changed" };
+    return { ok: true };
+  }
+  savedSlots(): string[] { return [...this.records].filter(([, r]) => r.savedPendingRefresh).map(([s]) => s); }
+  /** FI-25: identities of saved submissions, captured when a refresh begins.
+   *  Only these exact records may be released by that refresh. */
+  captureSaved(): FiSavedSubmissionRef[] {
+    return [...this.records].filter(([, r]) => r.savedPendingRefresh).map(([slot, r]) => ({ slot, key: r.key, token: r.token }));
+  }
+  /** ONLY release path for a confirmed saved submission: reconciliation.
+   *  Token-bound when a token is supplied (FI-24/FI-25). */
+  reconcile(slot: string, token?: string, key?: string): boolean {
+    const r = this.records.get(slot); if (!r?.savedPendingRefresh) return false;
+    if (!this.identityMatches(r, token, key)) return false;
+    this.records.delete(slot); this.tombstones.set(slot, ++this.revision); return true;
+  }
+  /** FI-25 scoped release: with captured refs, releases only records that
+   *  still match slot+key+token — submissions saved after the refresh began,
+   *  or replaced since capture, stay protected. Without refs (legacy callers)
+   *  releases all currently-saved slots. */
+  resolveAfterRefresh(captured?: readonly FiSavedSubmissionRef[]): string[] {
+    if (!captured) return this.savedSlots().filter((s) => this.reconcile(s));
+    const released: string[] = [];
+    for (const ref of captured) {
+      const r = this.records.get(ref.slot);
+      if (r?.savedPendingRefresh && r.key === ref.key && r.token === ref.token && this.reconcile(ref.slot, ref.token, ref.key)) released.push(ref.slot);
+    }
+    return released;
+  }
+  /** Success-path clear. REFUSES confirmed saved records (FI-22) and stale tokens. */
+  clear(slot: string, token?: string, key?: string): boolean {
+    const r = this.records.get(slot);
+    if (!r || r.savedPendingRefresh || !this.identityMatches(r, token, key)) return false;
+    this.records.delete(slot); this.tombstones.set(slot, ++this.revision); return true;
+  }
+  /** Manual reset: only for unresolved/ambiguous records, never confirmed saves. */
+  reset(slot: string, token?: string, key?: string): boolean { return this.clear(slot, token, key); }
+  /** Clears unresolved records only; confirmed saved protection survives. */
+  clearAll(): void { for (const [slot, r] of this.records) if (!r.savedPendingRefresh) { this.records.delete(slot); this.tombstones.set(slot, ++this.revision); } }
+  /** Metadata only (slot, key, payload hash, flag, seq/rev) — no payload/financial data. */
+  serialize(): string {
+    return JSON.stringify({ v: 2, scope: this.scope, revision: this.revision, records: [...this.records].map(([slot, r]) => ({ slot, key: r.key, fingerprint: r.fingerprint, savedPendingRefresh: r.savedPendingRefresh, token: r.token, rev: r.rev })), tombstones: [...this.tombstones].map(([slot, rev]) => ({ slot, rev })) });
+  }
+  /** FI-23 cross-tab merge: union another tab's persisted metadata into this
+   *  guard without ever downgrading protection. A confirmed-saved record
+   *  always wins over an unresolved one; otherwise the higher revision wins
+   *  (key order breaks ties deterministically so tabs converge). Records only
+   *  present locally are preserved — a stale tab merging before it persists
+   *  can therefore never erase a newer tab's protected record. Scope mismatch
+   *  (different workspace/user) is ignored. Returns records changed. */
+  merge(json: string | null | undefined): number {
+    let changed = 0;
+    try {
+      const data = JSON.parse(json ?? "") as { scope?: string; revision?: number; records?: { slot: string; key: string; fingerprint: string; savedPendingRefresh: boolean; token?: string; seq?: number; rev?: number }[] };
+      if (data.scope !== this.scope || !Array.isArray(data.records)) return 0;
+      const tombs = (data as { tombstones?: { slot: string; rev: number }[] }).tombstones;
+      if (Array.isArray(tombs)) for (const t of tombs) {
+        if (!t.slot || typeof t.rev !== "number") continue;
+        const local = this.records.get(t.slot);
+        if (local && t.rev >= local.rev) { this.records.delete(t.slot); changed++; }
+        if (t.rev > (this.tombstones.get(t.slot) ?? -1)) this.tombstones.set(t.slot, t.rev);
+        if (t.rev > this.revision) this.revision = t.rev;
+      }
+      for (const inc of data.records) {
+        if (!inc.slot || !inc.key || !inc.fingerprint) continue;
+        const incoming: FiSubmissionRecord = { key: inc.key, fingerprint: inc.fingerprint, savedPendingRefresh: !!inc.savedPendingRefresh, token: inc.token ?? `${inc.key}:legacy${inc.seq ?? 0}`, rev: inc.rev ?? 0 };
+        if ((this.tombstones.get(inc.slot) ?? -1) >= (inc.rev ?? 0)) continue; // deleted newer than this record
+        const local = this.records.get(inc.slot);
+        if (!local) { this.records.set(inc.slot, incoming); changed++; }
+        else if (incoming.savedPendingRefresh && !local.savedPendingRefresh) { this.records.set(inc.slot, incoming); changed++; }
+        else if (local.savedPendingRefresh && !incoming.savedPendingRefresh) { /* never downgrade */ }
+        else if (incoming.rev > local.rev || (incoming.rev === local.rev && incoming.key > local.key)) { this.records.set(inc.slot, incoming); changed++; }
+        const adopted = this.records.get(inc.slot)!; if (adopted.rev > (this.tombstones.get(inc.slot) ?? -1)) this.tombstones.delete(inc.slot);
+        if (adopted.rev > this.revision) this.revision = adopted.rev;
+      }
+      if (typeof data.revision === "number" && data.revision > this.revision) this.revision = data.revision;
+    } catch { /* corrupted metadata: keep local protection rather than crash */ }
+    return changed;
+  }
+  static restore(scope: string, json: string | null | undefined): FiSubmissionGuard {
+    const g = new FiSubmissionGuard(scope);
+    g.merge(json);
+    return g;
+  }
+}
+
+
+/** FI-23/FI-24 (028E.5E): production submission coordinator used by the Money
+ *  component. The RPC is invoked ONLY after acquiring the per-slot lock,
+ *  re-reading shared storage (sync) and revalidating the complete submission
+ *  identity (scope guard + slot + key + token + payload fingerprint) plus
+ *  workspace/user generation (isCurrent). A submission queued behind another
+ *  tab therefore cannot execute after that tab confirmed-saved (refresh
+ *  failed), reconciled, or superseded it. Without Web Locks, withLock runs
+ *  inline: storage revalidation still applies at execution time, but two
+ *  tabs can race between validation and RPC — server-side idempotency (where
+ *  the RPC accepts a key) remains the authoritative defence; no universal
+ *  exactly-once claim is made. */
+export type FiGuardedOutcome =
+  | { status: "saved" }
+  | { status: "saved_pending_refresh" }
+  | { status: "blocked"; reason: string }
+  | { status: "stale" }
+  | { status: "failed"; error: unknown };
+export async function fiExecuteGuardedSubmission(args: {
+  guard: FiSubmissionGuard; slot: string; payload: unknown; key: string; token: string;
+  sync: () => void; persist: () => void;
+  withLock: <T>(run: () => Promise<T>) => Promise<T>;
+  isCurrent: () => boolean;
+  run: (key: string) => Promise<unknown>;
+  refresh: () => Promise<void>;
+  onRunSuccess?: () => void;
+}): Promise<FiGuardedOutcome> {
+  return args.withLock(async (): Promise<FiGuardedOutcome> => {
+    args.sync(); // re-read shared storage AFTER acquiring the lock
+    if (!args.isCurrent()) return { status: "stale" };
+    const verdict = args.guard.validateBeforeExecute(args.slot, args.payload, args.key, args.token);
+    if (!verdict.ok) { args.persist(); return { status: "blocked", reason: verdict.reason }; }
+    try { await args.run(args.key); }
+    catch (error) { return { status: "failed", error }; } // ambiguous: record+key preserved for same-key retry
+    // 028E.5E.1 Task A: confirmed success is recorded against the original
+    // scope+identity IMMEDIATELY, inside the lock and before refresh or any
+    // UI generation check. Outcome recording is thereby separated from UI
+    // updates: a workspace switch / sign-out / unmount during the RPC can
+    // no longer return "stale" without protection and let a queued
+    // equivalent submission execute. Only UI effects below are gated on
+    // isCurrent(), so a different workspace is never mutated.
+    args.sync(); args.guard.recordConfirmedSave(args.slot, args.payload, args.key, args.token); args.persist();
+    if (!args.isCurrent()) return { status: "stale" }; // saved + protected; UI untouched
+    args.onRunSuccess?.();
+    try {
+      await args.refresh();
+      if (!args.isCurrent()) return { status: "stale" }; // protection remains for reconciliation
+      args.sync(); args.guard.reconcile(args.slot, args.token, args.key); args.persist();
+      return { status: "saved" };
+    } catch {
+      if (!args.isCurrent()) return { status: "stale" }; // protection already recorded above
+      args.sync(); args.guard.recordConfirmedSave(args.slot, args.payload, args.key, args.token); args.persist();
+      return { status: "saved_pending_refresh" };
+    }
+  });
+}
+
 export * from "./truebalance/index";

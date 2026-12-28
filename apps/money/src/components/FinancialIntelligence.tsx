@@ -226,7 +226,7 @@ export function FinancialIntelligence({ state, ws, metrics, applyLedger, onConne
   // 028E.5E.1 Task A: unmount invalidates this component generation, so a
   // late completion cannot mutate UI after unmount/remount. Confirmed-save
   // protection is recorded by the coordinator regardless (original scope).
-  useEffect(() => () => { generationRef.current += 1; }, []);
+  useEffect(() => () => { generationRef.current += 1; refreshCoordinatorRef.current?.invalidate(); }, []);
   const [confirmReverse, setConfirmReverse] = useState<FISettlement | null>(null);
   const [promise, setPromise] = useState<Record<string,{amount:string;date:string}>>({});
   const [cover, setCover] = useState<Record<string,{reserveId:string;amount:string}>>({});
@@ -244,11 +244,14 @@ export function FinancialIntelligence({ state, ws, metrics, applyLedger, onConne
     const today=todayIST(); const h=new Date(`${today}T00:00:00Z`); h.setUTCDate(h.getUTCDate()+30);
     const snap=await sb.rpc("fi_truebalance_snapshot",{p_workspace_id:ws,p_as_of:today,p_horizon_end:h.toISOString().slice(0,10)});
     if(generation!==generationRef.current) return;
-    if(snap.error){setSnapshot(null); setRemote(null); throw new Error(snap.error.message);}
-    setSnapshot(snap.data);
+    if(snap.error) throw new Error(snap.error.message);
+    // FI-30: stage the snapshot locally and commit it together with the
+    // dependent rows below, so partial success (snapshot ok, rows fail)
+    // never leaves snapshot and People/reserves state from different reads.
     const q=async<T,>(t:string):Promise<T[]>=>{const {data,error}=await sb.from(t).select("*").eq("workspace_id",ws); if(error) throw new Error(error.message); return (data??[]) as T[];};
     const [contacts,obs,sets,reserves,commits,covs,proms]=await Promise.all([q<ContactRow>("personal_contacts"),q<ObligationRow>("financial_obligations"),q<SettlementRow>("settlement_events"),q<ReserveRow>("reserve_allocations"),q<CommitmentRow>("financial_commitments"),q<CoverageRow>("coverage_allocations"),q<PromiseRow>("payment_promises")]);
     if(generation!==generationRef.current || forWs!==ws) return;
+    setSnapshot(snap.data);
     setRemote({
       contacts:contacts.map((c)=>({id:c.id,name:c.display_name,phone:c.phone??undefined,archived:!!c.archived_at})),
       obligations:obs.map((o)=>({id:o.id,contactId:o.contact_id??"",direction:o.direction,principalPaise:Number(o.principal_paise),outstandingPaise:Number(o.outstanding_principal_paise),interestPaise:Number(o.interest_payable_paise),feePaise:Number(o.fees_payable_paise),dueOn:o.due_on??undefined,classification:o.classification,status:o.status==="settled"?"settled":"active",createdOn:String(o.created_at).slice(0,10)})),
@@ -281,14 +284,23 @@ export function FinancialIntelligence({ state, ws, metrics, applyLedger, onConne
     busySlots.current.clear(); setPendingReset(null); setPendingSaved(submissions.savedSlots()); setBusy(false);
     if (!SUPABASE_MODE) return;
     let live = true;
+    const generation = generationRef.current;
+    // FI-30: initial loading uses the same coordinator as manual and
+    // post-mutation refresh (no duplicate snapshot probe): an initial
+    // load overlapping a confirmed mutation queues one trailing refresh
+    // that reads after the write, and a scope change rejects queued
+    // initial work while new-scope work proceeds in its own epoch.
     (async () => {
       try {
-        const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
-        const today = todayIST(); const h = new Date(`${today}T00:00:00Z`); h.setUTCDate(h.getUTCDate() + 30);
-        const { error } = await sb.rpc("fi_truebalance_snapshot", { p_workspace_id: ws, p_as_of: today, p_horizon_end: h.toISOString().slice(0, 10) });
-        if (!live) return;
-        if(error){setConnected(`Restricted: ${error.message}`); setRemote(null);} else { await loadConnected(); if(live) setConnected("Connected — owner-only Financial Intelligence via migration 18 RPCs. Changes refresh from the server."); }
-      } catch (e) { if (live) setConnected(`Unavailable: ${e instanceof Error ? e.message : "error"}`); }
+        await refreshCoordinatorRef.current!.request(async () => { await loadConnected(); });
+        if (live && generation === generationRef.current) setConnected("Connected — owner-only Financial Intelligence via migration 18 RPCs. Changes refresh from the server.");
+      } catch (e) {
+        if (live && generation === generationRef.current) {
+          const message = e instanceof Error ? e.message : "error";
+          setRemote(null); setSnapshot(null);
+          setConnected(/owner|permission|restricted|denied/i.test(message) ? `Restricted: ${message}` : `Unavailable: ${message}`);
+        }
+      }
     })();
     return () => { live = false; };
   }, [ws, actorId, loadConnected, submissions]);

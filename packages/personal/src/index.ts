@@ -1897,39 +1897,76 @@ export async function fiExecuteGuardedSubmission(args: {
 }
 
 
-/** FI-28: refresh coordination. Compatible refresh requests coalesce:
- *  while one refresh runs, further requests queue exactly ONE trailing
- *  refresh (latest task) and all queued callers settle with it. A refresh
- *  requested after a committed write therefore always executes a read that
- *  starts after that write, instead of failing or reusing a stale in-flight
- *  read. invalidate() (workspace/session change) drops queued work and
- *  makes in-flight completion non-authoritative for queued callers. */
+/** FI-28/FI-30: refresh coordination with epoch isolation.
+ *  Within one scope (epoch), compatible refresh requests coalesce: while
+ *  one refresh runs, further requests queue exactly ONE trailing refresh
+ *  (latest task) and all queued callers settle with it, so a refresh
+ *  requested after a committed write always executes a read that starts
+ *  after that write instead of failing or reusing a stale in-flight read.
+ *  invalidate() (workspace/user/session change, sign-out, unmount) starts
+ *  a new epoch: it rejects only the obsolete epoch's QUEUED work. The
+ *  obsolete epoch's already-running refresh keeps its own lane — its
+ *  completion can never reject, clear, resolve or queue work in the new
+ *  epoch, and new-epoch requests start immediately without waiting for
+ *  it. Callers must still guard state setters by epoch/scope (a running
+ *  obsolete task's own side effects are the caller's to suppress).
+ *  Refresh never replays a financial mutation: tasks are reads only. */
 export class FiRefreshCoordinator {
-  private running: Promise<void> | null = null;
-  private queued: { task: () => Promise<void>; resolve: () => void; reject: (e: unknown) => void }[] = [];
   private epoch = 0;
-  request(task: () => Promise<void>): Promise<void> {
-    if (!this.running) return this.start(task);
-    return new Promise<void>((resolve, reject) => { this.queued.push({ task, resolve, reject }); });
+  private lanes = new Map<number, {
+    running: Promise<void> | null;
+    queued: { task: () => Promise<void>; resolve: () => void; reject: (e: unknown) => void }[];
+  }>();
+  /** Current scope epoch; capture before a refresh and compare before
+   *  applying its results or errors to state. */
+  get currentEpoch(): number { return this.epoch; }
+  private lane(epoch: number) {
+    let lane = this.lanes.get(epoch);
+    if (!lane) { lane = { running: null, queued: [] }; this.lanes.set(epoch, lane); }
+    return lane;
   }
-  private start(task: () => Promise<void>): Promise<void> {
+  request(task: () => Promise<void>): Promise<void> {
     const epoch = this.epoch;
+    const lane = this.lane(epoch);
+    if (!lane.running) return this.start(epoch, lane, task);
+    return new Promise<void>((resolve, reject) => { lane.queued.push({ task, resolve, reject }); });
+  }
+  private start(epoch: number, lane: ReturnType<FiRefreshCoordinator["lane"]>, task: () => Promise<void>): Promise<void> {
     const run = (async () => { await task(); })();
-    this.running = run;
+    lane.running = run;
     const settle = () => {
-      if (this.running === run) this.running = null;
-      if (epoch !== this.epoch) { const q=this.queued; this.queued=[]; q.forEach(w=>w.reject(new Error("stale refresh scope"))); return; }
-      if (this.queued.length) {
-        const waiters = this.queued; this.queued = [];
-        const latest = waiters[waiters.length-1].task;
-        this.start(latest).then(()=>waiters.forEach(w=>w.resolve()), (e)=>waiters.forEach(w=>w.reject(e)));
+      if (lane.running === run) lane.running = null;
+      if (epoch !== this.epoch) {
+        // Obsolete lane: touch nothing outside it. Queued obsolete work
+        // was already rejected by invalidate(); reject defensively and
+        // drop the lane so it cannot affect the current epoch.
+        const q = lane.queued; lane.queued = [];
+        q.forEach((w) => w.reject(new Error("stale refresh scope")));
+        if (this.lanes.get(epoch) === lane) this.lanes.delete(epoch);
+        return;
+      }
+      if (lane.queued.length) {
+        const waiters = lane.queued; lane.queued = [];
+        const latest = waiters[waiters.length - 1].task;
+        this.start(epoch, lane, latest).then(
+          () => waiters.forEach((w) => w.resolve()),
+          (e) => waiters.forEach((w) => w.reject(e)),
+        );
       }
     };
     run.then(settle, settle);
     return run;
   }
-  invalidate(): void { this.epoch++; const q=this.queued; this.queued=[]; q.forEach(w=>w.reject(new Error("stale refresh scope"))); }
-  get inFlight(): boolean { return this.running !== null; }
+  invalidate(): void {
+    this.epoch++;
+    for (const [epoch, lane] of this.lanes) {
+      if (epoch === this.epoch) continue;
+      const q = lane.queued; lane.queued = [];
+      q.forEach((w) => w.reject(new Error("stale refresh scope")));
+      if (!lane.running) this.lanes.delete(epoch);
+    }
+  }
+  get inFlight(): boolean { return this.lanes.get(this.epoch)?.running != null; }
 }
 
 export * from "./truebalance/index";

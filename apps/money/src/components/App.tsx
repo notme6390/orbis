@@ -71,21 +71,51 @@ function MoneyApp({ user }: { user: { id: string; email: string } }) {
   // over post-write state and never fails as "already running".
   const reloadCoordinatorRef = useRef<FiRefreshCoordinator | null>(null);
   if (!reloadCoordinatorRef.current) reloadCoordinatorRef.current = new FiRefreshCoordinator();
+  // FI-30: scope generation for ledger loads. User/workspace/session
+  // changes and unmount invalidate the coordinator epoch and bump this
+  // generation, so a late loadPersonalLedger callback, result or error
+  // from a previous scope can never update the current user's state.
+  const reloadGenerationRef = useRef(0);
+  const currentUserIdRef = useRef(user.id);
+  currentUserIdRef.current = user.id;
   const reload = async () => {
     if (!SUPABASE_MODE) return;
+    const forUserId = user.id;
+    const generation = reloadGenerationRef.current;
+    const current = () => generation === reloadGenerationRef.current && forUserId === currentUserIdRef.current;
+    if (!current()) throw new Error("stale refresh scope");
     await reloadCoordinatorRef.current!.request(async () => {
       try {
         const r = await db.loadPersonalLedger(user.id, (wsId) => {
+          if (!current()) return;
           setWorkspaceId(wsId);
           setShellScope({ userId: user.id, workspaceId: wsId });
         });
+        if (!current()) return;
         setWorkspaceId(r.workspaceId); setRemote(r.state);
-      } catch (e) { setError(e instanceof Error ? e.message : "Failed to load data"); throw e; }
+      } catch (e) {
+        if (current()) setError(e instanceof Error ? e.message : "Failed to load data");
+        throw e;
+      }
     });
   };
-  useEffect(() => { setRemote(null); setShellScope(null); void reload().catch(() => undefined); },
+  useEffect(() => {
+    reloadGenerationRef.current += 1;
+    reloadCoordinatorRef.current?.invalidate();
+    setRemote(null); setShellScope(null); setError("");
+    void reload().catch(() => undefined);
+    return () => {
+      reloadGenerationRef.current += 1;
+      reloadCoordinatorRef.current?.invalidate();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [user.id]);
+  }, [user.id]);
+  const handleSignOut = async () => {
+    reloadGenerationRef.current += 1;
+    reloadCoordinatorRef.current?.invalidate();
+    setRemote(null); setShellScope(null);
+    await signOut();
+  };
 
   const apply = (next: LedgerState) => { if (!SUPABASE_MODE) setLocal(next); };
   const run = async (fn: () => Promise<void> | void, okMsg?: string) => {
@@ -100,7 +130,7 @@ function MoneyApp({ user }: { user: { id: string; email: string } }) {
     if (hydrated && SUPABASE_MODE && shellScope?.userId === user.id) {
       return (
         <Shell appName="Orbis Money" tagline="Intelligent Personal Finance" views={VIEWS} view={view} setView={setView}
-          userLabel={user.email} onSignOut={signOut} layout="sidebar" icons={VIEW_ICONS}>
+          userLabel={user.email} onSignOut={handleSignOut} layout="sidebar" icons={VIEW_ICONS}>
           <p className="eyebrow mb-3">Loading Orbis Money…</p>
           {error ? (
             <div role="alert" className="rounded-[4px] border border-red-500/40 bg-red-500/10 p-4">
@@ -108,7 +138,7 @@ function MoneyApp({ user }: { user: { id: string; email: string } }) {
               <p className="mt-1 text-sm">{error}</p>
               <div className="mt-3 flex flex-wrap gap-2">
                 <button type="button" className="btn" onClick={() => { setError(""); void reload(); }}>Retry</button>
-                <button type="button" className="btn-ghost" onClick={() => void signOut()}>Sign out</button>
+                <button type="button" className="btn-ghost" onClick={() => void handleSignOut()}>Sign out</button>
               </div>
             </div>
           ) : <Skeleton label="Loading Orbis Money" rows={4} />}
@@ -123,12 +153,12 @@ function MoneyApp({ user }: { user: { id: string; email: string } }) {
             <p className="mt-1 text-sm">{error}</p>
             <div className="mt-3 flex flex-wrap gap-2">
               <button type="button" className="btn" onClick={() => { setError(""); void reload(); }}>Retry</button>
-              <button type="button" className="btn-ghost" onClick={() => void signOut()}>Sign out</button>
+              <button type="button" className="btn-ghost" onClick={() => void handleSignOut()}>Sign out</button>
             </div>
           </div>
         ) : (<>
           <Skeleton label="Loading Orbis Money" rows={4} />
-          <button type="button" className="btn-ghost mt-4" onClick={() => void signOut()}>Sign out</button>
+          <button type="button" className="btn-ghost mt-4" onClick={() => void handleSignOut()}>Sign out</button>
         </>)}
       </main>);
   }
@@ -141,7 +171,7 @@ function MoneyApp({ user }: { user: { id: string; email: string } }) {
 
   return (
     <Shell appName="Orbis Money" tagline="Intelligent Personal Finance" views={VIEWS} view={view} setView={setView}
-      userLabel={user.email} onSignOut={signOut} layout="sidebar" icons={VIEW_ICONS}>
+      userLabel={user.email} onSignOut={handleSignOut} layout="sidebar" icons={VIEW_ICONS}>
       {error && <NoticeBanner kind="error">{error}</NoticeBanner>}
       {notice && <NoticeBanner kind="notice">{notice}</NoticeBanner>}
 

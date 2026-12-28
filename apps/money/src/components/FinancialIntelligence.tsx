@@ -1,7 +1,7 @@
 "use client";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatINR, parseRupees } from "@orbis/money";
-import { accountBalance, calculateTrueBalance, emptyFIState, fiAllocateCoverage, fiCreateCommitment, fiCreateObligation, fiCreatePromise, fiContactTotals, fiCreateReserve, fiObligationTotalPaise, fiOverviewTotals, FiSubmissionBlockedError, FiSubmissionGuard, fiExecuteGuardedSubmission, fiRecordSettlement, fiReleaseReserve, fiReverseSettlement, tryCalculateFromSnapshot, todayIST, uid, type FIState, type FIObligation, type FISettlement, type FiPendingSubmissionRef, type LedgerState, type TrueBalanceResult } from "@orbis/personal";
+import { accountBalance, calculateTrueBalance, emptyFIState, fiAllocateCoverage, fiCreateCommitment, fiCreateObligation, fiCreatePromise, fiContactTotals, fiCreateReserve, fiObligationTotalPaise, fiOverviewTotals, FiSubmissionBlockedError, FiSubmissionGuard, fiExecuteGuardedSubmission, FiRefreshCoordinator, fiRecordSettlement, fiReleaseReserve, fiReverseSettlement, tryCalculateFromSnapshot, todayIST, uid, type FIState, type FIObligation, type FISettlement, type FiPendingSubmissionRef, type LedgerState, type TrueBalanceResult } from "@orbis/personal";
 export type { FIContact, FICommitment, FIObligation, FIPromise, FIReserve, FISettlement, FIState } from "@orbis/personal";
 import { Card, EmptyState, NoticeBanner } from "@orbis/ui";
 import { supabaseBrowserClient } from "@orbis/db";
@@ -222,6 +222,7 @@ export function FinancialIntelligence({ state, ws, metrics, applyLedger, onConne
   // FI-04: generation guard — stale async responses from a previous
   // workspace/session can never repopulate current financial state.
   const generationRef=useRef(0);
+  const refreshCoordinatorRef=useRef<FiRefreshCoordinator | null>(null); if(!refreshCoordinatorRef.current) refreshCoordinatorRef.current=new FiRefreshCoordinator();
   // 028E.5E.1 Task A: unmount invalidates this component generation, so a
   // late completion cannot mutate UI after unmount/remount. Confirmed-save
   // protection is recorded by the coordinator regardless (original scope).
@@ -258,9 +259,21 @@ export function FinancialIntelligence({ state, ws, metrics, applyLedger, onConne
     });
   }, [ws]);
 
+  // FI-28: all connected refreshes (initial, mutation, manual) coalesce
+  // through one coordinator; a request during an in-flight refresh queues
+  // exactly one trailing refresh, so post-write refresh always reads after
+  // the committed write instead of failing "already running" or reading stale.
+  const refreshFinancial = useCallback(async () => {
+    const generation=generationRef.current;
+    await refreshCoordinatorRef.current!.request(async () => {
+      await loadConnected();
+      if (generation!==generationRef.current) return;
+      await onConnectedRefresh();
+    });
+  }, [loadConnected, onConnectedRefresh]);
   // Connected mode: verify owner-only snapshot access; clear on ws change.
   useEffect(() => {
-    generationRef.current+=1;
+    generationRef.current+=1; refreshCoordinatorRef.current?.invalidate();
     setConnected(""); setRemote(null); setSnapshot(null);
     setAccountId(""); setConfirmReverse(null); setSettle({}); setPromise({}); setCover({});
     setForm({ direction: "payable", contactId: "", amount: "", interest: "", dueOn: "", note: "" });
@@ -283,7 +296,7 @@ export function FinancialIntelligence({ state, ws, metrics, applyLedger, onConne
   const result = useMemo(() => {
     if (SUPABASE_MODE) {
       if (!snapshot) return { r: null, error: "Connected snapshot unavailable or access restricted" };
-      const c = tryCalculateFromSnapshot(snapshot);
+      const c = tryCalculateFromSnapshot(snapshot, { planning: { mode: "calendar_month" } });
       return c.status==="ok" ? { r: c.result, error: "" } : { r: null, error: `${c.code}: ${c.message}` };
     }
     try { return { r: computeDemoTrueBalance(state, ws, view), error: "" }; }
@@ -319,7 +332,7 @@ export function FinancialIntelligence({ state, ws, metrics, applyLedger, onConne
       sync: () => fiSyncGuard(submissions), persist: () => fiPersistGuard(submissions),
       withLock: (fn) => fiWithSlotLock(submissions.scope, slot, fn),
       isCurrent: current, run,
-      refresh: async () => { await loadConnected(); if (!current()) throw new Error("stale"); await onConnectedRefresh(); },
+      refresh: async () => { await refreshFinancial(); if (!current()) throw new Error("stale"); },
       onRunSuccess: () => clearForm?.(),
     }).then((outcome) => {
       if (!current() || outcome.status === "stale") return;
@@ -338,7 +351,7 @@ export function FinancialIntelligence({ state, ws, metrics, applyLedger, onConne
     fiSyncGuard(submissions);
     const captured = submissions.captureSaved();
     void (async () => {
-      await loadConnected(); if (generation !== generationRef.current) return; await onConnectedRefresh();
+      await refreshFinancial(); if (generation !== generationRef.current) return;
       if (generation !== generationRef.current) return;
       fiSyncGuard(submissions);
       submissions.resolveAfterRefresh(captured); syncGuardUi();

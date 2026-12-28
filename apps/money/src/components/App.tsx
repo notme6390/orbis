@@ -1,5 +1,5 @@
 "use client";
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { formatINR, parseRupees, formatPercent, toCsv, parseCsv } from "@orbis/money";
 import {
   type LedgerState, type AccountType, accountBalance, dashboardMetrics, categorySpending,
@@ -8,7 +8,7 @@ import {
   monthlyFlows, refundableRemainingPaise, createDebtWithLiability, recordDebtPayment,
   upsertBudget, createGoal, addGoalContribution, createRecurringItem, markRecurringPaid,
   migrateLegacyDebts, monthlyEquivalentPaise, parseTransactionImportRow, planTransactionImport,
-  type RecurringFrequency, isFIManagedTransaction, assertAccountMutable,
+  type RecurringFrequency, isFIManagedTransaction, assertAccountMutable, FiRefreshCoordinator,
 } from "@orbis/personal";
 import { Card, Stat, EmptyState, ProgressBar, BarChart, Skeleton, StatusStamp, NoticeBanner } from "@orbis/ui";
 import { LayoutDashboard, ArrowLeftRight, Landmark, Wallet, Target, Receipt, CreditCard, TrendingUp, ArrowUpDown, Settings as SettingsIcon } from "lucide-react";
@@ -66,15 +66,22 @@ function MoneyApp({ user }: { user: { id: string; email: string } }) {
   const [shellScope, setShellScope] = useState<{ userId: string; workspaceId: string } | null>(null);
 
   const state = SUPABASE_MODE ? remote : local;
+  // FI-28: coalesce overlapping ledger reloads; a reload requested during
+  // one queues a trailing reload so it never applies a pre-write snapshot
+  // over post-write state and never fails as "already running".
+  const reloadCoordinatorRef = useRef<FiRefreshCoordinator | null>(null);
+  if (!reloadCoordinatorRef.current) reloadCoordinatorRef.current = new FiRefreshCoordinator();
   const reload = async () => {
     if (!SUPABASE_MODE) return;
-    try {
-      const r = await db.loadPersonalLedger(user.id, (wsId) => {
-        setWorkspaceId(wsId);
-        setShellScope({ userId: user.id, workspaceId: wsId });
-      });
-      setWorkspaceId(r.workspaceId); setRemote(r.state);
-    } catch (e) { setError(e instanceof Error ? e.message : "Failed to load data"); throw e; }
+    await reloadCoordinatorRef.current!.request(async () => {
+      try {
+        const r = await db.loadPersonalLedger(user.id, (wsId) => {
+          setWorkspaceId(wsId);
+          setShellScope({ userId: user.id, workspaceId: wsId });
+        });
+        setWorkspaceId(r.workspaceId); setRemote(r.state);
+      } catch (e) { setError(e instanceof Error ? e.message : "Failed to load data"); throw e; }
+    });
   };
   useEffect(() => { setRemote(null); setShellScope(null); void reload().catch(() => undefined); },
     // eslint-disable-next-line react-hooks/exhaustive-deps

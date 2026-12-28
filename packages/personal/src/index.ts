@@ -1896,4 +1896,40 @@ export async function fiExecuteGuardedSubmission(args: {
   });
 }
 
+
+/** FI-28: refresh coordination. Compatible refresh requests coalesce:
+ *  while one refresh runs, further requests queue exactly ONE trailing
+ *  refresh (latest task) and all queued callers settle with it. A refresh
+ *  requested after a committed write therefore always executes a read that
+ *  starts after that write, instead of failing or reusing a stale in-flight
+ *  read. invalidate() (workspace/session change) drops queued work and
+ *  makes in-flight completion non-authoritative for queued callers. */
+export class FiRefreshCoordinator {
+  private running: Promise<void> | null = null;
+  private queued: { task: () => Promise<void>; resolve: () => void; reject: (e: unknown) => void }[] = [];
+  private epoch = 0;
+  request(task: () => Promise<void>): Promise<void> {
+    if (!this.running) return this.start(task);
+    return new Promise<void>((resolve, reject) => { this.queued.push({ task, resolve, reject }); });
+  }
+  private start(task: () => Promise<void>): Promise<void> {
+    const epoch = this.epoch;
+    const run = (async () => { await task(); })();
+    this.running = run;
+    const settle = () => {
+      if (this.running === run) this.running = null;
+      if (epoch !== this.epoch) { const q=this.queued; this.queued=[]; q.forEach(w=>w.reject(new Error("stale refresh scope"))); return; }
+      if (this.queued.length) {
+        const waiters = this.queued; this.queued = [];
+        const latest = waiters[waiters.length-1].task;
+        this.start(latest).then(()=>waiters.forEach(w=>w.resolve()), (e)=>waiters.forEach(w=>w.reject(e)));
+      }
+    };
+    run.then(settle, settle);
+    return run;
+  }
+  invalidate(): void { this.epoch++; const q=this.queued; this.queued=[]; q.forEach(w=>w.reject(new Error("stale refresh scope"))); }
+  get inFlight(): boolean { return this.running !== null; }
+}
+
 export * from "./truebalance/index";

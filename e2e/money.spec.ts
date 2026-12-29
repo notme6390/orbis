@@ -2,7 +2,6 @@ import { readFile } from "node:fs/promises";
 import type { Page } from "@playwright/test";
 import {
   acceptNextDialog,
-  dismissNextDialog,
   expect,
   expectAlert,
   expectNotice,
@@ -54,6 +53,31 @@ async function addTransaction(
 async function searchTransactions(page: Page, text: string): Promise<void> {
   await navTo(page, "Transactions");
   await page.getByLabel("Search", { exact: true }).fill(text);
+}
+
+async function readAccountBalance(page: Page, accountName: string): Promise<string> {
+  await navTo(page, "Accounts");
+  const card = page.locator("section").filter({
+    has: page.getByRole("heading", { name: accountName, exact: true }),
+  });
+  await expect(card).toBeVisible();
+  return (await card.locator("p.font-display").textContent())?.trim() ?? "";
+}
+
+async function readDebtOutstanding(page: Page, debtName: string): Promise<string> {
+  await navTo(page, "Debts");
+  const card = page.locator("section").filter({
+    has: page.getByRole("heading", { name: debtName, exact: true }),
+  });
+  await expect(card).toBeVisible();
+  return (await card.locator("p.font-display").textContent())?.trim() ?? "";
+}
+
+function parseInrPaise(text: string): number {
+  const normalized = text.replace(/\u2212/g, "-").replace(/[₹,\s]/g, "");
+  const num = Number(normalized);
+  if (!Number.isFinite(num)) throw new Error(`Could not parse INR amount: "${text}"`);
+  return Math.round(num * 100);
 }
 
 test.describe("Orbis Money core", () => {
@@ -115,38 +139,73 @@ test.describe("Orbis Money core", () => {
     await expect(row).toContainText("₹250");
   });
 
-  test("partial refund via prompt, then reversal preserves history", async ({ page }) => {
+  test("partial refund via financial dialog, then reversal preserves history", async ({ page }) => {
     const desc = marker("e2e-refundable");
     await page.goto("/");
+    const initialBalanceText = await readAccountBalance(page, "Demo Bank Account");
+    const initialPaise = parseInrPaise(initialBalanceText);
+
     await addTransaction(page, {
       type: "expense", amount: "200", description: desc, category: "Shopping",
     });
     await searchTransactions(page, desc);
     const row = page.locator("li").filter({ hasText: desc });
 
-    const refundDialog = acceptNextDialog(page, "50");
-    await row.getByRole("button", { name: "Refund", exact: true }).click();
-    expect(await refundDialog).toContain("Refund amount");
+    const refundBtn = row.getByRole("button", { name: "Refund", exact: true });
+    await refundBtn.click();
+    const refundDialog = page.getByRole("dialog", { name: "Record refund" });
+    await expect(refundDialog).toBeVisible();
+    await expect(refundDialog).toHaveAttribute("aria-modal", "true");
+    const refundInput = refundDialog.getByLabel(/Refund amount in ₹/);
+    await expect(refundInput).toBeVisible();
+    await expect(refundInput).toBeFocused();
+    await expect(refundInput).toHaveValue("200");
+    await refundInput.fill("50");
+    await expect(refundInput).toHaveValue("50");
+    await refundDialog.getByRole("button", { name: "Confirm", exact: true }).click();
+    await expect(refundDialog).toBeHidden();
+    await expect(refundBtn).toBeFocused();
     await expectNotice(page, "Refund recorded.");
     await searchTransactions(page, `Refund: ${desc}`);
     await expect(page.locator("li").filter({ hasText: `Refund: ${desc}` })).toContainText("₹50");
+    expect(parseInrPaise(await readAccountBalance(page, "Demo Bank Account"))).toBe(initialPaise - 15000);
 
     // Domain guard (ORB-003): an expense with active refunds cannot be
     // reversed directly — reverse the refund first, then the original.
+    await searchTransactions(page, `Refund: ${desc}`);
     const refundRow = page.locator("li").filter({ hasText: `Refund: ${desc}` });
-    const refundReverseDialog = acceptNextDialog(page, "e2e refund reversal");
     await refundRow.getByRole("button", { name: "Reverse", exact: true }).click();
-    expect(await refundReverseDialog).toContain("Reason for reversal");
+    const refundReverseDialog = page.getByRole("dialog", { name: "Reverse transaction" });
+    await expect(refundReverseDialog).toBeVisible();
+    await expect(refundReverseDialog).toHaveAttribute("aria-modal", "true");
+    const refundReasonInput = refundReverseDialog.getByLabel(/Reason for reversal/);
+    await expect(refundReasonInput).toBeVisible();
+    await expect(refundReasonInput).toBeFocused();
+    await refundReasonInput.fill("e2e refund reversal");
+    await expect(refundReasonInput).toHaveValue("e2e refund reversal");
+    await refundReverseDialog.getByRole("button", { name: "Confirm", exact: true }).click();
+    await expect(refundReverseDialog).toBeHidden();
     await expectNotice(page, "Reversal posted.");
 
     await searchTransactions(page, desc);
     const original = page.locator("li").filter({ hasText: desc })
       .filter({ hasNotText: "Refund:" }).filter({ hasNotText: "Reversal:" });
-    const reverseDialog = acceptNextDialog(page, "e2e reversal reason");
     await original.getByRole("button", { name: "Reverse", exact: true }).click();
-    expect(await reverseDialog).toContain("Reason for reversal");
+    const reverseDialog = page.getByRole("dialog", { name: "Reverse transaction" });
+    await expect(reverseDialog).toBeVisible();
+    await expect(reverseDialog).toHaveAttribute("aria-modal", "true");
+    const reverseReasonInput = reverseDialog.getByLabel(/Reason for reversal/);
+    await expect(reverseReasonInput).toBeVisible();
+    await expect(reverseReasonInput).toBeFocused();
+    await reverseReasonInput.fill("e2e reversal reason");
+    await expect(reverseReasonInput).toHaveValue("e2e reversal reason");
+    await reverseDialog.getByRole("button", { name: "Confirm", exact: true }).click();
+    await expect(reverseDialog).toBeHidden();
     await expectNotice(page, "Reversal posted.");
     await expect(original).toContainText("reversed");
+    await expect(page.locator("li").filter({ hasText: `Reversal: ${desc}` })).toHaveCount(1);
+    await expect(page.locator("li").filter({ hasText: `Reversal: Refund: ${desc}` })).toHaveCount(1);
+    expect(await readAccountBalance(page, "Demo Bank Account")).toBe(initialBalanceText);
   });
 
   test("create account, budget, goal + contribution, recurring item and debt", async ({ page }) => {
@@ -176,9 +235,19 @@ test.describe("Orbis Money core", () => {
     await page.getByRole("button", { name: "Create goal" }).click();
     await expectNotice(page, "Goal created.");
     const goalCard = page.locator("section").filter({ hasText: goal });
-    const contribution = acceptNextDialog(page, "500");
-    await goalCard.getByRole("button", { name: "Add contribution" }).click();
-    expect(await contribution).toContain("Contribution amount");
+    const contributeBtn = goalCard.getByRole("button", { name: "Add contribution" });
+    await contributeBtn.click();
+    const contributionDialog = page.getByRole("dialog", { name: "Goal contribution" });
+    await expect(contributionDialog).toBeVisible();
+    await expect(contributionDialog).toHaveAttribute("aria-modal", "true");
+    const contributionInput = contributionDialog.getByLabel(/Contribution amount in ₹/);
+    await expect(contributionInput).toBeVisible();
+    await expect(contributionInput).toBeFocused();
+    await contributionInput.fill("500");
+    await expect(contributionInput).toHaveValue("500");
+    await contributionDialog.getByRole("button", { name: "Confirm", exact: true }).click();
+    await expect(contributionDialog).toBeHidden();
+    await expect(contributeBtn).toBeFocused();
     await expectNotice(page, "Contribution recorded.");
     await expect(goalCard).toContainText("₹500 of ₹10,000");
 
@@ -305,23 +374,196 @@ test.describe("Orbis Money failure paths", () => {
     await expect(page.locator("li").filter({ hasText: desc })).toHaveCount(1);
   });
 
-  test("cancelling refund/reversal prompts changes nothing", async ({ page }) => {
+  test("cancelling refund/reversal dialogs changes nothing", async ({ page }) => {
     const desc = marker("e2e-cancel");
     await page.goto("/");
     await addTransaction(page, { type: "expense", amount: "90", description: desc });
+    const balanceBefore = await readAccountBalance(page, "Demo Bank Account");
     await searchTransactions(page, desc);
     const row = page.locator("li").filter({ hasText: desc });
+    const refundBtn = row.getByRole("button", { name: "Refund", exact: true });
+    const reverseBtn = row.getByRole("button", { name: "Reverse", exact: true });
 
-    const refundDialog = dismissNextDialog(page);
-    await row.getByRole("button", { name: "Refund", exact: true }).click();
-    await refundDialog;
-    const reverseDialog = dismissNextDialog(page);
-    await row.getByRole("button", { name: "Reverse", exact: true }).click();
-    await reverseDialog;
+    // Cancel button on Refund dialog discards entered amount and restores focus.
+    await refundBtn.click();
+    const refundDialog = page.getByRole("dialog", { name: "Record refund" });
+    await expect(refundDialog).toBeVisible();
+    await expect(refundDialog).toHaveAttribute("aria-modal", "true");
+    const refundInput = refundDialog.getByLabel(/Refund amount in ₹/);
+    await expect(refundInput).toBeFocused();
+    await refundInput.fill("50");
+    await refundDialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(refundDialog).toBeHidden();
+    await expect(refundBtn).toBeFocused();
+
+    // Escape key on Refund dialog cancels with no mutation and restores focus.
+    await refundBtn.click();
+    await expect(refundDialog).toBeVisible();
+    await refundDialog.getByLabel(/Refund amount in ₹/).fill("40");
+    await page.keyboard.press("Escape");
+    await expect(refundDialog).toBeHidden();
+    await expect(refundBtn).toBeFocused();
+
+    // Cancel button on Reverse dialog discards entered reason and restores focus.
+    await reverseBtn.click();
+    const reverseDialog = page.getByRole("dialog", { name: "Reverse transaction" });
+    await expect(reverseDialog).toBeVisible();
+    await expect(reverseDialog).toHaveAttribute("aria-modal", "true");
+    const reverseInput = reverseDialog.getByLabel(/Reason for reversal/);
+    await expect(reverseInput).toBeFocused();
+    await reverseInput.fill("cancelled reversal");
+    await reverseDialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(reverseDialog).toBeHidden();
+    await expect(reverseBtn).toBeFocused();
+
+    // Escape key on Reverse dialog cancels with no mutation and restores focus.
+    await reverseBtn.click();
+    await expect(reverseDialog).toBeVisible();
+    await reverseDialog.getByLabel(/Reason for reversal/).fill("escape reversal");
+    await page.keyboard.press("Escape");
+    await expect(reverseDialog).toBeHidden();
+    await expect(reverseBtn).toBeFocused();
 
     await searchTransactions(page, desc);
     await expect(page.locator("li").filter({ hasText: desc })).toHaveCount(1);
+    await expect(page.locator("li").filter({ hasText: `Refund: ${desc}` })).toHaveCount(0);
+    await expect(page.locator("li").filter({ hasText: `Reversal: ${desc}` })).toHaveCount(0);
     await expect(row).not.toContainText("reversed");
+    expect(await readAccountBalance(page, "Demo Bank Account")).toBe(balanceBefore);
+  });
+
+  test("EMI payment dialog: invalid amounts rejected and cancellation before confirm changes nothing", async ({ page }) => {
+    await page.goto("/");
+    const bankBefore = await readAccountBalance(page, "Demo Bank Account");
+    const cashBefore = await readAccountBalance(page, "Cash Wallet");
+    const outstandingBefore = await readDebtOutstanding(page, "Demo personal loan");
+
+    const debtCard = page.locator("section").filter({
+      has: page.getByRole("heading", { name: "Demo personal loan", exact: true }),
+    });
+    const recordBtn = debtCard.getByRole("button", { name: "Record Payment", exact: true });
+
+    // Escape on initial Record Payment dialog cancels cleanly and restores focus.
+    await recordBtn.click();
+    const paymentDialog = page.getByRole("dialog", { name: "Record Payment" });
+    await expect(paymentDialog).toBeVisible();
+    await expect(paymentDialog).toHaveAttribute("aria-modal", "true");
+    await expect(paymentDialog.getByLabel(/Pay from account/)).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(paymentDialog).toBeHidden();
+    await expect(recordBtn).toBeFocused();
+
+    // Invalid totals, interest > total, and principal > outstanding are rejected via alert.
+    for (const [total, interest, expectedMessage] of [
+      ["abc", "0", /Enter valid payment and interest amounts/],
+      ["0", "0", /Total payment must be greater than zero/],
+      ["-100", "0", /Total payment must be greater than zero/],
+      ["1000", "1500", /Interest must be between zero and the total payment/],
+      ["200000", "0", /Principal portion exceeds outstanding/],
+    ] as const) {
+      await recordBtn.click();
+      await expect(paymentDialog).toBeVisible();
+      await paymentDialog.getByLabel(/Total payment in ₹/).fill(total);
+      await paymentDialog.getByLabel(/interest portion in ₹/).fill(interest);
+      const alertPromise = acceptNextDialog(page);
+      await paymentDialog.getByRole("button", { name: "Confirm", exact: true }).click();
+      expect(await alertPromise).toMatch(expectedMessage);
+      await expect(paymentDialog).toBeHidden();
+    }
+
+    // Cancel on final Confirm payment dialog changes nothing.
+    await recordBtn.click();
+    await expect(paymentDialog).toBeVisible();
+    await selectByTextPrefix(paymentDialog.getByLabel(/Pay from account/), "Cash Wallet");
+    await paymentDialog.getByLabel(/Total payment in ₹/).fill("1000");
+    await paymentDialog.getByLabel(/interest portion in ₹/).fill("100");
+    await paymentDialog.getByRole("button", { name: "Confirm", exact: true }).click();
+
+    const confirmDialog = page.getByRole("dialog", { name: "Confirm payment" });
+    await expect(confirmDialog).toBeVisible();
+    await expect(confirmDialog).toHaveAttribute("aria-modal", "true");
+    const confirmInput = confirmDialog.getByLabel(/Type CONFIRM to proceed/);
+    await expect(confirmInput).toBeFocused();
+    await expect(confirmDialog.locator("label")).toContainText("Cash Wallet");
+    await expect(confirmDialog.locator("label")).toContainText("total ₹1,000");
+    await expect(confirmDialog.locator("label")).toContainText("interest ₹100");
+    await expect(confirmDialog.locator("label")).toContainText("principal ₹900");
+    await expect(confirmDialog.locator("label")).toContainText("remaining outstanding after payment ₹1,63,100");
+    await confirmDialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(confirmDialog).toBeHidden();
+
+    // Non-CONFIRM text in final confirmation aborts without recording payment.
+    await recordBtn.click();
+    await expect(paymentDialog).toBeVisible();
+    await selectByTextPrefix(paymentDialog.getByLabel(/Pay from account/), "Cash Wallet");
+    await paymentDialog.getByLabel(/Total payment in ₹/).fill("1000");
+    await paymentDialog.getByLabel(/interest portion in ₹/).fill("100");
+    await paymentDialog.getByRole("button", { name: "Confirm", exact: true }).click();
+    await expect(confirmDialog).toBeVisible();
+    await confirmDialog.getByLabel(/Type CONFIRM to proceed/).fill("NO");
+    await confirmDialog.getByRole("button", { name: "Confirm", exact: true }).click();
+    await expect(confirmDialog).toBeHidden();
+
+    expect(await readDebtOutstanding(page, "Demo personal loan")).toBe(outstandingBefore);
+    expect(await readAccountBalance(page, "Demo Bank Account")).toBe(bankBefore);
+    expect(await readAccountBalance(page, "Cash Wallet")).toBe(cashBefore);
+  });
+
+  test("EMI payment dialog: selects Cash Wallet, confirms principal and interest, debits selected account", async ({ page }) => {
+    await page.goto("/");
+    const bankBeforePaise = parseInrPaise(await readAccountBalance(page, "Demo Bank Account"));
+    const cashBeforePaise = parseInrPaise(await readAccountBalance(page, "Cash Wallet"));
+    const outstandingBeforePaise = parseInrPaise(await readDebtOutstanding(page, "Demo personal loan"));
+
+    const debtCard = page.locator("section").filter({
+      has: page.getByRole("heading", { name: "Demo personal loan", exact: true }),
+    });
+    await debtCard.getByRole("button", { name: "Record Payment", exact: true }).click();
+
+    const paymentDialog = page.getByRole("dialog", { name: "Record Payment" });
+    await expect(paymentDialog).toBeVisible();
+    await expect(paymentDialog).toHaveAttribute("aria-modal", "true");
+    const sourceSelect = paymentDialog.getByLabel(/Pay from account/);
+    await expect(sourceSelect).toBeFocused();
+    await selectByTextPrefix(sourceSelect, "Cash Wallet");
+    const totalInput = paymentDialog.getByLabel(/Total payment in ₹/);
+    await expect(totalInput).toHaveValue("8700");
+    await totalInput.fill("1200");
+    const interestInput = paymentDialog.getByLabel(/interest portion in ₹/);
+    await interestInput.fill("200");
+    await paymentDialog.getByRole("button", { name: "Confirm", exact: true }).click();
+
+    const confirmDialog = page.getByRole("dialog", { name: "Confirm payment" });
+    await expect(confirmDialog).toBeVisible();
+    await expect(confirmDialog).toHaveAttribute("aria-modal", "true");
+    const confirmLabel = confirmDialog.locator("label");
+    await expect(confirmLabel).toContainText("Cash Wallet (cash");
+    await expect(confirmLabel).toContainText("total ₹1,200");
+    await expect(confirmLabel).toContainText("interest ₹200");
+    await expect(confirmLabel).toContainText("principal ₹1,000");
+    await expect(confirmLabel).toContainText("remaining outstanding after payment ₹1,63,000");
+    const confirmInput = confirmDialog.getByLabel(/Type CONFIRM to proceed/);
+    await expect(confirmInput).toBeFocused();
+    await confirmInput.fill("CONFIRM");
+    await confirmDialog.getByRole("button", { name: "Confirm", exact: true }).click();
+    await expect(confirmDialog).toBeHidden();
+    await expectNotice(page, "Repayment recorded: cash out, outstanding reduced by principal, interest expensed.");
+
+    // Principal (₹1,000) reduces outstanding; total (₹1,200) debits Cash Wallet; Bank untouched.
+    expect(parseInrPaise(await readDebtOutstanding(page, "Demo personal loan"))).toBe(outstandingBeforePaise - 100000);
+    expect(parseInrPaise(await readAccountBalance(page, "Cash Wallet"))).toBe(cashBeforePaise - 120000);
+    expect(parseInrPaise(await readAccountBalance(page, "Demo Bank Account"))).toBe(bankBeforePaise);
+
+    await searchTransactions(page, "Debt payment — Demo personal loan");
+    const paymentRow = page.locator("li").filter({ hasText: "Debt payment — Demo personal loan" });
+    await expect(paymentRow).toHaveCount(1);
+    await expect(paymentRow).toContainText("debt_payment");
+    // Collapsed debt_payment row renders amountOf(t) = net entry sum (₹200 interest expense);
+    // expand row detail to verify the actual double-entry cash debit and principal credit.
+    await expect(paymentRow).toContainText("₹200");
+    await paymentRow.getByRole("button", { name: "Debt payment — Demo personal loan" }).click();
+    await expect(paymentRow).toContainText(/Cash Wallet\s*[−-]₹1,200/);
+    await expect(paymentRow).toContainText(/\+₹1,000/);
   });
 
   test("duplicate category name is rejected in settings", async ({ page }) => {

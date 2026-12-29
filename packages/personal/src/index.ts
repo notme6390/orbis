@@ -163,6 +163,27 @@ export function isCounterpartyAccount(a: FinancialAccount | undefined): boolean 
 export function assertNotCounterpartyAccount(a: FinancialAccount | undefined, action = "modify"): void {
   if (a?.isCounterparty) throw new Error(`Financial Intelligence counterparty account cannot be ${action} directly — use the People ledger workflow`);
 }
+/** FI-32: account linked to a managed legacy debt. Ordinary transfers/postings
+ * would move the liability balance without updating debt outstanding. */
+export function managedDebtForAccount(state: LedgerState, workspaceId: string, accountId: string): Debt | undefined {
+  return state.debts.find((d) => d.workspaceId === workspaceId && d.accountId === accountId && !d.archivedAt);
+}
+export const MANAGED_DEBT_ACCOUNT_MESSAGE = "This account is linked to a debt. Use Record Payment to update your outstanding balance correctly.";
+export function assertNotManagedDebtAccount(state: LedgerState, workspaceId: string, accountId: string): void {
+  if (managedDebtForAccount(state, workspaceId, accountId)) throw new Error(MANAGED_DEBT_ACCOUNT_MESSAGE);
+}
+/** FI-37: non-destructive reconciliation. Liability balance should equal
+ * -outstandingPaise. Never rewrites either figure. */
+export function debtReconciliation(state: LedgerState, debt: Debt): {
+  outstandingPaise: Paise; liabilityBalancePaise: Paise | null;
+  expectedLiabilityBalancePaise: Paise; discrepancyPaise: Paise | null; consistent: boolean;
+} {
+  const expected = -debt.outstandingPaise;
+  if (!debt.accountId) return { outstandingPaise: debt.outstandingPaise, liabilityBalancePaise: null, expectedLiabilityBalancePaise: expected, discrepancyPaise: null, consistent: false };
+  const bal = accountBalance(state, debt.accountId);
+  const disc = bal - expected;
+  return { outstandingPaise: debt.outstandingPaise, liabilityBalancePaise: bal, expectedLiabilityBalancePaise: expected, discrepancyPaise: disc, consistent: disc === 0 };
+}
 /** FI-07: FI-originated txn (explicit marker, legacy fi- key, or counterparty entry). */
 export function isFIManagedTransaction(state: LedgerState, txn: Transaction): boolean {
   if (txn.fiManaged) return true;
@@ -409,6 +430,7 @@ export function postTransaction(state: LedgerState, input: PostInput): PostResul
   const account = state.accounts.find((a) => a.id === input.accountId && a.workspaceId === input.workspaceId);
   if (!account) throw new Error("Account not found in this workspace");
   assertNotCounterpartyAccount(account, "used for generic income/expense/refund/import entries");
+  assertNotManagedDebtAccount(state, input.workspaceId, input.accountId);
   if (account.archivedAt) throw new Error("Account is archived");
   if (input.categoryId) {
     const cat = state.categories.find((c) => c.id === input.categoryId && c.workspaceId === input.workspaceId);
@@ -477,6 +499,7 @@ export function postTransfer(
     const a = state.accounts.find((x) => x.id === id && x.workspaceId === input.workspaceId);
     if (!a) throw new Error("Account not found in this workspace");
     assertNotCounterpartyAccount(a, "used in ordinary transfers");
+    assertNotManagedDebtAccount(state, input.workspaceId, id);
     if (a.archivedAt) throw new Error(`Account ${a.name} is archived`);
   }
   const next = clone(state);
@@ -901,6 +924,13 @@ export function recordDebtPayment(
     throw new Error("Linked liability account is missing or not a liability in this workspace");
   }
   if (liability.archivedAt) throw new Error("Linked liability account is archived");
+  // FI-38: never accept a new payment into an inconsistent debt/liability
+  // relationship. Idempotent replay above returns before this check, and
+  // reversal/recovery paths are unaffected. Nothing is auto-corrected.
+  const rec = debtReconciliation(state, debt);
+  if (!rec.consistent) {
+    throw new Error(`Reconciliation required: debt outstanding is ${rec.outstandingPaise} paise but the linked liability balance is ${rec.liabilityBalancePaise} paise (expected ${rec.expectedLiabilityBalancePaise} paise). Review the account history and resolve the discrepancy before recording a new payment; no records were changed.`);
+  }
   const from = state.accounts.find((a) => a.id === input.fromAccountId && a.workspaceId === input.workspaceId);
   if (!from || from.kind !== "asset" || from.archivedAt) throw new Error("Payment account must be an active asset account in this workspace");
   assertNotCounterpartyAccount(from, "used as a debt payment account");

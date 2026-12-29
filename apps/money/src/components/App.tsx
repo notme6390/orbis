@@ -8,7 +8,7 @@ import {
   monthlyFlows, refundableRemainingPaise, createDebtWithLiability, recordDebtPayment,
   upsertBudget, createGoal, addGoalContribution, createRecurringItem, markRecurringPaid,
   migrateLegacyDebts, monthlyEquivalentPaise, parseTransactionImportRow, planTransactionImport,
-  type RecurringFrequency, isFIManagedTransaction, assertAccountMutable, FiRefreshCoordinator,
+  type RecurringFrequency, isFIManagedTransaction, assertAccountMutable, FiRefreshCoordinator, debtReconciliation,
 } from "@orbis/personal";
 import { Card, Stat, EmptyState, ProgressBar, BarChart, Skeleton, StatusStamp, NoticeBanner } from "@orbis/ui";
 import { LayoutDashboard, ArrowLeftRight, Landmark, Wallet, Target, Receipt, CreditCard, TrendingUp, ArrowUpDown, Settings as SettingsIcon } from "lucide-react";
@@ -307,6 +307,60 @@ function Dashboard({ state, ws, month, metrics, catName, go }: {
 const isCounterparty = (a: LedgerState["accounts"][0]) =>
   !!a.isCounterparty || a.name === "Borrowing (liability)" || a.name === "Lending (receivable)" || /^Money to (return|receive) —/.test(a.name);
 
+/** FI-33: accessible Observatory dialog replacing native prompt() in financial
+ * workflows. Focus trapped, Escape cancels (no mutation), focus restored. */
+type DialogField = { name: string; label: string; initial?: string; inputMode?: "decimal" | "text"; required?: boolean; options?: { value: string; label: string }[] };
+function useFinancialDialog() {
+  const [req, setReq] = useState<{ title: string; fields: DialogField[]; resolve: (v: Record<string,string> | null) => void } | null>(null);
+  const [values, setValues] = useState<Record<string,string>>({});
+  const boxRef = useRef<HTMLDivElement>(null);
+  const returnFocus = useRef<Element | null>(null);
+  const ask = (title: string, fields: DialogField[]) => new Promise<Record<string,string> | null>((resolve) => {
+    returnFocus.current = document.activeElement;
+    setValues(Object.fromEntries(fields.map((f) => [f.name, f.initial ?? ""])));
+    setReq({ title, fields, resolve });
+  });
+  const close = (v: Record<string,string> | null) => { req?.resolve(v); setReq(null); (returnFocus.current as HTMLElement | null)?.focus?.(); };
+  useEffect(() => { if (req) boxRef.current?.querySelector<HTMLElement>("input,select")?.focus(); }, [req]);
+  const node = req ? (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => close(null)}>
+      <div ref={boxRef} role="dialog" aria-modal="true" aria-label={req.title}
+        className="w-full max-w-md rounded-[6px] border border-[var(--border)] bg-[var(--surface)] p-5 text-[var(--text)]"
+        onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") close(null);
+          if (e.key === "Tab") {
+            const els = Array.from(boxRef.current?.querySelectorAll<HTMLElement>("input,select,button") ?? []);
+            if (!els.length) return;
+            const first = els[0], last = els[els.length - 1];
+            if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+            else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+          }
+        }}>
+        <h2 className="mb-3 font-semibold">{req.title}</h2>
+        <form onSubmit={(e) => { e.preventDefault(); close(values); }} className="grid gap-3">
+          {req.fields.map((f) => (
+            <div key={f.name}><label htmlFor={`fd-${f.name}`}>{f.label}</label>
+              {f.options ? (
+                <select id={`fd-${f.name}`} className="min-h-[44px] w-full" value={values[f.name] ?? ""}
+                  onChange={(e) => setValues({ ...values, [f.name]: e.target.value })}>
+                  {f.options.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+                </select>
+              ) : (
+                <input id={`fd-${f.name}`} required={f.required !== false} inputMode={f.inputMode ?? "decimal"}
+                  value={values[f.name] ?? ""} onChange={(e) => setValues({ ...values, [f.name]: e.target.value })} />
+              )}</div>
+          ))}
+          <div className="flex gap-2">
+            <button type="button" className="btn-ghost min-h-[44px] flex-1" onClick={() => close(null)}>Cancel</button>
+            <button type="submit" className="btn min-h-[44px] flex-1 justify-center">Confirm</button>
+          </div>
+        </form>
+      </div>
+    </div>) : null;
+  return { node, ask };
+}
+
 function Transactions({ state, ws, month, accounts, categories, catName, accName, user, apply, run }: Ctx & {
   month: string; accounts: LedgerState["accounts"]; categories: LedgerState["categories"];
   catName: (id: string | null) => string; accName: (id: string) => string; user: { id: string };
@@ -324,6 +378,7 @@ function Transactions({ state, ws, month, accounts, categories, catName, accName
   const formKey = useFormIdempotencyKey("idem",
     JSON.stringify([type, amount, desc, date, accountId, toAccountId, categoryId]));
   const promptKey = usePromptIdempotencyKeys();
+  const dialog = useFinancialDialog();
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -341,22 +396,22 @@ function Transactions({ state, ws, month, accounts, categories, catName, accName
     }, "Transaction recorded.");
   };
 
-  const refund = (txnId: string) => {
+  const refund = async (txnId: string) => {
     const original = state.transactions.find((t) => t.id === txnId); if (!original) return;
     const entry = state.entries.find((e) => e.transactionId === txnId); if (!entry) return;
     const remaining = refundableRemainingPaise(state, txnId);
     if (remaining <= 0) { window.alert("This expense is already fully refunded."); return; }
-    const amt = window.prompt(`Refund amount in ₹ (max ${remaining / 100} remaining; reduces expenses in the refund month):`, String(remaining / 100));
-    if (!amt) return;
+    const ans = await dialog.ask("Record refund", [{ name: "amt", label: `Refund amount in ₹ (max ${remaining / 100} remaining; reduces expenses in the refund month)`, initial: String(remaining / 100) }]);
+    if (!ans) return; const amt = ans.amt;
     void run(async () => {
       const amountPaise = parseRupees(amt); const key = promptKey("idem", `refund:${txnId}`, amt);
       if (SUPABASE_MODE) await db.rpcPostTransaction({ workspaceId: ws, type: "refund", accountId: entry.accountId, categoryId: original.categoryId, amountPaise, occurredOn: todayIST(), description: `Refund: ${original.description}`, idempotencyKey: key, refundOfId: txnId });
       else apply(postTransaction(state, { workspaceId: ws, type: "refund", accountId: entry.accountId, categoryId: original.categoryId, amountPaise, occurredOn: todayIST(), description: `Refund: ${original.description}`, refundOfId: txnId, actorId: user.id, idempotencyKey: key }).state);
     }, "Refund recorded.");
   };
-  const reverse = (txnId: string) => {
-    const reason = window.prompt("Reason for reversal (original stays in history):");
-    if (!reason) return;
+  const reverse = async (txnId: string) => {
+    const ans = await dialog.ask("Reverse transaction", [{ name: "reason", label: "Reason for reversal (original stays in history)", inputMode: "text" }]);
+    if (!ans?.reason) return; const reason = ans.reason;
     void run(async () => {
       const key = promptKey("idem", `reverse:${txnId}`, reason);
       if (SUPABASE_MODE) await db.rpcReverseTransaction({ workspaceId: ws, transactionId: txnId, reason, idempotencyKey: key });
@@ -376,6 +431,7 @@ function Transactions({ state, ws, month, accounts, categories, catName, accName
 
   return (
     <div className="space-y-4">
+      {dialog.node}
       <Card>
         <h2 className="section-title mb-3">Add transaction</h2>
         <form onSubmit={submit} className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -557,6 +613,7 @@ function Budgets({ state, ws, month, categories, catName, apply, run }: Ctx & {
 }
 
 function Goals({ state, ws, user, apply, run }: Ctx & { user: { id: string } }) {
+  const dialog = useFinancialDialog();
   const [name, setName] = useState(""); const [target, setTarget] = useState(""); const [deadline, setDeadline] = useState("");
   const goals = state.goals.filter((g) => g.workspaceId === ws && !g.archivedAt);
   const submit = (e: React.FormEvent) => {
@@ -573,9 +630,9 @@ function Goals({ state, ws, user, apply, run }: Ctx & { user: { id: string } }) 
       setName(""); setTarget("");
     }, "Goal created.");
   };
-  const contribute = (goalId: string) => {
-    const amt = window.prompt("Contribution amount in ₹ (earmark only — not counted as an expense; negative withdraws):");
-    if (!amt) return;
+  const contribute = async (goalId: string) => {
+    const ans = await dialog.ask("Goal contribution", [{ name: "amt", label: "Contribution amount in ₹ (earmark only — not counted as an expense; negative withdraws)" }]);
+    if (!ans) return; const amt = ans.amt;
     void run(async () => {
       const goal = state.goals.find((g) => g.id === goalId);
       if (goal && goalProgress(state, goal).savedPaise + parseRupees(amt) < 0) {
@@ -593,6 +650,7 @@ function Goals({ state, ws, user, apply, run }: Ctx & { user: { id: string } }) 
   };
   return (
     <div className="space-y-4">
+      {dialog.node}
       <div className="grid gap-3 sm:grid-cols-2">
         {goals.map((g) => { const p = goalProgress(state, g); return (
           <Card key={g.id} className="accent-top">
@@ -699,6 +757,7 @@ function Recurring({ state, ws, accounts, categories, user, apply, run }: Ctx & 
 }
 
 function Debts({ state, ws, accounts, user, apply, run }: Ctx & { accounts: LedgerState["accounts"]; user: { id: string } }) {
+  const dialog = useFinancialDialog();
   const [name, setName] = useState(""); const [lender, setLender] = useState("");
   const [principal, setPrincipal] = useState(""); const [outstanding, setOutstanding] = useState("");
   const [rate, setRate] = useState(""); const [emi, setEmi] = useState(""); const [dueDay, setDueDay] = useState("5");
@@ -725,21 +784,39 @@ function Debts({ state, ws, accounts, user, apply, run }: Ctx & { accounts: Ledg
       setName(""); setPrincipal(""); setOutstanding("");
     }, "Debt recorded as a liability — net worth now includes it.");
   };
-  const repay = (debtId: string) => {
+  const repay = async (debtId: string) => {
     const debt = debts.find((d) => d.id === debtId); if (!debt) return;
-    const asset = accounts.find((a) => a.kind === "asset" && !a.archivedAt && !isCounterparty(a));
-    if (!asset) { window.alert("Add an asset account first."); return; }
-    const total = window.prompt(`EMI payment from ${asset.name} in ₹ (principal + interest):`, String(debt.emiPaise / 100));
-    if (!total) return;
-    const interest = window.prompt("Of that, interest portion in ₹ (recorded as expense; principal reduces outstanding):", "0");
-    if (interest === null) return;
+    const rec = debtReconciliation(state, debt);
+    if (debt.accountId && !rec.consistent) { window.alert("Reconciliation required before recording a new payment. Review the warning on this debt; no records were changed."); return; }
+    const assets = accounts.filter((a) => a.kind === "asset" && !a.archivedAt && !isCounterparty(a));
+    if (!assets.length) { window.alert("Add an asset account first."); return; }
+    const ans = await dialog.ask("Record Payment", [
+      { name: "source", label: "Pay from account (name · type · current balance)", initial: assets[0].id,
+        options: assets.map((a) => ({ value: a.id, label: `${a.name} · ${a.type} · ${formatINR(accountBalance(state, a.id))}` })) },
+      { name: "total", label: `Total payment in ₹ (principal + interest; outstanding ${formatINR(debt.outstandingPaise)})`, initial: String(debt.emiPaise / 100) },
+      { name: "interest", label: "Of that, interest portion in ₹ (expense; remainder is principal reducing outstanding)", initial: "0" },
+    ]);
+    if (!ans) return;
+    const asset = assets.find((a) => a.id === ans.source && a.workspaceId === ws);
+    if (!asset) { window.alert("Selected payment account is no longer available. Please select a valid account; no payment was recorded."); return; }
+    let totalPaise: number; let interestPaise: number;
+    try { totalPaise = parseRupees(ans.total); interestPaise = parseRupees(ans.interest || "0"); }
+    catch { window.alert("Enter valid payment and interest amounts; no payment was recorded."); return; }
+    if (totalPaise <= 0) { window.alert("Total payment must be greater than zero; no payment was recorded."); return; }
+    if (interestPaise < 0 || interestPaise > totalPaise) { window.alert("Interest must be between zero and the total payment; no payment was recorded."); return; }
+    const principalPaise = totalPaise - interestPaise;
+    if (principalPaise > debt.outstandingPaise) { window.alert("Principal portion exceeds outstanding; no payment was recorded."); return; }
+    const confirm = await dialog.ask("Confirm payment", [
+      { name: "summary", label: `From ${asset.name} (${asset.type}, balance ${formatINR(accountBalance(state, asset.id))}): total ${formatINR(totalPaise)}, interest ${formatINR(interestPaise)}, principal ${formatINR(principalPaise)}, remaining outstanding after payment ${formatINR(debt.outstandingPaise - principalPaise)}. Type CONFIRM to proceed.`, inputMode: "text", initial: "" },
+    ]);
+    if (!confirm || confirm.summary.trim().toUpperCase() !== "CONFIRM") return;
     void run(async () => {
-      const totalPaise = parseRupees(total); const interestPaise = parseRupees(interest || "0");
       const cat = state.categories.find((c) => c.workspaceId === ws && c.name === "Other Expense");
+      const key = promptKey("idem", `emi:${debtId}`, `${asset.id}:${ans.total}:${ans.interest}`);
       if (SUPABASE_MODE) {
-        await db.rpcRecordDebtPayment({ workspaceId: ws, debtId, fromAccountId: asset.id, totalPaise, interestPaise, categoryId: cat?.id ?? null, occurredOn: todayIST(), idempotencyKey: promptKey("idem", `emi:${debtId}`, `${total}:${interest}`) });
+        await db.rpcRecordDebtPayment({ workspaceId: ws, debtId, fromAccountId: asset.id, totalPaise, interestPaise, categoryId: cat?.id ?? null, occurredOn: todayIST(), idempotencyKey: key });
       } else {
-        apply(recordDebtPayment(state, { workspaceId: ws, debtId, fromAccountId: asset.id, totalPaise, interestPaise, categoryId: cat?.id ?? null, occurredOn: todayIST(), actorId: user.id, idempotencyKey: promptKey("idem", `emi:${debtId}`, `${total}:${interest}`) }).state);
+        apply(recordDebtPayment(state, { workspaceId: ws, debtId, fromAccountId: asset.id, totalPaise, interestPaise, categoryId: cat?.id ?? null, occurredOn: todayIST(), actorId: user.id, idempotencyKey: key }).state);
       }
     }, "Repayment recorded: cash out, outstanding reduced by principal, interest expensed.");
   };
@@ -760,6 +837,7 @@ function Debts({ state, ws, accounts, user, apply, run }: Ctx & { accounts: Ledg
   }, "Legacy debts migrated.");
   return (
     <div className="space-y-4">
+      {dialog.node}
       {!SUPABASE_MODE && legacyDebts.length > 0 && (
         <Card>
           <h2 className="mb-1 font-semibold">Legacy debts need migration</h2>
@@ -778,7 +856,17 @@ function Debts({ state, ws, accounts, user, apply, run }: Ctx & { accounts: Ledg
             <p className="text-sm text-slate-500">{d.lender} · {(d.interestRateBps / 100).toFixed(2)}% p.a. · EMI {formatINR(d.emiPaise)} · due day {d.dueDay}</p>
             <p className="font-display mt-1 text-3xl font-semibold text-[var(--neg)]">{formatINR(d.outstandingPaise)}</p>
             <p className="text-xs text-slate-500">outstanding of {formatINR(d.principalPaise)} principal. Included in net worth. Not a lender statement.</p>
-            <button className="btn-ghost mt-3" onClick={() => repay(d.id)}>Record EMI payment</button>
+            {(() => { const r = debtReconciliation(state, d); return d.accountId && !r.consistent ? (
+              <p role="alert" className="mt-2 text-sm text-[var(--neg)]">
+                Reconciliation warning: debt outstanding is {formatINR(r.outstandingPaise)} but the linked
+                liability account balance is {formatINR(r.liabilityBalancePaise ?? 0)}. These should match.
+                Difference: {formatINR(Math.abs(r.discrepancyPaise ?? 0))}. History is preserved and
+                nothing was changed automatically. New payments are paused until this is resolved:
+                review the linked account history, identify the incorrect entry, and use the supported
+                reversal/recovery workflow for that specific entry — do not reverse transactions blindly.
+              </p>) : null; })()}
+            <button className="btn-ghost mt-3 min-h-[44px]" disabled={!!d.accountId && !debtReconciliation(state, d).consistent}
+              onClick={() => void repay(d.id)}>Record Payment</button>
           </Card>))}
         {debts.length === 0 && <EmptyState title="No debts tracked" hint="Loans and EMIs appear here. Credit cards live in Accounts." />}
       </div>

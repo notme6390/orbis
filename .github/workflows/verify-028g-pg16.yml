@@ -1,0 +1,64 @@
+name: verify-028g-pg16
+# Directive 028G.1: genuine PostgreSQL 16 verification of migration 19.
+# Branch-scoped push trigger: GitHub only registers workflow_dispatch
+# workflows present on the default branch, so a dispatch-only file on the
+# feature branch would never appear in Actions. This workflow therefore
+# runs on push to the exact feature branch when verification paths change.
+# It touches no connected Supabase project and uses no external database.
+on:
+  push:
+    branches: [feat/money-financial-intelligence-ui]
+    paths:
+      - .github/workflows/verify-028g-pg16.yml
+      - supabase/migrations/20261229000100_directive_028f1_managed_debt_integrity.sql
+      - supabase/tests/pg16/apply-migrations.mjs
+      - supabase/tests/pg16/directive-028g-concurrency-pg.mjs
+permissions:
+  contents: read
+jobs:
+  postgres16:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: ci-local-only
+          POSTGRES_DB: orbis_concurrency_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:ci-local-only@localhost:5432/orbis_concurrency_test
+      ORBIS_CONCURRENCY_ISOLATED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Install pinned pg driver (runner only, outside repo tree)
+        run: |
+          cd supabase/tests && npm init -y >/dev/null && npm install --no-save pg@8.13.1
+          node -e "import('pg').then(()=>console.log('pg driver OK'))"
+      - name: Verify migration 19 checksum
+        run: |
+          echo "a92ae4c6e891e9f9dd2c5b5bef374d454dd820da4913a5650bb9152416d77847  supabase/migrations/20261229000100_directive_028f1_managed_debt_integrity.sql" | sha256sum -c -
+      - name: Auth shim + apply migrations 1-19 (disposable PG16 only)
+        run: |
+          set -o pipefail
+          node supabase/tests/pg16/apply-migrations.mjs 2>&1 | tee /tmp/apply-migrations.log
+      - name: Genuine PG16 concurrency suite (8 scenarios required)
+        run: |
+          set -o pipefail
+          node supabase/tests/pg16/directive-028g-concurrency-pg.mjs 2>&1 | tee /tmp/concurrency.log
+          grep -q "RESULT scenarios executed=8/8 failed=0" /tmp/concurrency.log
+      - name: Preserve verification logs (limited retention)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-028g-pg16-logs
+          path: |
+            /tmp/apply-migrations.log
+            /tmp/concurrency.log
+          retention-days: 14
+          if-no-files-found: warn

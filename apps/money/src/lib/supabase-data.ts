@@ -113,20 +113,44 @@ export async function loadPersonalLedger(
     id: workspaceId, type: "personal", name: wsRow?.name ?? "Personal",
     timezone: wsRow?.timezone ?? "Asia/Kolkata", archivedAt: wsRow?.archived_at ?? null,
   }];
+  // FI-81: compute managed legacy debt account IDs before mapping accounts so
+  // loan accounts created by debts remain distinguishable from unlinked loan
+  // accounts that might be FI payable counterparties during obligation metadata failures.
+  const debtAccountIds = new Set<string>();
+  for (const d of (debts.data ?? []) as Record<string, unknown>[]) {
+    if (typeof d.account_id === "string" && d.account_id) debtAccountIds.add(d.account_id);
+  }
+
   state.accounts = (accounts.data ?? []).map((a: Record<string, unknown>) => {
     const id = a.id as string;
     const accountType = a.account_type as string;
-    const isCounterparty = accountType === "receivable"
-      ? true
-      : obligationsLoaded
-        ? counterpartyAccountIds.has(id)
-        : undefined;
+    // Migration 18 creates pure People-ledger counterparties only as
+    // 'receivable' (asset) or 'loan' (liability, not linked to debts).
+    // Ordinary cash/bank/wallet/savings/credit_card accounts and managed legacy
+    // debt accounts keep reliable classification even if financial_obligations fails.
+    let isCounterparty: boolean | undefined;
+    let counterpartyStatus: "confirmed_counterparty" | "confirmed_ordinary" | "unresolved";
+    if (accountType === "receivable") {
+      isCounterparty = true;
+      counterpartyStatus = "confirmed_counterparty";
+    } else if (obligationsLoaded) {
+      const confirmedCp = counterpartyAccountIds.has(id);
+      isCounterparty = confirmedCp;
+      counterpartyStatus = confirmedCp ? "confirmed_counterparty" : "confirmed_ordinary";
+    } else if (accountType === "loan" && !debtAccountIds.has(id)) {
+      isCounterparty = undefined;
+      counterpartyStatus = "unresolved";
+    } else {
+      isCounterparty = false;
+      counterpartyStatus = "confirmed_ordinary";
+    }
     return {
       id, workspaceId, name: a.name as string,
       type: accountType as LedgerState["accounts"][0]["type"],
       kind: a.kind as "asset" | "liability", currency: "INR",
       archivedAt: (a.archived_at as string | null) ?? null,
       isCounterparty,
+      counterpartyStatus,
       creditLimitPaise: a.credit_limit_paise != null ? Number(a.credit_limit_paise) : undefined,
       dueDay: a.due_day != null ? Number(a.due_day) : undefined,
     };

@@ -425,7 +425,10 @@ describe("028I-C FI-68 connected settlement loading & calculation invariance", (
     expect(rMissing.metadataStatus.settlement_events.status).toBe("missing_schema");
     expect(rMissing.metadataStatus.financial_obligations.status).toBe("missing_schema");
     expect(rMissing.metadataWarnings).toHaveLength(2);
-    expect(rMissing.state.accounts.find((a) => a.id === "acc-lookalike")?.isCounterparty).toBeUndefined();
+    expect(rMissing.state.accounts.find((a) => a.id === "acc-lookalike")?.isCounterparty).toBe(false);
+    expect(rMissing.state.accounts.find((a) => a.id === "acc-lookalike")?.counterpartyStatus).toBe("confirmed_ordinary");
+    expect(rMissing.state.accounts.find((a) => a.id === "acc-cp")?.isCounterparty).toBeUndefined();
+    expect(rMissing.state.accounts.find((a) => a.id === "acc-cp")?.counterpartyStatus).toBe("unresolved");
     expect(rMissing.state.accounts.find((a) => a.id === "acc-recv")?.isCounterparty).toBe(true);
 
     // 3. Permission denied

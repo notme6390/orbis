@@ -8,7 +8,7 @@ import {
   monthlyFlows, refundableRemainingPaise, createDebtWithLiability, recordDebtPayment,
   upsertBudget, createGoal, addGoalContribution, createRecurringItem, markRecurringPaid,
   migrateLegacyDebts, monthlyEquivalentPaise, parseTransactionImportRow, planTransactionImport,
-  type RecurringFrequency, isFIManagedTransaction, isCounterpartyAccount, assertAccountMutable, FiRefreshCoordinator, debtReconciliation, transactionPresentation,
+  type RecurringFrequency, isFIManagedTransaction, isCounterpartyAccount, isCounterpartyUnresolved, isTransactionUnresolvedAccount, assertAccountMutable, FiRefreshCoordinator, debtReconciliation, transactionPresentation,
   type OptionalMetadataStatus,
 } from "@orbis/personal";
 import { Card, Stat, EmptyState, ProgressBar, BarChart, Skeleton, StatusStamp, NoticeBanner } from "@orbis/ui";
@@ -177,14 +177,33 @@ function MoneyApp({ user }: { user: { id: string; email: string } }) {
       {error && <NoticeBanner kind="error">{error}</NoticeBanner>}
       {notice && <NoticeBanner kind="notice">{notice}</NoticeBanner>}
       {metadataWarnings.length > 0 && (
-        <NoticeBanner kind={metadataWarnings.some((w) => w.status === "network_error" || w.status === "permission_denied") ? "error" : "notice"}>
-          {metadataWarnings.map((w) => {
-            if (w.status === "missing_schema") return `Connected ${w.table} metadata is unavailable on this schema version. Combined interest & fees are shown where exact fee breakdown is unavailable.`;
-            if (w.status === "permission_denied") return `Could not load ${w.table} metadata (permission denied). Combined interest & fees are shown where exact fee breakdown is unavailable.`;
-            if (w.status === "network_error") return `Could not load ${w.table} metadata due to a network or server error. Refresh to retry; exact fee breakdown may be unavailable.`;
-            return w.message || `Could not load ${w.table} metadata. Combined interest & fees are shown where exact fee breakdown is unavailable.`;
-          }).join(" ")}
-        </NoticeBanner>
+        <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+          <div className="min-w-0 flex-1 [&>p]:mb-0">
+            <NoticeBanner kind={metadataWarnings.some((w) => w.status === "network_error" || w.status === "permission_denied") ? "error" : "notice"}>
+              {metadataWarnings.map((w) => {
+                if (w.table === "financial_obligations") {
+                  const reason = w.status === "missing_schema"
+                    ? "unavailable on this schema version"
+                    : w.status === "permission_denied"
+                      ? "could not be loaded (permission denied)"
+                      : w.status === "network_error"
+                        ? "could not be loaded due to a network or server error"
+                        : "could not be loaded";
+                  return `Connected financial_obligations metadata ${reason}. Unlinked loan accounts are temporarily protected from generic transactions, transfers, recurring assignments, CSV imports, and archiving until classification recovers.`;
+                }
+                if (w.status === "missing_schema") return `Connected ${w.table} metadata is unavailable on this schema version. Combined interest & fees are shown where exact fee breakdown is unavailable.`;
+                if (w.status === "permission_denied") return `Could not load ${w.table} metadata (permission denied). Combined interest & fees are shown where exact fee breakdown is unavailable.`;
+                if (w.status === "network_error") return `Could not load ${w.table} metadata due to a network or server error. Refresh to retry; exact fee breakdown may be unavailable.`;
+                return w.message || `Could not load ${w.table} metadata. Combined interest & fees are shown where exact fee breakdown is unavailable.`;
+              }).join(" ")}
+            </NoticeBanner>
+          </div>
+          {SUPABASE_MODE && (
+            <button type="button" className="btn-ghost !min-h-[44px] shrink-0" onClick={() => { setError(""); void reload().catch(() => undefined); }}>
+              Retry metadata
+            </button>
+          )}
+        </div>
       )}
 
       <div className="obs-page-head mb-3 flex flex-wrap items-end justify-between gap-x-4 gap-y-2">
@@ -355,9 +374,12 @@ function Dashboard({ state, ws, month, metrics, catName, go }: {
   );
 }
 
-// FI-08 / FI-70: single authoritative counterparty classifier from @orbis/personal
+// FI-08 / FI-70 / FI-81: single authoritative counterparty classifier from @orbis/personal
 // (explicit flag / migration-18 financial_obligations / account_type='receivable').
+// isAccountRestricted also excludes loan accounts whose classification is temporarily
+// unresolved during an obligation metadata failure (fail-closed without permanent mislabelling).
 const isCounterparty = (a: LedgerState["accounts"][0]) => isCounterpartyAccount(a);
+const isAccountRestricted = (a: LedgerState["accounts"][0]) => isCounterpartyAccount(a) || isCounterpartyUnresolved(a);
 
 /** FI-33: accessible Observatory dialog replacing native prompt() in financial
  * workflows. Focus trapped, Escape cancels (no mutation), focus restored. */
@@ -425,7 +447,7 @@ function Transactions({ state, ws, month, accounts, categories, catName, accName
   const [search, setSearch] = useState(""); const [filterType, setFilterType] = useState("all");
   const [filterMonth, setFilterMonth] = useState(month);
   const [detail, setDetail] = useState<string | null>(null);
-  const activeAccounts = accounts.filter((a) => !a.archivedAt && !isCounterparty(a));
+  const activeAccounts = accounts.filter((a) => !a.archivedAt && !isAccountRestricted(a));
   const cats = categories.filter((c) => !c.archivedAt && c.kind === (type === "income" ? "income" : "expense"));
   const formKey = useFormIdempotencyKey("idem",
     JSON.stringify([type, amount, desc, date, accountId, toAccountId, categoryId]));
@@ -528,18 +550,22 @@ function Transactions({ state, ws, month, accounts, categories, catName, accName
         </div>
         {list.length === 0 ? <EmptyState title="No transactions match" /> : (
           <ul className="divide-y divide-slate-100 dark:divide-slate-800">
-            {list.map((t) => (
+            {list.map((t) => {
+              const fiManaged = isFIManagedTransaction(state, t);
+              const unresolvedAcct = !fiManaged && isTransactionUnresolvedAccount(state, t);
+              return (
               <li key={t.id} className="ledger-row px-2 py-2.5 text-sm">
                 <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between sm:gap-3">
                   <span className="min-w-0 sm:flex-1" style={{ overflowWrap: "break-word" }}><span className="mr-2"><StatusStamp status={t.type} /></span>
                     <button className="font-medium underline-offset-2 hover:underline text-left" onClick={() => setDetail(detail === t.id ? null : t.id)}>{t.description}</button>
                     <span className="block text-xs text-slate-600 dark:text-slate-400">{t.occurredOn} · {catName(t.categoryId)}{t.status === "reversed" ? " · reversed" : ""}</span>
-                    {isFIManagedTransaction(state, t) && t.status === "posted" && <span className="mt-0.5 block text-xs text-slate-600 dark:text-slate-400">Financial Intelligence — manage in TrueBalance / People ledger</span>}
+                    {fiManaged && t.status === "posted" && <span className="mt-0.5 block text-xs text-slate-600 dark:text-slate-400">Financial Intelligence — manage in TrueBalance / People ledger</span>}
+                    {unresolvedAcct && t.status === "posted" && <span className="mt-0.5 block text-xs text-amber-800 dark:text-amber-300">Classification temporarily unavailable — retry metadata before refunding or reversing</span>}
                   </span>
                   <span className="flex flex-wrap items-center justify-end gap-2 sm:shrink-0 sm:max-w-[52%]">
                     <TxnAmount state={state} t={t} className="min-w-[5.5rem] font-display text-lg" />
-                    {t.type === "expense" && t.status === "posted" && !isFIManagedTransaction(state, t) && <button className="btn-ghost" onClick={() => refund(t.id)}>Refund</button>}
-                    {t.status === "posted" && t.type !== "reversal" && !isFIManagedTransaction(state, t) && <button className="btn-ghost" onClick={() => reverse(t.id)}>Reverse</button>}
+                    {t.type === "expense" && t.status === "posted" && !fiManaged && !unresolvedAcct && <button className="btn-ghost" onClick={() => refund(t.id)}>Refund</button>}
+                    {t.status === "posted" && t.type !== "reversal" && !fiManaged && !unresolvedAcct && <button className="btn-ghost" onClick={() => reverse(t.id)}>Reverse</button>}
                   </span>
                 </div>
                 {detail === t.id && (
@@ -550,7 +576,8 @@ function Transactions({ state, ws, month, accounts, categories, catName, accName
                     <p className="mt-1">Idempotency key: {t.idempotencyKey} · Created: {new Date(t.createdAt).toLocaleString("en-IN")}</p>
                     <p className="mt-1">Posted transactions cannot be edited or deleted — corrections use reversal, preserving history.</p>
                   </div>)}
-              </li>))}
+              </li>);
+            })}
           </ul>)}
       </Card>
     </div>
@@ -574,6 +601,7 @@ function Accounts({ state, ws, accounts, user, apply, run }: Ctx & { accounts: L
   const archive = (id: string) => void run(async () => {
     const target = accounts.find((a) => a.id === id);
     if (target && isCounterparty(target)) throw new Error("Financial Intelligence counterparty accounts cannot be archived — manage them in the People ledger");
+    if (target && isCounterpartyUnresolved(target)) throw new Error("Account classification is temporarily unavailable — retry loading obligation metadata before archiving");
     if (!SUPABASE_MODE) assertAccountMutable(state, ws, id);
     if (SUPABASE_MODE) await db.updateRow("financial_accounts", id, { archived_at: new Date().toISOString() });
     else { const next = JSON.parse(JSON.stringify(state)) as LedgerState; const a = next.accounts.find((x) => x.id === id); if (a) a.archivedAt = new Date().toISOString(); apply(next); }
@@ -583,11 +611,11 @@ function Accounts({ state, ws, accounts, user, apply, run }: Ctx & { accounts: L
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
         {accounts.map((a) => { const bal = accountBalance(state, a.id); return (
           <Card key={a.id} className={`accent-top ${a.archivedAt ? "opacity-60" : ""}`}>
-            <p className="text-xs uppercase tracking-wide text-slate-500">{a.type.replace("_", " ")} · {a.kind}{a.archivedAt ? " · archived" : ""}{isCounterparty(a) ? " · Financial Intelligence counterparty (People ledger only)" : ""}</p>
+            <p className="text-xs uppercase tracking-wide text-slate-500">{a.type.replace("_", " ")} · {a.kind}{a.archivedAt ? " · archived" : ""}{isCounterparty(a) ? " · Financial Intelligence counterparty (People ledger only)" : isCounterpartyUnresolved(a) ? " · Classification temporarily unavailable (retry to verify)" : ""}</p>
             <h3 className="font-semibold">{a.name}</h3>
             <p className={`font-display mt-1 text-3xl font-semibold ${bal < 0 ? "text-[var(--neg)]" : ""}`}>{formatINR(bal)}</p>
             {a.kind === "liability" && <p className="text-xs text-slate-500">{formatINR(Math.abs(bal))} owed{a.creditLimitPaise ? ` of ${formatINR(a.creditLimitPaise)} limit` : ""}{a.dueDay ? ` · due day ${a.dueDay}` : ""}. Repay via Transfer to this card — repayment is not an expense; interest is.</p>}
-            {!a.archivedAt && !isCounterparty(a) && <button className="btn-ghost mt-3" onClick={() => archive(a.id)}>Archive</button>}
+            {!a.archivedAt && !isAccountRestricted(a) && <button className="btn-ghost mt-3" onClick={() => archive(a.id)}>Archive</button>}
           </Card>); })}
       </div>
       <Card>
@@ -792,7 +820,7 @@ function Recurring({ state, ws, accounts, categories, user, apply, run }: Ctx & 
           <div><label htmlFor="racc">Account</label>
             <select id="racc" value={accountId} onChange={(e) => setAccountId(e.target.value)}>
               <option value="">Select account</option>
-              {accounts.filter((a) => !a.archivedAt && !isCounterparty(a)).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+              {accounts.filter((a) => !a.archivedAt && !isAccountRestricted(a)).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
             </select></div>
           <div><label htmlFor="rcat">Category</label>
             <select id="rcat" value={categoryId} onChange={(e) => setCategoryId(e.target.value)}>
@@ -814,7 +842,7 @@ function Debts({ state, ws, accounts, user, apply, run }: Ctx & { accounts: Ledg
   const [isNewLoan, setIsNewLoan] = useState(false); const [proceedsAccountId, setProceedsAccountId] = useState("");
   const debts = state.debts.filter((d) => d.workspaceId === ws && !d.archivedAt);
   const legacyDebts = debts.filter((d) => !d.accountId);
-  const assetAccounts = accounts.filter((a) => a.kind === "asset" && !a.archivedAt && !isCounterparty(a));
+  const assetAccounts = accounts.filter((a) => a.kind === "asset" && !a.archivedAt && !isAccountRestricted(a));
   const formKey = useFormIdempotencyKey("idem",
     JSON.stringify([name, lender, principal, outstanding, rate, emi, dueDay, isNewLoan, proceedsAccountId]));
   const promptKey = usePromptIdempotencyKeys();
@@ -838,7 +866,7 @@ function Debts({ state, ws, accounts, user, apply, run }: Ctx & { accounts: Ledg
     const debt = debts.find((d) => d.id === debtId); if (!debt) return;
     const rec = debtReconciliation(state, debt);
     if (debt.accountId && !rec.consistent) { window.alert("Reconciliation required before recording a new payment. Review the warning on this debt; no records were changed."); return; }
-    const assets = accounts.filter((a) => a.kind === "asset" && !a.archivedAt && !isCounterparty(a));
+    const assets = accounts.filter((a) => a.kind === "asset" && !a.archivedAt && !isAccountRestricted(a));
     if (!assets.length) { window.alert("Add an asset account first."); return; }
     const ans = await dialog.ask("Record Payment", [
       { name: "source", label: "Pay from account (name · type · current balance)", initial: assets[0].id,
@@ -1052,7 +1080,7 @@ function ImportExport({ state, ws, accounts, categories, user, apply, run, catNa
   // Expected columns (header row optional): date,type,description,category,amount_rupees
   const doImport = () => void run(async () => {
     if (!importAccount) throw new Error("Choose the account these rows belong to");
-    { const ia = accounts.find((a) => a.id === importAccount); if (ia && isCounterparty(ia)) throw new Error("CSV imports cannot post into a Financial Intelligence counterparty account"); }
+    { const ia = accounts.find((a) => a.id === importAccount); if (ia && isCounterparty(ia)) throw new Error("CSV imports cannot post into a Financial Intelligence counterparty account"); if (ia && isCounterpartyUnresolved(ia)) throw new Error("Account classification is temporarily unavailable — retry loading obligation metadata before importing"); }
     const errs: string[] = []; let next = state; let imported = 0; let duplicates = 0;
     const dataRows = rows.filter((r) => !/^date$/i.test(r[0]?.trim() ?? ""));
     // Parse every row first, then plan occurrence-aware against the keys
@@ -1113,7 +1141,7 @@ function ImportExport({ state, ws, accounts, categories, user, apply, run, catNa
           <div><label htmlFor="imp-acc">Import into account</label>
             <select id="imp-acc" value={importAccount} onChange={(e) => setImportAccount(e.target.value)}>
               <option value="">Select account</option>
-              {accounts.filter((a) => !a.archivedAt && !isCounterparty(a)).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+              {accounts.filter((a) => !a.archivedAt && !isAccountRestricted(a)).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
             </select></div>
           <div><label htmlFor="imp-file">CSV file</label>
             <input id="imp-file" type="file" accept=".csv,text/csv" onChange={(e) => { const f = e.target.files?.[0]; if (f) void onFile(f); }} /></div>

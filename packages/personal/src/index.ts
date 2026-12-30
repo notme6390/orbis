@@ -23,6 +23,10 @@ export interface FinancialAccount {
   creditLimitPaise?: Paise; dueDay?: number;
   /** FI counterparty balance account: never an eligible cash account. */
   isCounterparty?: boolean;
+  /** FI-81: classification confidence for connected accounts when
+   *  financial_obligations metadata may fail to load. Undefined in demo/legacy
+   *  fixtures where counterparties are explicitly flagged. */
+  counterpartyStatus?: "confirmed_counterparty" | "confirmed_ordinary" | "unresolved";
 }
 export interface Category { id: string; workspaceId: string; name: string; kind: "income" | "expense"; isSystem: boolean; archivedAt: string | null; }
 export interface TransactionSettlementSplit {
@@ -169,18 +173,35 @@ export function assertWorkspaceWritable(state: LedgerState, workspaceId: string)
   const ws = (state.workspaces ?? []).find((w) => w.id === workspaceId);
   if (ws?.archivedAt) throw new Error("Workspace is archived and read-only");
 }
-/** FI-08 / FI-70: counterparty accounts report in net worth but only FI handlers may mutate them.
+/** FI-08 / FI-70 / FI-81: counterparty accounts report in net worth but only FI handlers may mutate them.
  *  Authoritative sources only: explicit isCounterparty flag (demo fiCreateObligation or
  *  connected financial_obligations.balance_account_id) or migration-18 account_type='receivable'.
- *  Never matches ordinary accounts purely by name. */
+ *  Never matches ordinary accounts purely by name. Unresolved loan accounts are tracked
+ *  separately via isCounterpartyUnresolved() so they fail closed without being mislabelled. */
 export function isCounterpartyAccount(a: FinancialAccount | undefined): boolean {
   if (!a) return false;
   if (a.isCounterparty === true) return true;
   if (a.isCounterparty === false) return false;
   return (a.type as string) === "receivable";
 }
+export function isCounterpartyUnresolved(a: FinancialAccount | undefined): boolean {
+  return !!a && a.counterpartyStatus === "unresolved";
+}
+export function isCounterpartyOrUnresolved(a: FinancialAccount | undefined): boolean {
+  return isCounterpartyAccount(a) || isCounterpartyUnresolved(a);
+}
 export function assertNotCounterpartyAccount(a: FinancialAccount | undefined, action = "modify"): void {
   if (isCounterpartyAccount(a)) throw new Error(`Financial Intelligence counterparty account cannot be ${action} directly — use the People ledger workflow`);
+  if (isCounterpartyUnresolved(a)) throw new Error(`Account classification is temporarily unavailable (obligation metadata could not be loaded), so this loan account cannot be ${action} yet — retry loading workspace metadata first`);
+}
+/** FI-81: true when any entry on a transaction touches an account whose
+ *  counterparty classification is temporarily unresolved. */
+export function isTransactionUnresolvedAccount(
+  state: Pick<LedgerState, "accounts" | "entries">,
+  txn: Transaction,
+): boolean {
+  const byId = new Map(state.accounts.map((a) => [a.id, a]));
+  return state.entries.some((e) => e.transactionId === txn.id && isCounterpartyUnresolved(byId.get(e.accountId)));
 }
 /** FI-32: account linked to a managed legacy debt. Ordinary transfers/postings
  * would move the liability balance without updating debt outstanding. */
@@ -469,6 +490,7 @@ export function postTransaction(state: LedgerState, input: PostInput): PostResul
     if (original.workspaceId !== input.workspaceId) throw new Error("Original expense is in another workspace");
     if (original.type !== "expense" && original.type !== "business_expense") throw new Error("Refunds must link to an expense");
     if (isFIManagedTransaction(state, original)) throw new Error("Financial Intelligence transactions cannot be refunded generically — use the People ledger workflow");
+    if (isTransactionUnresolvedAccount(state, original)) throw new Error("Account classification is temporarily unavailable (obligation metadata could not be loaded), so this transaction cannot be refunded yet — retry loading workspace metadata first");
     if (original.status !== "posted") throw new Error("Original expense is not posted (reversed expenses cannot be refunded)");
     if (input.occurredOn < original.occurredOn) throw new Error("Refund date cannot be before the original expense date");
     if (input.categoryId && original.categoryId && input.categoryId !== original.categoryId) {
@@ -559,6 +581,9 @@ function reverseTransactionInternal(
   if (!original) throw new Error("Transaction not found");
   if (!allowFIManaged && isFIManagedTransaction(state, original)) {
     throw new Error("Financial Intelligence transactions cannot be reversed generically — reverse the settlement in the People ledger so the obligation stays synchronized");
+  }
+  if (!allowFIManaged && isTransactionUnresolvedAccount(state, original)) {
+    throw new Error("Account classification is temporarily unavailable (obligation metadata could not be loaded), so this transaction cannot be reversed yet — retry loading workspace metadata first");
   }
   if (original.status === "reversed") throw new Error("Transaction is already reversed");
   if (original.type === "reversal") throw new Error("A reversal cannot be reversed; post a new transaction instead");
@@ -1631,7 +1656,8 @@ export function migrateLegacyDebts(
   for (const debt of next.debts.filter((d) => d.workspaceId === input.workspaceId && !d.archivedAt)) {
     if (debt.accountId) {
       const linked = next.accounts.find((a) => a.id === debt.accountId);
-      if (linked?.isCounterparty) { report.manualCorrection.push({ debtId: debt.id, name: debt.name, reason: "Linked to a Financial Intelligence counterparty account — manage in the People ledger" }); continue; }
+      if (isCounterpartyAccount(linked)) { report.manualCorrection.push({ debtId: debt.id, name: debt.name, reason: "Linked to a Financial Intelligence counterparty account — manage in the People ledger" }); continue; }
+      if (isCounterpartyUnresolved(linked)) { report.manualCorrection.push({ debtId: debt.id, name: debt.name, reason: "Account classification is temporarily unavailable (obligation metadata could not be loaded) — retry before migrating" }); continue; }
       report.alreadyLinkedDebtIds.push(debt.id); continue;
     }
     if (!Number.isSafeInteger(debt.outstandingPaise) || debt.outstandingPaise < 0
@@ -1705,7 +1731,7 @@ const cloneFI = (fi: FIState): FIState => JSON.parse(JSON.stringify(fi)) as FISt
 
 function assertEligibleCashAccount(state: LedgerState, ws: string, accountId: string): FinancialAccount {
   const a = state.accounts.find((x) => x.id === accountId && x.workspaceId === ws);
-  if (!a || a.kind !== "asset" || a.archivedAt || a.isCounterparty || !["cash", "bank", "wallet", "savings"].includes(a.type)) {
+  if (!a || a.kind !== "asset" || a.archivedAt || isCounterpartyOrUnresolved(a) || !["cash", "bank", "wallet", "savings"].includes(a.type)) {
     throw new Error("Choose an eligible active cash, bank, wallet or savings account in this workspace");
   }
   return a;

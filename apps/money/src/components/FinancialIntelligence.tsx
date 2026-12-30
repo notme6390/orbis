@@ -132,8 +132,8 @@ const labelCls = "mb-1 block text-xs font-semibold";
  *  the global `.panel p.tnum,.hero-panel p{overflow-wrap:anywhere}` rule that
  *  caused the 1024px "₹1,01,3 / 01" and 320px orphan-minus defects. Responsive
  *  type + grid changes (below) make room instead of breaking the number. */
-export function Amount({ paise, deduct = false, className = "" }: { paise: number; deduct?: boolean; className?: string }) {
-  const text = deduct && paise !== 0 ? `−${inr(Math.abs(paise))}` : inr(paise);
+export function Amount({ paise, deduct = false, sign = false, className = "" }: { paise: number; deduct?: boolean; sign?: boolean; className?: string }) {
+  const text = deduct && paise !== 0 ? `−${inr(Math.abs(paise))}` : formatINR(paise, { sign });
   return <span data-fi-amount="" className={`tnum ${className}`}
     style={{ whiteSpace: "nowrap", overflowWrap: "normal", wordBreak: "normal" }}>{text}</span>;
 }
@@ -564,10 +564,16 @@ export function FinancialIntelligence({ state, ws, metrics, applyLedger, onConne
                     <button className="btn-ghost !min-h-[44px] w-full sm:col-span-3 lg:col-span-1 lg:w-auto" disabled={busy} onClick={() => recordSettlement(o)}>{o.direction === "payable" ? "Record repayment" : "Record collection"}</button>
                   </div>}
                   {history.length > 0 && <ul className="mt-2 space-y-1 text-xs text-slate-500">
-                    {history.map((s) => <li key={s.id} className="flex flex-wrap items-center gap-2">
-                      <span>{s.reversalOfId ? "Reversal entry" : s.reversed ? "Original (reversed)" : "Original"} · {s.occurredOn} · principal <Amount paise={s.principalPaise} /> · interest <Amount paise={s.interestPaise} /> · fee <Amount paise={s.feePaise} /></span>
-                      {!s.reversed && !s.reversalOfId && <button className="btn-ghost !min-h-[44px] !px-2" onClick={() => setConfirmReverse(s)}>Reverse</button>}
-                    </li>)}
+                    {history.map((s) => {
+                      const signedTotal = (o.direction === "payable" ? -1 : 1) * (s.reversalOfId ? -1 : 1) * (s.principalPaise + s.interestPaise + s.feePaise);
+                      const kindLabel = s.reversalOfId
+                        ? (o.direction === "payable" ? "Reversal of repayment" : "Reversal of collection")
+                        : s.reversed ? "Original (reversed)" : "Original";
+                      return <li key={s.id} className="flex flex-wrap items-center gap-2">
+                        <span>{kindLabel} · {s.occurredOn} · total <Amount paise={signedTotal} sign={true} /> · principal <Amount paise={s.principalPaise} /> · interest <Amount paise={s.interestPaise} /> · fee <Amount paise={s.feePaise} /></span>
+                        {!s.reversed && !s.reversalOfId && <button className="btn-ghost !min-h-[44px] !px-2" onClick={() => setConfirmReverse(s)}>Reverse</button>}
+                      </li>;
+                    })}
                   </ul>}
                 </li>;
               })}

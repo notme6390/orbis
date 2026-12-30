@@ -73,6 +73,14 @@ async function readDebtOutstanding(page: Page, debtName: string): Promise<string
   return (await card.locator("p.font-display").textContent())?.trim() ?? "";
 }
 
+async function readReportsMetricPaise(page: Page, label: "Income" | "Expenses" | "Net worth"): Promise<number> {
+  await navTo(page, "Reports");
+  await expect(page.getByText(/Monthly report/)).toBeVisible();
+  const text = await page.locator("dt").filter({ hasText: new RegExp(`^${label}$`) }).first()
+    .locator("xpath=following-sibling::dd[1]").innerText();
+  return parseInrPaise(text);
+}
+
 function parseInrPaise(text: string): number {
   const normalized = text.replace(/\u2212/g, "-").replace(/[₹,\s]/g, "");
   const num = Number(normalized);
@@ -511,6 +519,9 @@ test.describe("Orbis Money failure paths", () => {
 
   test("EMI payment dialog: selects Cash Wallet, confirms principal and interest, debits selected account", async ({ page }) => {
     await page.goto("/");
+    const expenseBeforePaise = await readReportsMetricPaise(page, "Expenses");
+    const incomeBeforePaise = await readReportsMetricPaise(page, "Income");
+    const netWorthBeforePaise = await readReportsMetricPaise(page, "Net worth");
     const bankBeforePaise = parseInrPaise(await readAccountBalance(page, "Demo Bank Account"));
     const cashBeforePaise = parseInrPaise(await readAccountBalance(page, "Cash Wallet"));
     const outstandingBeforePaise = parseInrPaise(await readDebtOutstanding(page, "Demo personal loan"));
@@ -549,21 +560,83 @@ test.describe("Orbis Money failure paths", () => {
     await expect(confirmDialog).toBeHidden();
     await expectNotice(page, "Repayment recorded: cash out, outstanding reduced by principal, interest expensed.");
 
-    // Principal (₹1,000) reduces outstanding; total (₹1,200) debits Cash Wallet; Bank untouched.
+    // FI-69 financial deltas: cash -₹1,200, bank unchanged, principal -₹1,000,
+    // monthly expenses +₹200 (interest only), net worth -₹200, income unchanged.
     expect(parseInrPaise(await readDebtOutstanding(page, "Demo personal loan"))).toBe(outstandingBeforePaise - 100000);
     expect(parseInrPaise(await readAccountBalance(page, "Cash Wallet"))).toBe(cashBeforePaise - 120000);
     expect(parseInrPaise(await readAccountBalance(page, "Demo Bank Account"))).toBe(bankBeforePaise);
+    expect(await readReportsMetricPaise(page, "Expenses")).toBe(expenseBeforePaise + 20000);
+    expect(await readReportsMetricPaise(page, "Income")).toBe(incomeBeforePaise);
+    expect(await readReportsMetricPaise(page, "Net worth")).toBe(netWorthBeforePaise - 20000);
 
+    // FI-62 Dashboard presentation: -₹1,200 and Principal ₹1,000 · Interest ₹200.
+    await navTo(page, "Dashboard");
+    const dashRow = page.locator("li").filter({ hasText: "Debt payment — Demo personal loan" });
+    await expect(dashRow).toHaveCount(1);
+    await expect(dashRow).toContainText("−₹1,200");
+    await expect(dashRow).toContainText("Principal ₹1,000 · Interest ₹200");
+
+    // FI-62 Transactions collapsed presentation + expanded double-entry details.
     await searchTransactions(page, "Debt payment — Demo personal loan");
     const paymentRow = page.locator("li").filter({ hasText: "Debt payment — Demo personal loan" });
     await expect(paymentRow).toHaveCount(1);
     await expect(paymentRow).toContainText("debt_payment");
-    // Collapsed debt_payment row renders amountOf(t) = net entry sum (₹200 interest expense);
-    // expand row detail to verify the actual double-entry cash debit and principal credit.
-    await expect(paymentRow).toContainText("₹200");
+    await expect(paymentRow).toContainText("−₹1,200");
+    await expect(paymentRow).toContainText("Principal ₹1,000 · Interest ₹200");
     await paymentRow.getByRole("button", { name: "Debt payment — Demo personal loan" }).click();
     await expect(paymentRow).toContainText(/Cash Wallet\s*[−-]₹1,200/);
     await expect(paymentRow).toContainText(/\+₹1,000/);
+
+    // Reverse EMI via accessible dialog: opposite cash (+₹1,200), history preserved, totals restored.
+    await paymentRow.getByRole("button", { name: "Reverse", exact: true }).click();
+    const reverseDialog = page.getByRole("dialog", { name: "Reverse transaction" });
+    await expect(reverseDialog).toBeVisible();
+    await expect(reverseDialog).toHaveAttribute("aria-modal", "true");
+    await reverseDialog.getByLabel(/Reason for reversal/).fill("FI-69 EMI reversal check");
+    await reverseDialog.getByRole("button", { name: "Confirm", exact: true }).click();
+    await expect(reverseDialog).toBeHidden();
+    await expectNotice(page, "Reversal posted.");
+
+    await searchTransactions(page, "Debt payment — Demo personal loan");
+    await expect(page.locator("li").filter({ hasText: "Debt payment — Demo personal loan" })).toHaveCount(2);
+    const origRow = page.locator("li").filter({ hasText: "Debt payment — Demo personal loan" }).filter({ hasNotText: "Reversal:" });
+    const revRow = page.locator("li").filter({ hasText: "Reversal: Debt payment — Demo personal loan" });
+    await expect(origRow).toContainText("reversed");
+    await expect(origRow).toContainText("−₹1,200");
+    await expect(revRow).toContainText("+₹1,200");
+    await expect(revRow).toContainText("Principal ₹1,000 · Interest ₹200");
+    await expect(revRow.locator(".sr-only")).toContainText("Reversal of debt payment +₹1,200. Principal ₹1,000 · Interest ₹200");
+
+    await navTo(page, "Dashboard");
+    const dashRevRow = page.locator("li").filter({ hasText: "Reversal: Debt payment — Demo personal loan" });
+    await expect(dashRevRow).toContainText("+₹1,200");
+    await expect(dashRevRow).toContainText("Principal ₹1,000 · Interest ₹200");
+
+    expect(parseInrPaise(await readDebtOutstanding(page, "Demo personal loan"))).toBe(outstandingBeforePaise);
+    expect(parseInrPaise(await readAccountBalance(page, "Cash Wallet"))).toBe(cashBeforePaise);
+    expect(parseInrPaise(await readAccountBalance(page, "Demo Bank Account"))).toBe(bankBeforePaise);
+    expect(await readReportsMetricPaise(page, "Expenses")).toBe(expenseBeforePaise);
+    expect(await readReportsMetricPaise(page, "Income")).toBe(incomeBeforePaise);
+    expect(await readReportsMetricPaise(page, "Net worth")).toBe(netWorthBeforePaise);
+  });
+
+  test("FI-71 transfer screen-reader and visual signs agree without duplicate breakdown", async ({ page }) => {
+    const desc = marker("fi71-transfer");
+    await page.goto("/");
+    await addTransaction(page, {
+      type: "transfer", amount: "500", description: desc,
+      accountPrefix: "Demo Bank Account", toAccountPrefix: "Cash Wallet",
+    });
+    await searchTransactions(page, desc);
+    const row = page.locator("li").filter({ hasText: desc });
+    await expect(row).toHaveCount(1);
+    const srText = await row.locator(".sr-only").textContent();
+    expect(srText).toContain("Transfer ₹500. Demo Bank Account → Cash Wallet");
+    expect(srText).not.toContain("+₹500");
+    expect(srText).not.toContain("−₹500");
+    const hiddenSpans = row.locator('span[aria-hidden="true"]');
+    await expect(hiddenSpans.filter({ hasText: /^₹500$/ })).toHaveCount(1);
+    await expect(hiddenSpans.filter({ hasText: /Demo Bank Account → Cash Wallet/ })).toHaveCount(1);
   });
 
   test("duplicate category name is rejected in settings", async ({ page }) => {

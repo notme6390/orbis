@@ -25,6 +25,12 @@ export interface FinancialAccount {
   isCounterparty?: boolean;
 }
 export interface Category { id: string; workspaceId: string; name: string; kind: "income" | "expense"; isSystem: boolean; archivedAt: string | null; }
+export interface TransactionSettlementSplit {
+  principalPaise: Paise | null;
+  interestPaise: Paise | null;
+  feePaise: Paise | null;
+  reversalOfId?: string | null;
+}
 export interface Transaction {
   id: string; workspaceId: string; type: TxnType; categoryId: string | null;
   occurredOn: string; // YYYY-MM-DD business date (Asia/Kolkata)
@@ -35,6 +41,11 @@ export interface Transaction {
   payloadHash?: string;
   /** Debt payment split (ORB-001): interest is the only expense portion. */
   debtId?: string | null; principalPaise?: Paise; interestPaise?: Paise;
+  /** FI-62: fee portion for presentation only; interestPaise remains interest+fee for FI accounting. */
+  feePaise?: Paise;
+  /** FI-68: presentation-only settlement metadata loaded from settlement_events.
+   *  Never read by monthlyFlows, categorySpending, balances, netWorth or TrueBalance. */
+  settlementSplit?: TransactionSettlementSplit;
   /** FI-07: originated by Financial Intelligence; generic reversal/mutation forbidden. */
   fiManaged?: boolean;
 }
@@ -158,10 +169,18 @@ export function assertWorkspaceWritable(state: LedgerState, workspaceId: string)
   const ws = (state.workspaces ?? []).find((w) => w.id === workspaceId);
   if (ws?.archivedAt) throw new Error("Workspace is archived and read-only");
 }
-/** FI-08: counterparty accounts report in net worth but only FI handlers may mutate them. */
-export function isCounterpartyAccount(a: FinancialAccount | undefined): boolean { return !!a?.isCounterparty; }
+/** FI-08 / FI-70: counterparty accounts report in net worth but only FI handlers may mutate them.
+ *  Authoritative sources only: explicit isCounterparty flag (demo fiCreateObligation or
+ *  connected financial_obligations.balance_account_id) or migration-18 account_type='receivable'.
+ *  Never matches ordinary accounts purely by name. */
+export function isCounterpartyAccount(a: FinancialAccount | undefined): boolean {
+  if (!a) return false;
+  if (a.isCounterparty === true) return true;
+  if (a.isCounterparty === false) return false;
+  return (a.type as string) === "receivable";
+}
 export function assertNotCounterpartyAccount(a: FinancialAccount | undefined, action = "modify"): void {
-  if (a?.isCounterparty) throw new Error(`Financial Intelligence counterparty account cannot be ${action} directly — use the People ledger workflow`);
+  if (isCounterpartyAccount(a)) throw new Error(`Financial Intelligence counterparty account cannot be ${action} directly — use the People ledger workflow`);
 }
 /** FI-32: account linked to a managed legacy debt. Ordinary transfers/postings
  * would move the liability balance without updating debt outstanding. */
@@ -184,11 +203,11 @@ export function debtReconciliation(state: LedgerState, debt: Debt): {
   const disc = bal - expected;
   return { outstandingPaise: debt.outstandingPaise, liabilityBalancePaise: bal, expectedLiabilityBalancePaise: expected, discrepancyPaise: disc, consistent: disc === 0 };
 }
-/** FI-07: FI-originated txn (explicit marker, legacy fi- key, or counterparty entry). */
+/** FI-07: FI-originated txn (explicit marker, legacy fi- or connected fi: key, or counterparty entry). */
 export function isFIManagedTransaction(state: LedgerState, txn: Transaction): boolean {
   if (txn.fiManaged) return true;
-  if (/^fi(-(obligation|settlement|reversal))?:/.test(txn.idempotencyKey)) return true;
-  const cp = new Set(state.accounts.filter((a) => a.isCounterparty).map((a) => a.id));
+  if (/^fi(:|-(obligation|settlement|reversal):)/.test(txn.idempotencyKey)) return true;
+  const cp = new Set(state.accounts.filter((a) => isCounterpartyAccount(a)).map((a) => a.id));
   return state.entries.some((e) => e.transactionId === txn.id && cp.has(e.accountId));
 }
 export function workspaceTimezone(state: LedgerState, workspaceId: string): string {
@@ -568,7 +587,10 @@ function reverseTransactionInternal(
     transferGroupId: original.transferGroupId, idempotencyKey: input.idempotencyKey,
     createdBy: input.actorId, createdAt: new Date().toISOString(), payloadHash: fingerprint,
     debtId: original.debtId ?? null, fiManaged: original.fiManaged,
-    principalPaise: original.principalPaise, interestPaise: original.interestPaise,
+    principalPaise: original.principalPaise, interestPaise: original.interestPaise, feePaise: original.feePaise,
+    settlementSplit: original.settlementSplit
+      ? { ...original.settlementSplit, reversalOfId: original.id }
+      : undefined,
   };
   next.transactions.push(reversal);
   for (const e of state.entries.filter((x) => x.transactionId === original.id)) {
@@ -584,6 +606,306 @@ function reverseTransactionInternal(
   recordIdempotency(next, input.workspaceId, input.idempotencyKey, fingerprint, reversal.id);
   audit(next, input.workspaceId, input.actorId, "transaction.reverse", "transaction", original.id, input.reason);
   return { state: next, transaction: reversal, duplicate: false };
+}
+
+// ---------- FI-68: optional connected metadata classification & validation ----------
+export type OptionalMetadataTable = "settlement_events" | "financial_obligations";
+export type OptionalMetadataErrorKind = "missing_schema" | "permission_denied" | "network_error" | "unknown_error";
+export interface OptionalMetadataStatus {
+  table: OptionalMetadataTable;
+  status: "ok" | "empty" | OptionalMetadataErrorKind;
+  message?: string;
+}
+
+export function classifyOptionalTableError(error: unknown): { kind: OptionalMetadataErrorKind; message: string } {
+  const errObj = (typeof error === "object" && error !== null ? error : {}) as Record<string, unknown>;
+  const code = typeof errObj.code === "string" ? errObj.code : "";
+  const status = typeof errObj.status === "number" ? errObj.status : undefined;
+  const rawMsg = typeof errObj.message === "string"
+    ? errObj.message
+    : error instanceof Error ? error.message : String(error ?? "Unknown error");
+  const details = typeof errObj.details === "string" ? errObj.details : "";
+  const combined = `${rawMsg} ${details}`;
+  if (
+    code === "42P01" || code === "42703" || code === "PGRST205" || code === "PGRST204"
+    || /relation .* does not exist|column .* does not exist|could not find the (?:table|column) .* in the schema cache/i.test(combined)
+  ) {
+    return { kind: "missing_schema", message: rawMsg };
+  }
+  if (
+    code === "42501" || status === 401 || status === 403
+    || /permission denied|insufficient privilege|row-level security/i.test(combined)
+  ) {
+    return { kind: "permission_denied", message: rawMsg };
+  }
+  if (
+    error instanceof TypeError
+    || ["ECONNREFUSED", "ETIMEDOUT", "ENOTFOUND", "ECONNRESET", "ABORT_ERR", "FETCH_ERROR"].includes(code)
+    || status === 0 || (status !== undefined && status >= 500)
+    || /failed to fetch|network(?:error| request failed)|load failed|timeout|timed out|socket hang up|connection (?:refused|reset)/i.test(combined)
+  ) {
+    return { kind: "network_error", message: rawMsg };
+  }
+  return { kind: "unknown_error", message: rawMsg };
+}
+
+export function classifyOptionalTableResult(
+  table: OptionalMetadataTable,
+  result: { data?: unknown[] | null; error?: unknown },
+): OptionalMetadataStatus {
+  if (result.error) {
+    const { kind, message } = classifyOptionalTableError(result.error);
+    return { table, status: kind, message };
+  }
+  const rows = Array.isArray(result.data) ? result.data : [];
+  return { table, status: rows.length > 0 ? "ok" : "empty" };
+}
+
+/** Strict integer-paise parser for optional PostgREST bigint fields.
+ *  Never turns null, undefined, empty string, float, NaN or oversized values into 0. */
+export function parseSafePaiseField(value: unknown): Paise | null {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value === "number") return Number.isSafeInteger(value) ? value : null;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!/^-?\d+$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+export function parseSettlementEventRow(row: Record<string, unknown>): {
+  transactionId: string;
+  split: TransactionSettlementSplit;
+  invalidField: boolean;
+} | null {
+  if (typeof row.transaction_id !== "string" || !row.transaction_id) return null;
+  const principalPaise = parseSafePaiseField(row.principal_paise);
+  const interestPaise = parseSafePaiseField(row.interest_paise);
+  const feePaise = parseSafePaiseField(row.fee_paise);
+  const invalidField = principalPaise === null || interestPaise === null || feePaise === null;
+  const reversalOfId = typeof row.reversal_of_id === "string" ? row.reversal_of_id : null;
+  return {
+    transactionId: row.transaction_id,
+    split: { principalPaise, interestPaise, feePaise, reversalOfId },
+    invalidField,
+  };
+}
+
+// ---------- FI-62..FI-71: centralized transaction presentation ----------
+// Presentation only: never alters entries, balances or accounting. Amount is
+// signed cash movement over eligible (non-counterparty asset) accounts, except
+// ordinary internal transfers (magnitude + from/to) and single-entry
+// income/expense/refund/opening. Unknown metadata yields null, never ₹0.
+export interface TransactionPresentation {
+  amountPaise: Paise | null;
+  cashMovementPaise: Paise | null;
+  principalPaise: Paise | null;
+  interestPaise: Paise | null;
+  feePaise: Paise | null;
+  interestAndFeesPaise: Paise | null;
+  liabilityMovementPaise: Paise;
+  receivableMovementPaise: Paise;
+  isNonCash: boolean; isTransfer: boolean; isReversal: boolean;
+  kind: "borrowing" | "lending" | "payable_settlement" | "receivable_collection" | "internal_transfer" | "debt_payment" | "income" | "expense" | "refund" | "opening" | "non_cash" | "reversal" | "other";
+  label: string;
+  breakdown: { label: string; amountPaise: Paise }[];
+  fromAccountId: string | null; toAccountId: string | null;
+  unknownReason: string | null;
+}
+
+const isFITxnKey = (key: string | undefined) => !!key && /^fi(:|-(obligation|settlement|reversal):)/.test(key);
+const isSafePaiseValue = (v: unknown): v is Paise => typeof v === "number" && Number.isSafeInteger(v);
+
+export function transactionPresentation(
+  state: Pick<LedgerState, "accounts" | "entries"> & Partial<Pick<LedgerState, "transactions" | "debts">>,
+  txn: Transaction,
+  settlement?: { principalPaise: Paise | null; interestPaise: Paise | null; feePaise: Paise | null; reversalOfId?: string | null } | null,
+): TransactionPresentation {
+  const entries = state.entries.filter((e) => e.transactionId === txn.id);
+  const base: TransactionPresentation = {
+    amountPaise: null, cashMovementPaise: null, principalPaise: null,
+    interestPaise: null, feePaise: null, interestAndFeesPaise: null,
+    liabilityMovementPaise: 0, receivableMovementPaise: 0,
+    isNonCash: false, isTransfer: false, kind: "other",
+    isReversal: txn.type === "reversal",
+    label: txn.type === "reversal" ? "Reversal" : txn.type.replace(/_/g, " "),
+    breakdown: [], fromAccountId: null, toAccountId: null, unknownReason: null,
+  };
+  if (!entries.length) return { ...base, unknownReason: "No ledger entries recorded" };
+  const acc = new Map(state.accounts.map((a) => [a.id, a]));
+  if (entries.some((e) => !acc.has(e.accountId)))
+    return { ...base, unknownReason: "Account details unavailable" };
+  const debtAccountIds = new Set((state.debts ?? []).map((d) => d.accountId).filter((id): id is string => !!id));
+  const fiManagedTxn = !!(txn.fiManaged || isFITxnKey(txn.idempotencyKey));
+  // FI-70: prefer authoritative isCounterparty flag (demo/financial_obligations)
+  // and migration-18 account_type='receivable'. Only when the flag is unknown
+  // (undefined) AND the transaction itself carries FI ledger metadata do we
+  // classify an unlinked loan liability account as the counterparty leg — never
+  // relying exclusively on account names.
+  const isCounterpartyForTxn = (a: FinancialAccount, forFiTxn: boolean): boolean => {
+    if (a.isCounterparty === true) return true;
+    if (a.isCounterparty === false) return false;
+    if ((a.type as string) === "receivable") return true;
+    if (debtAccountIds.has(a.id)) return false;
+    if (forFiTxn && a.kind === "liability" && a.type === "loan") return true;
+    return false;
+  };
+  const original = txn.type === "reversal" && txn.reversalOfId
+    ? state.transactions?.find((t) => t.id === txn.reversalOfId)
+    : undefined;
+  const effectiveFiTxn = fiManagedTxn || !!(original && (original.fiManaged || isFITxnKey(original.idempotencyKey)));
+  const eligible = (e: Entry) => {
+    const a = acc.get(e.accountId)!;
+    return a.kind === "asset" && !isCounterpartyForTxn(a, effectiveFiTxn) && ["cash", "bank", "wallet", "savings"].includes(a.type);
+  };
+  const cashEntries = entries.filter(eligible);
+  const cash = cashEntries.reduce((sum, e) => sum + e.amountPaise, 0);
+  base.liabilityMovementPaise = entries.filter((e) => acc.get(e.accountId)!.kind === "liability")
+    .reduce((sum, e) => sum + e.amountPaise, 0);
+  base.receivableMovementPaise = entries.filter((e) => isCounterpartyForTxn(acc.get(e.accountId)!, effectiveFiTxn) && acc.get(e.accountId)!.kind === "asset")
+    .reduce((sum, e) => sum + e.amountPaise, 0);
+  // Split precedence: explicit settlement arg > loaded settlementSplit (never
+  // mutating transactions.principalPaise/interestPaise) > stored feePaise.
+  // Missing/null/invalid fee stays null (combined "Interest & fees"), never ₹0.
+  const split = settlement ?? txn.settlementSplit ?? null;
+  if (split) {
+    const sp = split.principalPaise;
+    const si = split.interestPaise;
+    const sf = split.feePaise;
+    base.principalPaise = isSafePaiseValue(sp) ? sp : (isSafePaiseValue(txn.principalPaise) ? txn.principalPaise : null);
+    if (isSafePaiseValue(si) && isSafePaiseValue(sf)) {
+      const agreesWithTxn = !isSafePaiseValue(txn.interestPaise) || si + sf === txn.interestPaise;
+      if (agreesWithTxn) {
+        base.interestPaise = si;
+        base.feePaise = sf;
+      } else {
+        base.interestAndFeesPaise = isSafePaiseValue(txn.interestPaise) && txn.interestPaise > 0 ? txn.interestPaise : null;
+      }
+    } else if (isSafePaiseValue(txn.interestPaise) && txn.interestPaise > 0) {
+      base.interestAndFeesPaise = txn.interestPaise;
+    } else if (isSafePaiseValue(si) && si > 0) {
+      base.interestAndFeesPaise = si;
+    }
+  } else if (txn.principalPaise !== undefined || txn.interestPaise !== undefined) {
+    base.principalPaise = isSafePaiseValue(txn.principalPaise) ? txn.principalPaise : null;
+    if (txn.feePaise !== undefined) {
+      if (isSafePaiseValue(txn.feePaise) && isSafePaiseValue(txn.interestPaise)) {
+        base.feePaise = txn.feePaise;
+        base.interestPaise = txn.interestPaise - txn.feePaise;
+      } else if (isSafePaiseValue(txn.interestPaise) && txn.interestPaise > 0) {
+        base.interestAndFeesPaise = txn.interestPaise;
+      }
+    } else if (effectiveFiTxn && isSafePaiseValue(txn.interestPaise) && txn.interestPaise > 0) {
+      base.interestAndFeesPaise = txn.interestPaise;
+    } else {
+      base.interestPaise = isSafePaiseValue(txn.interestPaise) ? txn.interestPaise : null;
+    }
+  }
+  const ordinaryTransfer = (txn.type === "transfer" || txn.type === "reversal") && entries.length === 2 && cashEntries.length === 2
+    && entries[0].amountPaise === -entries[1].amountPaise && txn.principalPaise === undefined;
+  if (ordinaryTransfer) {
+    const from = entries.find((e) => e.amountPaise < 0)!;
+    const to = entries.find((e) => e.amountPaise > 0)!;
+    base.fromAccountId = from.accountId; base.toAccountId = to.accountId;
+    base.cashMovementPaise = 0;
+    base.amountPaise = Math.abs(from.amountPaise);
+    base.isTransfer = true; base.kind = "internal_transfer";
+    base.label = txn.type === "reversal" ? "Reversal of transfer" : "Transfer";
+    base.breakdown = [{ label: `${acc.get(from.accountId)!.name} → ${acc.get(to.accountId)!.name}`, amountPaise: base.amountPaise }];
+    return base;
+  }
+  if (cashEntries.length) {
+    base.cashMovementPaise = cash;
+    base.amountPaise = cash;
+  } else if (["income", "expense", "refund", "opening", "sale", "sale_refund", "business_expense", "supplier_payment"].includes(txn.type)
+      || (txn.type === "reversal" && entries.length === 1)) {
+    // e.g. expense on a credit card / opening liability: signed entry is the
+    // amount; explicitly non-cash when no eligible account moved.
+    base.amountPaise = entries.reduce((sum, e) => sum + e.amountPaise, 0);
+    base.cashMovementPaise = 0;
+    base.isNonCash = true;
+  } else {
+    base.cashMovementPaise = 0; base.isNonCash = true;
+    base.amountPaise = base.liabilityMovementPaise || base.receivableMovementPaise || null;
+    if (base.amountPaise === null) base.unknownReason = "Cash movement unavailable";
+  }
+  if (base.principalPaise === null && (base.liabilityMovementPaise !== 0 || base.receivableMovementPaise !== 0)
+      && ["debt_payment", "transfer", "opening", "reversal"].includes(txn.type))
+    base.principalPaise = Math.abs(base.liabilityMovementPaise || base.receivableMovementPaise);
+  // FI-65 / FI-67: classify non-reversal FI cash flows by counterparty side &
+  // cash direction. For reversals, derive the ORIGINAL operation from
+  // original transaction / authoritative settlement relationship — never guess
+  // borrowing/lending from the reversal's cash sign.
+  const cpLiability = entries.some((e) => isCounterpartyForTxn(acc.get(e.accountId)!, effectiveFiTxn) && acc.get(e.accountId)!.kind === "liability");
+  const cpAsset = entries.some((e) => isCounterpartyForTxn(acc.get(e.accountId)!, effectiveFiTxn) && acc.get(e.accountId)!.kind === "asset");
+  if (txn.type === "reversal") {
+    base.kind = "reversal";
+    if (original) {
+      const origEntries = state.entries.filter((e) => e.transactionId === original.id);
+      const origCash = origEntries.filter(eligible).reduce((sum, e) => sum + e.amountPaise, 0);
+      if (cpLiability) {
+        if (original.debtId && !effectiveFiTxn) base.label = "Reversal of debt payment";
+        else if (origCash > 0) base.label = "Reversal of borrowing";
+        else if (origCash < 0) base.label = original.type === "debt_payment" && original.debtId ? "Reversal of debt payment" : "Reversal of repayment";
+        else base.label = "Reversal";
+      } else if (cpAsset) {
+        if (origCash > 0) base.label = "Reversal of collection";
+        else if (origCash < 0) base.label = "Reversal of lending";
+        else base.label = "Reversal";
+      } else if (original.type === "debt_payment") {
+        base.label = "Reversal of debt payment";
+      } else if (original.type === "income") {
+        base.label = "Reversal of income";
+      } else if (original.type === "expense") {
+        base.label = "Reversal of expense";
+      } else if (original.type === "refund") {
+        base.label = "Reversal of refund";
+      } else if (original.type === "opening") {
+        base.label = original.debtId ? "Reversal of debt creation" : "Reversal of opening balance";
+      } else {
+        base.label = "Reversal";
+      }
+    } else if (split?.reversalOfId && cpLiability) {
+      base.label = "Reversal of repayment";
+    } else if (split?.reversalOfId && cpAsset) {
+      base.label = "Reversal of collection";
+    } else if (txn.debtId) {
+      base.label = "Reversal of debt payment";
+    } else {
+      base.label = "Reversal";
+    }
+  } else if (txn.debtId && txn.type === "debt_payment" && !effectiveFiTxn) {
+    base.kind = "debt_payment";
+    base.label = "Debt payment";
+  } else if ((cpLiability || cpAsset) && base.cashMovementPaise) {
+    const inflow = base.cashMovementPaise > 0;
+    base.kind = cpLiability ? (inflow ? "borrowing" : "payable_settlement") : (inflow ? "receivable_collection" : "lending");
+    base.label = { borrowing: "Borrowing", lending: "Lending", payable_settlement: "Repayment", receivable_collection: "Collection" }[base.kind];
+  } else if (txn.type === "debt_payment") {
+    base.kind = "debt_payment";
+    base.label = "Debt payment";
+  } else if (["income", "expense", "refund", "opening"].includes(txn.type)) {
+    base.kind = txn.type as TransactionPresentation["kind"];
+    if (txn.type === "opening") base.label = txn.debtId ? "Debt created (no cash)" : "Opening balance";
+  } else if (base.isNonCash) {
+    base.kind = "non_cash";
+  }
+  if (txn.type !== "reversal") {
+    if (txn.debtId && txn.type === "opening") base.label = "Debt created (no cash)";
+    else if (txn.debtId && txn.type === "transfer") base.label = "Loan proceeds";
+  }
+  const parts: { label: string; amountPaise: Paise }[] = [];
+  if (base.principalPaise && !(txn.debtId && txn.type === "transfer")) parts.push({ label: "Principal", amountPaise: base.principalPaise });
+  if (base.interestPaise) parts.push({ label: "Interest", amountPaise: base.interestPaise });
+  if (base.feePaise) parts.push({ label: "Fee", amountPaise: base.feePaise });
+  if (base.interestAndFeesPaise) parts.push({ label: "Interest & fees", amountPaise: base.interestAndFeesPaise });
+  if (txn.debtId && txn.type === "transfer" && base.principalPaise && base.amountPaise !== null
+      && Math.abs(base.amountPaise) !== base.principalPaise)
+    parts.push({ label: "Debt created", amountPaise: base.principalPaise });
+  base.breakdown = parts;
+  return base;
 }
 
 // ---------- Derived values ----------
@@ -1390,7 +1712,7 @@ function assertEligibleCashAccount(state: LedgerState, ws: string, accountId: st
 }
 function fiPost(state: LedgerState, input: {
   workspaceId: string; type: TxnType; occurredOn: string; description: string; notes: string;
-  actorId: string; idempotencyKey: string; principalPaise: Paise; interestPaise: Paise;
+  actorId: string; idempotencyKey: string; principalPaise: Paise; interestPaise: Paise; feePaise?: Paise;
   entries: { accountId: string; amountPaise: Paise }[];
 }): { state: LedgerState; transaction: Transaction } {
   const fingerprint = payloadFingerprint("fi_post", { ...input, idempotencyKey: undefined });
@@ -1405,7 +1727,7 @@ function fiPost(state: LedgerState, input: {
     status: "posted", reversalOfId: null, refundOfId: null, transferGroupId: null,
     idempotencyKey: input.idempotencyKey, createdBy: input.actorId,
     createdAt: new Date().toISOString(), payloadHash: fingerprint,
-    principalPaise: input.principalPaise, interestPaise: input.interestPaise, fiManaged: true,
+    principalPaise: input.principalPaise, interestPaise: input.interestPaise, feePaise: input.feePaise, fiManaged: true,
   };
   next.transactions.push(txn);
   for (const e of input.entries) if (e.amountPaise !== 0) next.entries.push({ id: uid("ent"), transactionId: txn.id, accountId: e.accountId, amountPaise: e.amountPaise });
@@ -1499,7 +1821,7 @@ export function fiRecordSettlement(ledger: LedgerState, fi: FIState, input: {
     description: payable ? `Repayment to ${contact?.name ?? "contact"}` : `Collection from ${contact?.name ?? "contact"}`,
     notes: `Principal ${input.principalPaise} paise, interest ${input.interestPaise} paise, fee ${input.feePaise} paise.`,
     actorId: input.actorId, idempotencyKey: `fi-settlement:${input.idempotencyKey}`,
-    principalPaise: input.principalPaise, interestPaise: input.interestPaise + input.feePaise,
+    principalPaise: input.principalPaise, interestPaise: input.interestPaise + input.feePaise, feePaise: input.feePaise,
     entries: payable
       ? [{ accountId: input.cashAccountId, amountPaise: -total }, { accountId: ob.balanceAccountId, amountPaise: input.principalPaise }]
       : [{ accountId: input.cashAccountId, amountPaise: total }, { accountId: ob.balanceAccountId, amountPaise: -input.principalPaise }],

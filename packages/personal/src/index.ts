@@ -21,8 +21,20 @@ export interface FinancialAccount {
   id: string; workspaceId: string; name: string; type: AccountType;
   kind: "asset" | "liability"; currency: "INR"; archivedAt: string | null;
   creditLimitPaise?: Paise; dueDay?: number;
+  /** FI counterparty balance account: never an eligible cash account. */
+  isCounterparty?: boolean;
+  /** FI-81: classification confidence for connected accounts when
+   *  financial_obligations metadata may fail to load. Undefined in demo/legacy
+   *  fixtures where counterparties are explicitly flagged. */
+  counterpartyStatus?: "confirmed_counterparty" | "confirmed_ordinary" | "unresolved";
 }
 export interface Category { id: string; workspaceId: string; name: string; kind: "income" | "expense"; isSystem: boolean; archivedAt: string | null; }
+export interface TransactionSettlementSplit {
+  principalPaise: Paise | null;
+  interestPaise: Paise | null;
+  feePaise: Paise | null;
+  reversalOfId?: string | null;
+}
 export interface Transaction {
   id: string; workspaceId: string; type: TxnType; categoryId: string | null;
   occurredOn: string; // YYYY-MM-DD business date (Asia/Kolkata)
@@ -33,6 +45,13 @@ export interface Transaction {
   payloadHash?: string;
   /** Debt payment split (ORB-001): interest is the only expense portion. */
   debtId?: string | null; principalPaise?: Paise; interestPaise?: Paise;
+  /** FI-62: fee portion for presentation only; interestPaise remains interest+fee for FI accounting. */
+  feePaise?: Paise;
+  /** FI-68: presentation-only settlement metadata loaded from settlement_events.
+   *  Never read by monthlyFlows, categorySpending, balances, netWorth or TrueBalance. */
+  settlementSplit?: TransactionSettlementSplit;
+  /** FI-07: originated by Financial Intelligence; generic reversal/mutation forbidden. */
+  fiManaged?: boolean;
 }
 export interface Entry { id: string; transactionId: string; accountId: string; amountPaise: Paise; }
 export interface Budget { id: string; workspaceId: string; categoryId: string; month: string; limitPaise: Paise; }
@@ -153,6 +172,64 @@ function clone(state: LedgerState): LedgerState { return JSON.parse(JSON.stringi
 export function assertWorkspaceWritable(state: LedgerState, workspaceId: string): void {
   const ws = (state.workspaces ?? []).find((w) => w.id === workspaceId);
   if (ws?.archivedAt) throw new Error("Workspace is archived and read-only");
+}
+/** FI-08 / FI-70 / FI-81: counterparty accounts report in net worth but only FI handlers may mutate them.
+ *  Authoritative sources only: explicit isCounterparty flag (demo fiCreateObligation or
+ *  connected financial_obligations.balance_account_id) or migration-18 account_type='receivable'.
+ *  Never matches ordinary accounts purely by name. Unresolved loan accounts are tracked
+ *  separately via isCounterpartyUnresolved() so they fail closed without being mislabelled. */
+export function isCounterpartyAccount(a: FinancialAccount | undefined): boolean {
+  if (!a) return false;
+  if (a.isCounterparty === true) return true;
+  if (a.isCounterparty === false) return false;
+  return (a.type as string) === "receivable";
+}
+export function isCounterpartyUnresolved(a: FinancialAccount | undefined): boolean {
+  return !!a && a.counterpartyStatus === "unresolved";
+}
+export function isCounterpartyOrUnresolved(a: FinancialAccount | undefined): boolean {
+  return isCounterpartyAccount(a) || isCounterpartyUnresolved(a);
+}
+export function assertNotCounterpartyAccount(a: FinancialAccount | undefined, action = "modify"): void {
+  if (isCounterpartyAccount(a)) throw new Error(`Financial Intelligence counterparty account cannot be ${action} directly — use the People ledger workflow`);
+  if (isCounterpartyUnresolved(a)) throw new Error(`Account classification is temporarily unavailable (obligation metadata could not be loaded), so this loan account cannot be ${action} yet — retry loading workspace metadata first`);
+}
+/** FI-81: true when any entry on a transaction touches an account whose
+ *  counterparty classification is temporarily unresolved. */
+export function isTransactionUnresolvedAccount(
+  state: Pick<LedgerState, "accounts" | "entries">,
+  txn: Transaction,
+): boolean {
+  const byId = new Map(state.accounts.map((a) => [a.id, a]));
+  return state.entries.some((e) => e.transactionId === txn.id && isCounterpartyUnresolved(byId.get(e.accountId)));
+}
+/** FI-32: account linked to a managed legacy debt. Ordinary transfers/postings
+ * would move the liability balance without updating debt outstanding. */
+export function managedDebtForAccount(state: LedgerState, workspaceId: string, accountId: string): Debt | undefined {
+  return state.debts.find((d) => d.workspaceId === workspaceId && d.accountId === accountId && !d.archivedAt);
+}
+export const MANAGED_DEBT_ACCOUNT_MESSAGE = "This account is linked to a debt. Use Record Payment to update your outstanding balance correctly.";
+export function assertNotManagedDebtAccount(state: LedgerState, workspaceId: string, accountId: string): void {
+  if (managedDebtForAccount(state, workspaceId, accountId)) throw new Error(MANAGED_DEBT_ACCOUNT_MESSAGE);
+}
+/** FI-37: non-destructive reconciliation. Liability balance should equal
+ * -outstandingPaise. Never rewrites either figure. */
+export function debtReconciliation(state: LedgerState, debt: Debt): {
+  outstandingPaise: Paise; liabilityBalancePaise: Paise | null;
+  expectedLiabilityBalancePaise: Paise; discrepancyPaise: Paise | null; consistent: boolean;
+} {
+  const expected = -debt.outstandingPaise;
+  if (!debt.accountId) return { outstandingPaise: debt.outstandingPaise, liabilityBalancePaise: null, expectedLiabilityBalancePaise: expected, discrepancyPaise: null, consistent: false };
+  const bal = accountBalance(state, debt.accountId);
+  const disc = bal - expected;
+  return { outstandingPaise: debt.outstandingPaise, liabilityBalancePaise: bal, expectedLiabilityBalancePaise: expected, discrepancyPaise: disc, consistent: disc === 0 };
+}
+/** FI-07: FI-originated txn (explicit marker, legacy fi- or connected fi: key, or counterparty entry). */
+export function isFIManagedTransaction(state: LedgerState, txn: Transaction): boolean {
+  if (txn.fiManaged) return true;
+  if (/^fi(:|-(obligation|settlement|reversal):)/.test(txn.idempotencyKey)) return true;
+  const cp = new Set(state.accounts.filter((a) => isCounterpartyAccount(a)).map((a) => a.id));
+  return state.entries.some((e) => e.transactionId === txn.id && cp.has(e.accountId));
 }
 export function workspaceTimezone(state: LedgerState, workspaceId: string): string {
   return (state.workspaces ?? []).find((w) => w.id === workspaceId)?.timezone ?? DEFAULT_TIMEZONE;
@@ -392,6 +469,8 @@ export function postTransaction(state: LedgerState, input: PostInput): PostResul
   if (input.amountPaise <= 0) throw new Error("Amount must be greater than zero");
   const account = state.accounts.find((a) => a.id === input.accountId && a.workspaceId === input.workspaceId);
   if (!account) throw new Error("Account not found in this workspace");
+  assertNotCounterpartyAccount(account, "used for generic income/expense/refund/import entries");
+  assertNotManagedDebtAccount(state, input.workspaceId, input.accountId);
   if (account.archivedAt) throw new Error("Account is archived");
   if (input.categoryId) {
     const cat = state.categories.find((c) => c.id === input.categoryId && c.workspaceId === input.workspaceId);
@@ -410,6 +489,8 @@ export function postTransaction(state: LedgerState, input: PostInput): PostResul
     if (!original) throw new Error("Original expense not found");
     if (original.workspaceId !== input.workspaceId) throw new Error("Original expense is in another workspace");
     if (original.type !== "expense" && original.type !== "business_expense") throw new Error("Refunds must link to an expense");
+    if (isFIManagedTransaction(state, original)) throw new Error("Financial Intelligence transactions cannot be refunded generically — use the People ledger workflow");
+    if (isTransactionUnresolvedAccount(state, original)) throw new Error("Account classification is temporarily unavailable (obligation metadata could not be loaded), so this transaction cannot be refunded yet — retry loading workspace metadata first");
     if (original.status !== "posted") throw new Error("Original expense is not posted (reversed expenses cannot be refunded)");
     if (input.occurredOn < original.occurredOn) throw new Error("Refund date cannot be before the original expense date");
     if (input.categoryId && original.categoryId && input.categoryId !== original.categoryId) {
@@ -458,6 +539,8 @@ export function postTransfer(
   for (const id of [input.fromAccountId, input.toAccountId]) {
     const a = state.accounts.find((x) => x.id === id && x.workspaceId === input.workspaceId);
     if (!a) throw new Error("Account not found in this workspace");
+    assertNotCounterpartyAccount(a, "used in ordinary transfers");
+    assertNotManagedDebtAccount(state, input.workspaceId, id);
     if (a.archivedAt) throw new Error(`Account ${a.name} is archived`);
   }
   const next = clone(state);
@@ -483,6 +566,11 @@ export function postTransfer(
 export function reverseTransaction(
   state: LedgerState,
   input: { workspaceId: string; transactionId: string; occurredOn: string; reason: string; actorId: string; idempotencyKey: string },
+): PostResult { return reverseTransactionInternal(state, input, false); }
+function reverseTransactionInternal(
+  state: LedgerState,
+  input: { workspaceId: string; transactionId: string; occurredOn: string; reason: string; actorId: string; idempotencyKey: string },
+  allowFIManaged: boolean,
 ): PostResult {
   const fingerprint = payloadFingerprint("reverse_transaction", { ...input, idempotencyKey: undefined });
   const dup = checkIdempotency(state, input.workspaceId, input.idempotencyKey, fingerprint);
@@ -491,6 +579,12 @@ export function reverseTransaction(
   assertValidDate(input.occurredOn, "reversal date");
   const original = state.transactions.find((t) => t.id === input.transactionId && t.workspaceId === input.workspaceId);
   if (!original) throw new Error("Transaction not found");
+  if (!allowFIManaged && isFIManagedTransaction(state, original)) {
+    throw new Error("Financial Intelligence transactions cannot be reversed generically — reverse the settlement in the People ledger so the obligation stays synchronized");
+  }
+  if (!allowFIManaged && isTransactionUnresolvedAccount(state, original)) {
+    throw new Error("Account classification is temporarily unavailable (obligation metadata could not be loaded), so this transaction cannot be reversed yet — retry loading workspace metadata first");
+  }
   if (original.status === "reversed") throw new Error("Transaction is already reversed");
   if (original.type === "reversal") throw new Error("A reversal cannot be reversed; post a new transaction instead");
   // Single-sided reversal would break the paired workspace / POS records:
@@ -517,8 +611,11 @@ export function reverseTransaction(
     status: "posted", reversalOfId: original.id, refundOfId: null,
     transferGroupId: original.transferGroupId, idempotencyKey: input.idempotencyKey,
     createdBy: input.actorId, createdAt: new Date().toISOString(), payloadHash: fingerprint,
-    debtId: original.debtId ?? null,
-    principalPaise: original.principalPaise, interestPaise: original.interestPaise,
+    debtId: original.debtId ?? null, fiManaged: original.fiManaged,
+    principalPaise: original.principalPaise, interestPaise: original.interestPaise, feePaise: original.feePaise,
+    settlementSplit: original.settlementSplit
+      ? { ...original.settlementSplit, reversalOfId: original.id }
+      : undefined,
   };
   next.transactions.push(reversal);
   for (const e of state.entries.filter((x) => x.transactionId === original.id)) {
@@ -534,6 +631,306 @@ export function reverseTransaction(
   recordIdempotency(next, input.workspaceId, input.idempotencyKey, fingerprint, reversal.id);
   audit(next, input.workspaceId, input.actorId, "transaction.reverse", "transaction", original.id, input.reason);
   return { state: next, transaction: reversal, duplicate: false };
+}
+
+// ---------- FI-68: optional connected metadata classification & validation ----------
+export type OptionalMetadataTable = "settlement_events" | "financial_obligations";
+export type OptionalMetadataErrorKind = "missing_schema" | "permission_denied" | "network_error" | "unknown_error";
+export interface OptionalMetadataStatus {
+  table: OptionalMetadataTable;
+  status: "ok" | "empty" | OptionalMetadataErrorKind;
+  message?: string;
+}
+
+export function classifyOptionalTableError(error: unknown): { kind: OptionalMetadataErrorKind; message: string } {
+  const errObj = (typeof error === "object" && error !== null ? error : {}) as Record<string, unknown>;
+  const code = typeof errObj.code === "string" ? errObj.code : "";
+  const status = typeof errObj.status === "number" ? errObj.status : undefined;
+  const rawMsg = typeof errObj.message === "string"
+    ? errObj.message
+    : error instanceof Error ? error.message : String(error ?? "Unknown error");
+  const details = typeof errObj.details === "string" ? errObj.details : "";
+  const combined = `${rawMsg} ${details}`;
+  if (
+    code === "42P01" || code === "42703" || code === "PGRST205" || code === "PGRST204"
+    || /relation .* does not exist|column .* does not exist|could not find the (?:table|column) .* in the schema cache/i.test(combined)
+  ) {
+    return { kind: "missing_schema", message: rawMsg };
+  }
+  if (
+    code === "42501" || status === 401 || status === 403
+    || /permission denied|insufficient privilege|row-level security/i.test(combined)
+  ) {
+    return { kind: "permission_denied", message: rawMsg };
+  }
+  if (
+    error instanceof TypeError
+    || ["ECONNREFUSED", "ETIMEDOUT", "ENOTFOUND", "ECONNRESET", "ABORT_ERR", "FETCH_ERROR"].includes(code)
+    || status === 0 || (status !== undefined && status >= 500)
+    || /failed to fetch|network(?:error| request failed)|load failed|timeout|timed out|socket hang up|connection (?:refused|reset)/i.test(combined)
+  ) {
+    return { kind: "network_error", message: rawMsg };
+  }
+  return { kind: "unknown_error", message: rawMsg };
+}
+
+export function classifyOptionalTableResult(
+  table: OptionalMetadataTable,
+  result: { data?: unknown[] | null; error?: unknown },
+): OptionalMetadataStatus {
+  if (result.error) {
+    const { kind, message } = classifyOptionalTableError(result.error);
+    return { table, status: kind, message };
+  }
+  const rows = Array.isArray(result.data) ? result.data : [];
+  return { table, status: rows.length > 0 ? "ok" : "empty" };
+}
+
+/** Strict integer-paise parser for optional PostgREST bigint fields.
+ *  Never turns null, undefined, empty string, float, NaN or oversized values into 0. */
+export function parseSafePaiseField(value: unknown): Paise | null {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value === "number") return Number.isSafeInteger(value) ? value : null;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!/^-?\d+$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+export function parseSettlementEventRow(row: Record<string, unknown>): {
+  transactionId: string;
+  split: TransactionSettlementSplit;
+  invalidField: boolean;
+} | null {
+  if (typeof row.transaction_id !== "string" || !row.transaction_id) return null;
+  const principalPaise = parseSafePaiseField(row.principal_paise);
+  const interestPaise = parseSafePaiseField(row.interest_paise);
+  const feePaise = parseSafePaiseField(row.fee_paise);
+  const invalidField = principalPaise === null || interestPaise === null || feePaise === null;
+  const reversalOfId = typeof row.reversal_of_id === "string" ? row.reversal_of_id : null;
+  return {
+    transactionId: row.transaction_id,
+    split: { principalPaise, interestPaise, feePaise, reversalOfId },
+    invalidField,
+  };
+}
+
+// ---------- FI-62..FI-71: centralized transaction presentation ----------
+// Presentation only: never alters entries, balances or accounting. Amount is
+// signed cash movement over eligible (non-counterparty asset) accounts, except
+// ordinary internal transfers (magnitude + from/to) and single-entry
+// income/expense/refund/opening. Unknown metadata yields null, never ₹0.
+export interface TransactionPresentation {
+  amountPaise: Paise | null;
+  cashMovementPaise: Paise | null;
+  principalPaise: Paise | null;
+  interestPaise: Paise | null;
+  feePaise: Paise | null;
+  interestAndFeesPaise: Paise | null;
+  liabilityMovementPaise: Paise;
+  receivableMovementPaise: Paise;
+  isNonCash: boolean; isTransfer: boolean; isReversal: boolean;
+  kind: "borrowing" | "lending" | "payable_settlement" | "receivable_collection" | "internal_transfer" | "debt_payment" | "income" | "expense" | "refund" | "opening" | "non_cash" | "reversal" | "other";
+  label: string;
+  breakdown: { label: string; amountPaise: Paise }[];
+  fromAccountId: string | null; toAccountId: string | null;
+  unknownReason: string | null;
+}
+
+const isFITxnKey = (key: string | undefined) => !!key && /^fi(:|-(obligation|settlement|reversal):)/.test(key);
+const isSafePaiseValue = (v: unknown): v is Paise => typeof v === "number" && Number.isSafeInteger(v);
+
+export function transactionPresentation(
+  state: Pick<LedgerState, "accounts" | "entries"> & Partial<Pick<LedgerState, "transactions" | "debts">>,
+  txn: Transaction,
+  settlement?: { principalPaise: Paise | null; interestPaise: Paise | null; feePaise: Paise | null; reversalOfId?: string | null } | null,
+): TransactionPresentation {
+  const entries = state.entries.filter((e) => e.transactionId === txn.id);
+  const base: TransactionPresentation = {
+    amountPaise: null, cashMovementPaise: null, principalPaise: null,
+    interestPaise: null, feePaise: null, interestAndFeesPaise: null,
+    liabilityMovementPaise: 0, receivableMovementPaise: 0,
+    isNonCash: false, isTransfer: false, kind: "other",
+    isReversal: txn.type === "reversal",
+    label: txn.type === "reversal" ? "Reversal" : txn.type.replace(/_/g, " "),
+    breakdown: [], fromAccountId: null, toAccountId: null, unknownReason: null,
+  };
+  if (!entries.length) return { ...base, unknownReason: "No ledger entries recorded" };
+  const acc = new Map(state.accounts.map((a) => [a.id, a]));
+  if (entries.some((e) => !acc.has(e.accountId)))
+    return { ...base, unknownReason: "Account details unavailable" };
+  const debtAccountIds = new Set((state.debts ?? []).map((d) => d.accountId).filter((id): id is string => !!id));
+  const fiManagedTxn = !!(txn.fiManaged || isFITxnKey(txn.idempotencyKey));
+  // FI-70: prefer authoritative isCounterparty flag (demo/financial_obligations)
+  // and migration-18 account_type='receivable'. Only when the flag is unknown
+  // (undefined) AND the transaction itself carries FI ledger metadata do we
+  // classify an unlinked loan liability account as the counterparty leg — never
+  // relying exclusively on account names.
+  const isCounterpartyForTxn = (a: FinancialAccount, forFiTxn: boolean): boolean => {
+    if (a.isCounterparty === true) return true;
+    if (a.isCounterparty === false) return false;
+    if ((a.type as string) === "receivable") return true;
+    if (debtAccountIds.has(a.id)) return false;
+    if (forFiTxn && a.kind === "liability" && a.type === "loan") return true;
+    return false;
+  };
+  const original = txn.type === "reversal" && txn.reversalOfId
+    ? state.transactions?.find((t) => t.id === txn.reversalOfId)
+    : undefined;
+  const effectiveFiTxn = fiManagedTxn || !!(original && (original.fiManaged || isFITxnKey(original.idempotencyKey)));
+  const eligible = (e: Entry) => {
+    const a = acc.get(e.accountId)!;
+    return a.kind === "asset" && !isCounterpartyForTxn(a, effectiveFiTxn) && ["cash", "bank", "wallet", "savings"].includes(a.type);
+  };
+  const cashEntries = entries.filter(eligible);
+  const cash = cashEntries.reduce((sum, e) => sum + e.amountPaise, 0);
+  base.liabilityMovementPaise = entries.filter((e) => acc.get(e.accountId)!.kind === "liability")
+    .reduce((sum, e) => sum + e.amountPaise, 0);
+  base.receivableMovementPaise = entries.filter((e) => isCounterpartyForTxn(acc.get(e.accountId)!, effectiveFiTxn) && acc.get(e.accountId)!.kind === "asset")
+    .reduce((sum, e) => sum + e.amountPaise, 0);
+  // Split precedence: explicit settlement arg > loaded settlementSplit (never
+  // mutating transactions.principalPaise/interestPaise) > stored feePaise.
+  // Missing/null/invalid fee stays null (combined "Interest & fees"), never ₹0.
+  const split = settlement ?? txn.settlementSplit ?? null;
+  if (split) {
+    const sp = split.principalPaise;
+    const si = split.interestPaise;
+    const sf = split.feePaise;
+    base.principalPaise = isSafePaiseValue(sp) ? sp : (isSafePaiseValue(txn.principalPaise) ? txn.principalPaise : null);
+    if (isSafePaiseValue(si) && isSafePaiseValue(sf)) {
+      const agreesWithTxn = !isSafePaiseValue(txn.interestPaise) || si + sf === txn.interestPaise;
+      if (agreesWithTxn) {
+        base.interestPaise = si;
+        base.feePaise = sf;
+      } else {
+        base.interestAndFeesPaise = isSafePaiseValue(txn.interestPaise) && txn.interestPaise > 0 ? txn.interestPaise : null;
+      }
+    } else if (isSafePaiseValue(txn.interestPaise) && txn.interestPaise > 0) {
+      base.interestAndFeesPaise = txn.interestPaise;
+    } else if (isSafePaiseValue(si) && si > 0) {
+      base.interestAndFeesPaise = si;
+    }
+  } else if (txn.principalPaise !== undefined || txn.interestPaise !== undefined) {
+    base.principalPaise = isSafePaiseValue(txn.principalPaise) ? txn.principalPaise : null;
+    if (txn.feePaise !== undefined) {
+      if (isSafePaiseValue(txn.feePaise) && isSafePaiseValue(txn.interestPaise)) {
+        base.feePaise = txn.feePaise;
+        base.interestPaise = txn.interestPaise - txn.feePaise;
+      } else if (isSafePaiseValue(txn.interestPaise) && txn.interestPaise > 0) {
+        base.interestAndFeesPaise = txn.interestPaise;
+      }
+    } else if (effectiveFiTxn && isSafePaiseValue(txn.interestPaise) && txn.interestPaise > 0) {
+      base.interestAndFeesPaise = txn.interestPaise;
+    } else {
+      base.interestPaise = isSafePaiseValue(txn.interestPaise) ? txn.interestPaise : null;
+    }
+  }
+  const ordinaryTransfer = (txn.type === "transfer" || txn.type === "reversal") && entries.length === 2 && cashEntries.length === 2
+    && entries[0].amountPaise === -entries[1].amountPaise && txn.principalPaise === undefined;
+  if (ordinaryTransfer) {
+    const from = entries.find((e) => e.amountPaise < 0)!;
+    const to = entries.find((e) => e.amountPaise > 0)!;
+    base.fromAccountId = from.accountId; base.toAccountId = to.accountId;
+    base.cashMovementPaise = 0;
+    base.amountPaise = Math.abs(from.amountPaise);
+    base.isTransfer = true; base.kind = "internal_transfer";
+    base.label = txn.type === "reversal" ? "Reversal of transfer" : "Transfer";
+    base.breakdown = [{ label: `${acc.get(from.accountId)!.name} → ${acc.get(to.accountId)!.name}`, amountPaise: base.amountPaise }];
+    return base;
+  }
+  if (cashEntries.length) {
+    base.cashMovementPaise = cash;
+    base.amountPaise = cash;
+  } else if (["income", "expense", "refund", "opening", "sale", "sale_refund", "business_expense", "supplier_payment"].includes(txn.type)
+      || (txn.type === "reversal" && entries.length === 1)) {
+    // e.g. expense on a credit card / opening liability: signed entry is the
+    // amount; explicitly non-cash when no eligible account moved.
+    base.amountPaise = entries.reduce((sum, e) => sum + e.amountPaise, 0);
+    base.cashMovementPaise = 0;
+    base.isNonCash = true;
+  } else {
+    base.cashMovementPaise = 0; base.isNonCash = true;
+    base.amountPaise = base.liabilityMovementPaise || base.receivableMovementPaise || null;
+    if (base.amountPaise === null) base.unknownReason = "Cash movement unavailable";
+  }
+  if (base.principalPaise === null && (base.liabilityMovementPaise !== 0 || base.receivableMovementPaise !== 0)
+      && ["debt_payment", "transfer", "opening", "reversal"].includes(txn.type))
+    base.principalPaise = Math.abs(base.liabilityMovementPaise || base.receivableMovementPaise);
+  // FI-65 / FI-67: classify non-reversal FI cash flows by counterparty side &
+  // cash direction. For reversals, derive the ORIGINAL operation from
+  // original transaction / authoritative settlement relationship — never guess
+  // borrowing/lending from the reversal's cash sign.
+  const cpLiability = entries.some((e) => isCounterpartyForTxn(acc.get(e.accountId)!, effectiveFiTxn) && acc.get(e.accountId)!.kind === "liability");
+  const cpAsset = entries.some((e) => isCounterpartyForTxn(acc.get(e.accountId)!, effectiveFiTxn) && acc.get(e.accountId)!.kind === "asset");
+  if (txn.type === "reversal") {
+    base.kind = "reversal";
+    if (original) {
+      const origEntries = state.entries.filter((e) => e.transactionId === original.id);
+      const origCash = origEntries.filter(eligible).reduce((sum, e) => sum + e.amountPaise, 0);
+      if (cpLiability) {
+        if (original.debtId && !effectiveFiTxn) base.label = "Reversal of debt payment";
+        else if (origCash > 0) base.label = "Reversal of borrowing";
+        else if (origCash < 0) base.label = original.type === "debt_payment" && original.debtId ? "Reversal of debt payment" : "Reversal of repayment";
+        else base.label = "Reversal";
+      } else if (cpAsset) {
+        if (origCash > 0) base.label = "Reversal of collection";
+        else if (origCash < 0) base.label = "Reversal of lending";
+        else base.label = "Reversal";
+      } else if (original.type === "debt_payment") {
+        base.label = "Reversal of debt payment";
+      } else if (original.type === "income") {
+        base.label = "Reversal of income";
+      } else if (original.type === "expense") {
+        base.label = "Reversal of expense";
+      } else if (original.type === "refund") {
+        base.label = "Reversal of refund";
+      } else if (original.type === "opening") {
+        base.label = original.debtId ? "Reversal of debt creation" : "Reversal of opening balance";
+      } else {
+        base.label = "Reversal";
+      }
+    } else if (split?.reversalOfId && cpLiability) {
+      base.label = "Reversal of repayment";
+    } else if (split?.reversalOfId && cpAsset) {
+      base.label = "Reversal of collection";
+    } else if (txn.debtId) {
+      base.label = "Reversal of debt payment";
+    } else {
+      base.label = "Reversal";
+    }
+  } else if (txn.debtId && txn.type === "debt_payment" && !effectiveFiTxn) {
+    base.kind = "debt_payment";
+    base.label = "Debt payment";
+  } else if ((cpLiability || cpAsset) && base.cashMovementPaise) {
+    const inflow = base.cashMovementPaise > 0;
+    base.kind = cpLiability ? (inflow ? "borrowing" : "payable_settlement") : (inflow ? "receivable_collection" : "lending");
+    base.label = { borrowing: "Borrowing", lending: "Lending", payable_settlement: "Repayment", receivable_collection: "Collection" }[base.kind];
+  } else if (txn.type === "debt_payment") {
+    base.kind = "debt_payment";
+    base.label = "Debt payment";
+  } else if (["income", "expense", "refund", "opening"].includes(txn.type)) {
+    base.kind = txn.type as TransactionPresentation["kind"];
+    if (txn.type === "opening") base.label = txn.debtId ? "Debt created (no cash)" : "Opening balance";
+  } else if (base.isNonCash) {
+    base.kind = "non_cash";
+  }
+  if (txn.type !== "reversal") {
+    if (txn.debtId && txn.type === "opening") base.label = "Debt created (no cash)";
+    else if (txn.debtId && txn.type === "transfer") base.label = "Loan proceeds";
+  }
+  const parts: { label: string; amountPaise: Paise }[] = [];
+  if (base.principalPaise && !(txn.debtId && txn.type === "transfer")) parts.push({ label: "Principal", amountPaise: base.principalPaise });
+  if (base.interestPaise) parts.push({ label: "Interest", amountPaise: base.interestPaise });
+  if (base.feePaise) parts.push({ label: "Fee", amountPaise: base.feePaise });
+  if (base.interestAndFeesPaise) parts.push({ label: "Interest & fees", amountPaise: base.interestAndFeesPaise });
+  if (txn.debtId && txn.type === "transfer" && base.principalPaise && base.amountPaise !== null
+      && Math.abs(base.amountPaise) !== base.principalPaise)
+    parts.push({ label: "Debt created", amountPaise: base.principalPaise });
+  base.breakdown = parts;
+  return base;
 }
 
 // ---------- Derived values ----------
@@ -809,6 +1206,7 @@ export function createDebtWithLiability(
   if (proceeds > 0) {
     const acc = state.accounts.find((a) => a.id === input.proceedsAccountId && a.workspaceId === input.workspaceId);
     if (!acc || acc.kind !== "asset" || acc.archivedAt) throw new Error("Proceeds account must be an active asset account in this workspace");
+    assertNotCounterpartyAccount(acc, "used as a debt proceeds account");
     if (proceeds !== input.outstandingPaise) throw new Error("New borrowing proceeds must equal the initial outstanding amount");
   }
   const next = clone(state);
@@ -868,12 +1266,21 @@ export function recordDebtPayment(
   if (!debt || debt.archivedAt) throw new Error("Debt not found in this workspace");
   if (!debt.accountId) throw new Error("Debt has no linked liability account — migrate it before recording payments");
   const liability = state.accounts.find((a) => a.id === debt.accountId && a.workspaceId === input.workspaceId);
+  assertNotCounterpartyAccount(liability, "paid through the generic debt workflow");
   if (!liability || liability.kind !== "liability") {
     throw new Error("Linked liability account is missing or not a liability in this workspace");
   }
   if (liability.archivedAt) throw new Error("Linked liability account is archived");
+  // FI-38: never accept a new payment into an inconsistent debt/liability
+  // relationship. Idempotent replay above returns before this check, and
+  // reversal/recovery paths are unaffected. Nothing is auto-corrected.
+  const rec = debtReconciliation(state, debt);
+  if (!rec.consistent) {
+    throw new Error(`Reconciliation required: debt outstanding is ${rec.outstandingPaise} paise but the linked liability balance is ${rec.liabilityBalancePaise} paise (expected ${rec.expectedLiabilityBalancePaise} paise). Review the account history and resolve the discrepancy before recording a new payment; no records were changed.`);
+  }
   const from = state.accounts.find((a) => a.id === input.fromAccountId && a.workspaceId === input.workspaceId);
   if (!from || from.kind !== "asset" || from.archivedAt) throw new Error("Payment account must be an active asset account in this workspace");
+  assertNotCounterpartyAccount(from, "used as a debt payment account");
   const principalPaise = input.totalPaise - input.interestPaise;
   if (principalPaise > debt.outstandingPaise) {
     throw new Error(`Principal portion exceeds outstanding (${debt.outstandingPaise} paise)`);
@@ -1012,6 +1419,7 @@ export function createRecurringItem(
   if (input.accountId) {
     const acc = state.accounts.find((a) => a.id === input.accountId && a.workspaceId === input.workspaceId);
     if (!acc || acc.archivedAt) throw new Error("Account not found in this workspace");
+    assertNotCounterpartyAccount(acc, "used for recurring items");
   }
   if (input.categoryId) {
     const cat = state.categories.find((c) => c.id === input.categoryId && c.workspaceId === input.workspaceId);
@@ -1246,7 +1654,12 @@ export function migrateLegacyDebts(
   };
   const next = clone(state);
   for (const debt of next.debts.filter((d) => d.workspaceId === input.workspaceId && !d.archivedAt)) {
-    if (debt.accountId) { report.alreadyLinkedDebtIds.push(debt.id); continue; }
+    if (debt.accountId) {
+      const linked = next.accounts.find((a) => a.id === debt.accountId);
+      if (isCounterpartyAccount(linked)) { report.manualCorrection.push({ debtId: debt.id, name: debt.name, reason: "Linked to a Financial Intelligence counterparty account — manage in the People ledger" }); continue; }
+      if (isCounterpartyUnresolved(linked)) { report.manualCorrection.push({ debtId: debt.id, name: debt.name, reason: "Account classification is temporarily unavailable (obligation metadata could not be loaded) — retry before migrating" }); continue; }
+      report.alreadyLinkedDebtIds.push(debt.id); continue;
+    }
     if (!Number.isSafeInteger(debt.outstandingPaise) || debt.outstandingPaise < 0
         || !Number.isSafeInteger(debt.principalPaise) || debt.principalPaise < 0) {
       report.manualCorrection.push({ debtId: debt.id, name: debt.name, reason: "Invalid principal/outstanding amount" });
@@ -1284,3 +1697,654 @@ export function migrateLegacyDebts(
   }
   return { state: next, report };
 }
+
+// ---------- Financial Intelligence demo/domain operations (028E.4) ----------
+// Demo borrowing/lending/settlements post through THIS ledger (transactions +
+// entries + counterparty liability/receivable accounts), never a parallel
+// balance system. Connected mode uses migration-18 RPCs, which post the same
+// shapes server-side. Borrowed/lent principal is a transfer, never income or
+// expense; only settled interest/fees flow through monthlyFlows.
+export interface FIContact { id: string; name: string; phone?: string; archived?: boolean }
+export interface FIObligation {
+  id: string; contactId: string; direction: "payable" | "receivable";
+  principalPaise: Paise; outstandingPaise: Paise; interestPaise: Paise; feePaise: Paise;
+  dueOn?: string; classification: string; status: "active" | "settled";
+  createdOn: string; note?: string; cashAccountId?: string; balanceAccountId?: string;
+  idempotencyKey?: string;
+}
+export interface FISettlement {
+  id: string; obligationId: string; principalPaise: Paise; interestPaise: Paise; feePaise: Paise;
+  reversalOfId?: string; occurredOn: string; reversed?: boolean;
+  /** FI-09: portion deducted from previously recorded interest/fees (connected parity). */
+  interestDeductedPaise?: Paise; feeDeductedPaise?: Paise;
+  idempotencyKey: string; cashAccountId?: string; transactionId?: string;
+}
+export interface FIReserve { id: string; amountPaise: Paise; purpose: string; status: "active" | "released"; obligationId?: string; idempotencyKey?: string }
+export interface FICommitment { id: string; label: string; amountPaise: Paise; dueOn: string; coveredPaise: Paise; coveredByReserveId?: string; occurrenceKey?: string; coverageKeys?: string[] }
+export interface FIPromise { id: string; obligationId: string; amountPaise: Paise; promisedOn: string; note?: string; idempotencyKey?: string }
+export interface FIState {
+  contacts: FIContact[]; obligations: FIObligation[]; settlements: FISettlement[];
+  reserves: FIReserve[]; commitments: FICommitment[]; promises: FIPromise[];
+}
+export const emptyFIState = (): FIState => ({ contacts: [], obligations: [], settlements: [], reserves: [], commitments: [], promises: [] });
+const cloneFI = (fi: FIState): FIState => JSON.parse(JSON.stringify(fi)) as FIState;
+
+function assertEligibleCashAccount(state: LedgerState, ws: string, accountId: string): FinancialAccount {
+  const a = state.accounts.find((x) => x.id === accountId && x.workspaceId === ws);
+  if (!a || a.kind !== "asset" || a.archivedAt || isCounterpartyOrUnresolved(a) || !["cash", "bank", "wallet", "savings"].includes(a.type)) {
+    throw new Error("Choose an eligible active cash, bank, wallet or savings account in this workspace");
+  }
+  return a;
+}
+function fiPost(state: LedgerState, input: {
+  workspaceId: string; type: TxnType; occurredOn: string; description: string; notes: string;
+  actorId: string; idempotencyKey: string; principalPaise: Paise; interestPaise: Paise; feePaise?: Paise;
+  entries: { accountId: string; amountPaise: Paise }[];
+}): { state: LedgerState; transaction: Transaction } {
+  const fingerprint = payloadFingerprint("fi_post", { ...input, idempotencyKey: undefined });
+  const dup = checkIdempotency(state, input.workspaceId, input.idempotencyKey, fingerprint);
+  if (dup) return { state, transaction: dup };
+  assertWorkspaceWritable(state, input.workspaceId);
+  assertValidDate(input.occurredOn);
+  const next = clone(state);
+  const txn: Transaction = {
+    id: uid("txn"), workspaceId: input.workspaceId, type: input.type, categoryId: null,
+    occurredOn: input.occurredOn, description: input.description, notes: input.notes,
+    status: "posted", reversalOfId: null, refundOfId: null, transferGroupId: null,
+    idempotencyKey: input.idempotencyKey, createdBy: input.actorId,
+    createdAt: new Date().toISOString(), payloadHash: fingerprint,
+    principalPaise: input.principalPaise, interestPaise: input.interestPaise, feePaise: input.feePaise, fiManaged: true,
+  };
+  next.transactions.push(txn);
+  for (const e of input.entries) if (e.amountPaise !== 0) next.entries.push({ id: uid("ent"), transactionId: txn.id, accountId: e.accountId, amountPaise: e.amountPaise });
+  recordIdempotency(next, input.workspaceId, input.idempotencyKey, fingerprint, txn.id);
+  audit(next, input.workspaceId, input.actorId, `fi.${input.type}`, "transaction", txn.id, input.description);
+  return { state: next, transaction: txn };
+}
+
+export function fiCreateObligation(ledger: LedgerState, fi: FIState, input: {
+  workspaceId: string; contactId: string; direction: "payable" | "receivable";
+  principalPaise: Paise; interestPaise?: Paise; feePaise?: Paise; dueOn?: string; note?: string;
+  cashAccountId: string; occurredOn: string; actorId: string; idempotencyKey: string;
+}): { ledger: LedgerState; fi: FIState; obligation: FIObligation; duplicate: boolean } {
+  const prior = fi.obligations.find((o) => o.idempotencyKey === input.idempotencyKey);
+  if (prior) {
+    if (prior.contactId !== input.contactId || prior.direction !== input.direction || prior.principalPaise !== input.principalPaise || prior.cashAccountId !== input.cashAccountId || prior.interestPaise !== (input.interestPaise ?? 0) || prior.feePaise !== (input.feePaise ?? 0) || (prior.dueOn ?? undefined) !== (input.dueOn ?? undefined) || (prior.note ?? undefined) !== (input.note ?? undefined)) {
+      throw new Error("Idempotency key reused with a different payload");
+    }
+    return { ledger, fi, obligation: prior, duplicate: true };
+  }
+  const contact = fi.contacts.find((c) => c.id === input.contactId && !c.archived);
+  if (!contact) throw new Error("Choose an active contact");
+  assertPaise(input.principalPaise, "principal");
+  if (input.principalPaise <= 0) throw new Error("Principal must be greater than zero");
+  const interest = input.interestPaise ?? 0; const fee = input.feePaise ?? 0;
+  assertPaise(interest, "interest"); assertPaise(fee, "fee");
+  if (interest < 0 || fee < 0) throw new Error("Interest and fees cannot be negative");
+  assertEligibleCashAccount(ledger, input.workspaceId, input.cashAccountId);
+  const nextFi = cloneFI(fi);
+  const counterparty: FinancialAccount = {
+    id: uid("acc"), workspaceId: input.workspaceId,
+    name: input.direction === "payable" ? `Money to return — ${contact.name}` : `Money to receive — ${contact.name}`,
+    type: input.direction === "payable" ? "loan" : "savings",
+    kind: input.direction === "payable" ? "liability" : "asset",
+    currency: "INR", archivedAt: null, isCounterparty: true,
+  };
+  const withAccount: LedgerState = { ...ledger, accounts: [...ledger.accounts, counterparty] };
+  const p = input.principalPaise;
+  const posted = fiPost(withAccount, {
+    workspaceId: input.workspaceId, type: "transfer", occurredOn: input.occurredOn,
+    description: input.direction === "payable" ? `Borrowed from ${contact.name}` : `Lent to ${contact.name}`,
+    notes: "Financial Intelligence principal — not income, not expense.",
+    actorId: input.actorId, idempotencyKey: `fi-obligation:${input.idempotencyKey}`,
+    principalPaise: p, interestPaise: 0,
+    entries: input.direction === "payable"
+      ? [{ accountId: input.cashAccountId, amountPaise: p }, { accountId: counterparty.id, amountPaise: -p }]
+      : [{ accountId: input.cashAccountId, amountPaise: -p }, { accountId: counterparty.id, amountPaise: p }],
+  });
+  const obligation: FIObligation = {
+    id: uid("fio"), contactId: input.contactId, direction: input.direction,
+    principalPaise: p, outstandingPaise: p, interestPaise: interest, feePaise: fee,
+    dueOn: input.dueOn, classification: input.direction === "payable" ? "personal_borrowing" : "personal_lending",
+    status: "active", createdOn: input.occurredOn, note: input.note,
+    cashAccountId: input.cashAccountId, balanceAccountId: counterparty.id, idempotencyKey: input.idempotencyKey,
+  };
+  nextFi.obligations.push(obligation);
+  return { ledger: posted.state, fi: nextFi, obligation, duplicate: false };
+}
+
+export function fiRecordSettlement(ledger: LedgerState, fi: FIState, input: {
+  workspaceId: string; obligationId: string; cashAccountId: string;
+  principalPaise: Paise; interestPaise: Paise; feePaise: Paise;
+  occurredOn: string; actorId: string; idempotencyKey: string;
+}): { ledger: LedgerState; fi: FIState; settlement: FISettlement; duplicate: boolean } {
+  const prior = fi.settlements.find((s) => s.idempotencyKey === input.idempotencyKey && !s.reversalOfId);
+  if (prior) {
+    if (prior.obligationId !== input.obligationId || prior.principalPaise !== input.principalPaise || prior.interestPaise !== input.interestPaise || prior.feePaise !== input.feePaise || prior.cashAccountId !== input.cashAccountId) {
+      throw new Error("Idempotency key reused with a different payload");
+    }
+    return { ledger, fi, settlement: prior, duplicate: true };
+  }
+  const ob = fi.obligations.find((o) => o.id === input.obligationId);
+  if (!ob || ob.status !== "active") throw new Error("Obligation is not active");
+  if (!ob.balanceAccountId) throw new Error("Obligation has no ledger balance account — reconciliation required");
+  for (const [v, label] of [[input.principalPaise, "principal"], [input.interestPaise, "interest"], [input.feePaise, "fee"]] as const) {
+    assertPaise(v, label); if (v < 0) throw new Error(`${label} cannot be negative`);
+  }
+  const total = input.principalPaise + input.interestPaise + input.feePaise;
+  if (total <= 0) throw new Error("Enter a settlement amount");
+  if (input.principalPaise > ob.outstandingPaise) throw new Error("Principal exceeds outstanding — overpayment blocked");
+  // FI-09 / connected parity: interest/fees may arise at settlement beyond
+  // previously recorded amounts. Only the deducted portion reduces recorded
+  // outstanding interest/fees; reversal restores exactly that portion.
+  const interestDeductedPaise = Math.min(input.interestPaise, ob.interestPaise);
+  const feeDeductedPaise = Math.min(input.feePaise, ob.feePaise);
+  assertEligibleCashAccount(ledger, input.workspaceId, input.cashAccountId);
+  const contact = fi.contacts.find((c) => c.id === ob.contactId);
+  const payable = ob.direction === "payable";
+  const posted = fiPost(ledger, {
+    workspaceId: input.workspaceId, type: payable ? "debt_payment" : "transfer", occurredOn: input.occurredOn,
+    description: payable ? `Repayment to ${contact?.name ?? "contact"}` : `Collection from ${contact?.name ?? "contact"}`,
+    notes: `Principal ${input.principalPaise} paise, interest ${input.interestPaise} paise, fee ${input.feePaise} paise.`,
+    actorId: input.actorId, idempotencyKey: `fi-settlement:${input.idempotencyKey}`,
+    principalPaise: input.principalPaise, interestPaise: input.interestPaise + input.feePaise, feePaise: input.feePaise,
+    entries: payable
+      ? [{ accountId: input.cashAccountId, amountPaise: -total }, { accountId: ob.balanceAccountId, amountPaise: input.principalPaise }]
+      : [{ accountId: input.cashAccountId, amountPaise: total }, { accountId: ob.balanceAccountId, amountPaise: -input.principalPaise }],
+  });
+  const nextFi = cloneFI(fi);
+  const target = nextFi.obligations.find((o) => o.id === ob.id)!;
+  target.outstandingPaise -= input.principalPaise;
+  target.interestPaise -= interestDeductedPaise;
+  target.feePaise -= feeDeductedPaise;
+  if (target.outstandingPaise === 0 && target.interestPaise === 0 && target.feePaise === 0) target.status = "settled";
+  const settlement: FISettlement = {
+    id: uid("fis"), obligationId: ob.id, principalPaise: input.principalPaise,
+    interestPaise: input.interestPaise, feePaise: input.feePaise, occurredOn: input.occurredOn,
+    idempotencyKey: input.idempotencyKey, cashAccountId: input.cashAccountId, transactionId: posted.transaction.id,
+    interestDeductedPaise, feeDeductedPaise,
+  };
+  nextFi.settlements.push(settlement);
+  return { ledger: posted.state, fi: nextFi, settlement, duplicate: false };
+}
+
+export function fiReverseSettlement(ledger: LedgerState, fi: FIState, input: {
+  workspaceId: string; settlementId: string; occurredOn: string; actorId: string; idempotencyKey: string;
+}): { ledger: LedgerState; fi: FIState; reversal: FISettlement; duplicate: boolean } {
+  const prior = fi.settlements.find((s) => s.idempotencyKey === input.idempotencyKey && s.reversalOfId);
+  if (prior) {
+    if (prior.reversalOfId !== input.settlementId) throw new Error("Idempotency key reused with a different payload");
+    return { ledger, fi, reversal: prior, duplicate: true };
+  }
+  const original = fi.settlements.find((s) => s.id === input.settlementId);
+  if (!original) throw new Error("Settlement not found");
+  if (original.reversalOfId) throw new Error("A reversal entry cannot be reversed");
+  if (original.reversed || fi.settlements.some((s) => s.reversalOfId === original.id)) throw new Error("Settlement is already reversed");
+  if (!original.transactionId) throw new Error("Settlement has no ledger transaction — reconciliation required");
+  const reversed = reverseTransactionInternal(ledger, {
+    workspaceId: input.workspaceId, transactionId: original.transactionId,
+    occurredOn: input.occurredOn, reason: "Financial Intelligence settlement reversal",
+    actorId: input.actorId, idempotencyKey: `fi-reversal:${input.idempotencyKey}`,
+  }, true);
+  const nextFi = cloneFI(fi);
+  const orig = nextFi.settlements.find((s) => s.id === original.id)!;
+  orig.reversed = true;
+  const ob = nextFi.obligations.find((o) => o.id === original.obligationId)!;
+  ob.outstandingPaise += original.principalPaise;
+  ob.interestPaise += original.interestDeductedPaise ?? original.interestPaise;
+  ob.feePaise += original.feeDeductedPaise ?? original.feePaise;
+  ob.status = "active";
+  const reversal: FISettlement = {
+    id: uid("fis"), obligationId: original.obligationId, principalPaise: original.principalPaise,
+    interestPaise: original.interestPaise, feePaise: original.feePaise, reversalOfId: original.id,
+    occurredOn: input.occurredOn, idempotencyKey: input.idempotencyKey,
+    cashAccountId: original.cashAccountId, transactionId: reversed.transaction.id,
+  };
+  nextFi.settlements.push(reversal);
+  return { ledger: reversed.state, fi: nextFi, reversal, duplicate: false };
+}
+
+/** FI-08: domain guard for account archive/edit/opening-balance adjustment paths. */
+export function assertAccountMutable(state: LedgerState, workspaceId: string, accountId: string): FinancialAccount {
+  const a = state.accounts.find((x) => x.id === accountId && x.workspaceId === workspaceId);
+  if (!a) throw new Error("Account not found in this workspace");
+  assertNotCounterpartyAccount(a, "edited, archived or balance-adjusted");
+  return a;
+}
+export function fiCreatePromise(fi: FIState, input: { obligationId: string; amountPaise: Paise; promisedOn: string; note?: string; idempotencyKey: string }): { fi: FIState; promise: FIPromise; duplicate: boolean } {
+  const prior = fi.promises.find((x) => x.idempotencyKey === input.idempotencyKey);
+  if (prior) {
+    if (prior.obligationId !== input.obligationId || prior.amountPaise !== input.amountPaise || prior.promisedOn !== input.promisedOn) throw new Error("Idempotency key reused with a different payload");
+    return { fi, promise: prior, duplicate: true };
+  }
+  const ob = fi.obligations.find((o) => o.id === input.obligationId && o.status === "active");
+  if (!ob) throw new Error("Obligation is not active");
+  assertPaise(input.amountPaise, "promise amount");
+  if (input.amountPaise <= 0) throw new Error("Promise amount must be greater than zero");
+  assertValidDate(input.promisedOn, "promise date");
+  const next = cloneFI(fi);
+  const promise: FIPromise = { id: uid("fip"), obligationId: input.obligationId, amountPaise: input.amountPaise, promisedOn: input.promisedOn, note: input.note, idempotencyKey: input.idempotencyKey };
+  next.promises.push(promise);
+  return { fi: next, promise, duplicate: false };
+}
+export function fiCreateReserve(fi: FIState, input: { amountPaise: Paise; purpose: string; obligationId?: string; idempotencyKey: string }): { fi: FIState; reserve: FIReserve; duplicate: boolean } {
+  const prior = fi.reserves.find((r) => r.idempotencyKey === input.idempotencyKey);
+  if (prior) {
+    if (prior.amountPaise !== input.amountPaise || prior.purpose !== input.purpose) throw new Error("Idempotency key reused with a different payload");
+    return { fi, reserve: prior, duplicate: true };
+  }
+  assertPaise(input.amountPaise, "reserve amount");
+  if (input.amountPaise <= 0) throw new Error("Reserve amount must be greater than zero");
+  const next = cloneFI(fi);
+  const reserve: FIReserve = { id: uid("fir"), amountPaise: input.amountPaise, purpose: input.purpose || "emergency", status: "active", obligationId: input.obligationId, idempotencyKey: input.idempotencyKey };
+  next.reserves.push(reserve);
+  return { fi: next, reserve, duplicate: false };
+}
+export function fiReleaseReserve(fi: FIState, reserveId: string): FIState {
+  const next = cloneFI(fi);
+  const r = next.reserves.find((x) => x.id === reserveId);
+  if (!r) throw new Error("Reserve not found");
+  if (r.status === "released") return fi; // idempotent replay
+  r.status = "released";
+  return next;
+}
+export function fiCreateCommitment(fi: FIState, input: { label: string; amountPaise: Paise; dueOn: string; occurrenceKey: string }): { fi: FIState; commitment: FICommitment; duplicate: boolean } {
+  const prior = fi.commitments.find((c) => c.occurrenceKey === input.occurrenceKey);
+  if (prior) {
+    if (prior.label !== input.label.trim() || prior.amountPaise !== input.amountPaise || prior.dueOn !== input.dueOn) throw new Error("Idempotency key reused with a different payload");
+    return { fi, commitment: prior, duplicate: true };
+  }
+  if (!input.label.trim()) throw new Error("Enter a commitment label");
+  assertPaise(input.amountPaise, "commitment amount");
+  if (input.amountPaise <= 0) throw new Error("Commitment amount must be greater than zero");
+  assertValidDate(input.dueOn, "due date");
+  const next = cloneFI(fi);
+  const commitment: FICommitment = { id: uid("fic"), label: input.label.trim(), amountPaise: input.amountPaise, dueOn: input.dueOn, coveredPaise: 0, occurrenceKey: input.occurrenceKey };
+  next.commitments.push(commitment);
+  return { fi: next, commitment, duplicate: false };
+}
+export function fiAllocateCoverage(fi: FIState, input: { commitmentId: string; reserveId: string; amountPaise: Paise; idempotencyKey?: string }): FIState {
+  if (input.idempotencyKey && fi.commitments.some((c) => c.coverageKeys?.includes(input.idempotencyKey!))) return fi;
+  assertPaise(input.amountPaise, "coverage amount");
+  if (input.amountPaise <= 0) throw new Error("Coverage amount must be greater than zero");
+  const reserve = fi.reserves.find((r) => r.id === input.reserveId && r.status === "active");
+  if (!reserve) throw new Error("Choose an active reserve");
+  const commitment = fi.commitments.find((c) => c.id === input.commitmentId);
+  if (!commitment) throw new Error("Commitment not found");
+  if (input.amountPaise > commitment.amountPaise - commitment.coveredPaise) throw new Error("Coverage exceeds uncovered amount");
+  const alreadyFromReserve = fi.commitments.filter((c) => c.coveredByReserveId === reserve.id).reduce((s, c) => s + c.coveredPaise, 0);
+  if (alreadyFromReserve + input.amountPaise > reserve.amountPaise) throw new Error("Coverage exceeds reserve amount");
+  const next = cloneFI(fi);
+  const target = next.commitments.find((c) => c.id === commitment.id)!;
+  target.coveredPaise += input.amountPaise;
+  target.coveredByReserveId = reserve.id;
+  if (input.idempotencyKey) target.coverageKeys = [...(target.coverageKeys ?? []), input.idempotencyKey];
+  return next;
+}
+
+// ---------- Directive 028E.5B: FI-16 totals + FI-20 pending-submission guard ----------
+// One definition of "money to return / receive" shared by the overview KPI and
+// every People-ledger contact row: outstanding principal + interest + fees for
+// ACTIVE obligations. Payables and receivables are always reported separately,
+// never netted against each other.
+export interface FIDirectionTotals { principalPaise: Paise; interestPaise: Paise; feePaise: Paise; totalPaise: Paise }
+export interface FIContactTotals { payable: FIDirectionTotals; receivable: FIDirectionTotals }
+const emptyDirectionTotals = (): FIDirectionTotals => ({ principalPaise: 0, interestPaise: 0, feePaise: 0, totalPaise: 0 });
+export function fiObligationTotalPaise(o: Pick<FIObligation, "outstandingPaise" | "interestPaise" | "feePaise">): Paise {
+  return o.outstandingPaise + o.interestPaise + o.feePaise;
+}
+export function fiContactTotals(obligations: readonly FIObligation[], contactId: string): FIContactTotals {
+  const totals: FIContactTotals = { payable: emptyDirectionTotals(), receivable: emptyDirectionTotals() };
+  for (const o of obligations) {
+    if (o.contactId !== contactId || o.status !== "active") continue;
+    const d = totals[o.direction];
+    d.principalPaise += o.outstandingPaise; d.interestPaise += o.interestPaise; d.feePaise += o.feePaise;
+    d.totalPaise += fiObligationTotalPaise(o);
+  }
+  return totals;
+}
+export function fiOverviewTotals(obligations: readonly FIObligation[]): { toReturnPaise: Paise; toReceivePaise: Paise } {
+  let toReturnPaise = 0, toReceivePaise = 0;
+  for (const o of obligations) {
+    if (o.status !== "active") continue;
+    if (o.direction === "payable") toReturnPaise += fiObligationTotalPaise(o);
+    else toReceivePaise += fiObligationTotalPaise(o);
+  }
+  return { toReturnPaise, toReceivePaise };
+}
+
+/** FI-20/FI-22: pending-submission recovery state machine (pure, unit-tested).
+ *  One stable idempotency key per logical operation slot, bound to a HASH of
+ *  its payload (payload itself is never retained, so guard metadata can be
+ *  persisted across reload without storing financial data).
+ *  - Ambiguous failure: same payload reuses the key; changed payload blocked.
+ *  - Confirmed server success + failed refresh (saved-pending-refresh): the
+ *    slot is LOCKED. reset()/clear()/clearAll() REFUSE to remove it (FI-22:
+ *    manual reset previously minted a fresh key for the same payload — a
+ *    duplicate-write risk). Only successful reconciliation
+ *    (reconcile()/resolveAfterRefresh()) releases it, after which a
+ *    deliberate identical operation posts with a fresh key.
+ *  - Scope binds records to one workspace+user; tokens bind async completion
+ *    to the initiating record so stale responses cannot touch newer records.
+ *  - FI-23: merge() unions persisted metadata across tabs (saved protection
+ *    never downgrades, stale tabs cannot erase newer records). FI-25:
+ *    captureSaved()/resolveAfterRefresh(captured) release only the exact
+ *    submissions captured when a refresh began. */
+export type FiSubmissionBlockCode = "saved_pending_refresh" | "payload_changed";
+export class FiSubmissionBlockedError extends Error {
+  readonly code: FiSubmissionBlockCode; readonly slot: string;
+  constructor(code: FiSubmissionBlockCode, slot: string, message: string) { super(message); this.code = code; this.slot = slot; }
+}
+interface FiSubmissionRecord { key: string; fingerprint: string; savedPendingRefresh: boolean; token: string; rev: number }
+export interface FiSavedSubmissionRef { slot: string; key: string; token: string }
+/** 028E.5E.1 Task B: complete identity of an unresolved submission, captured
+ *  when the manual-reset action is presented. Reset is bound to this exact
+ *  scope+slot+key+token, never to the slot alone. */
+export interface FiPendingSubmissionRef { scope: string; slot: string; key: string; token: string }
+function fiPayloadFingerprint(payload: unknown): string {
+  const text = JSON.stringify(payload) ?? "null";
+  let h1 = 5381, h2 = 52711;
+  for (let i = 0; i < text.length; i++) { const c = text.charCodeAt(i); h1 = ((h1 * 33) ^ c) >>> 0; h2 = ((h2 * 31) + c) >>> 0; }
+  return `${text.length}:${h1.toString(36)}:${h2.toString(36)}`;
+}
+export class FiSubmissionGuard {
+  private records = new Map<string, FiSubmissionRecord>();
+  private tombstones = new Map<string, number>(); // slot -> deletion revision (FI-23)
+  private nextToken = 1;
+  private revision = 0;
+  // FI-24 (028E.5E): tokens are globally unique per guard instance (tab), not
+  // a per-tab counter — two tabs can no longer mint the same token for
+  // different keys, so a stale completion cannot clear a replacement record.
+  readonly instanceId: string;
+  constructor(readonly scope: string = "", instanceId?: string) {
+    this.instanceId = instanceId ?? `g${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
+  }
+  private identityMatches(r: FiSubmissionRecord, token?: string, key?: string): boolean {
+    return (token === undefined || token === r.token) && (key === undefined || key === r.key);
+  }
+  begin(slot: string, payload: unknown, makeKey: () => string): { key: string; token: string } {
+    const fingerprint = fiPayloadFingerprint(payload);
+    const existing = this.records.get(slot);
+    if (existing) {
+      if (existing.savedPendingRefresh) throw new FiSubmissionBlockedError("saved_pending_refresh", slot,
+        "Your transaction was saved successfully, but the latest financial information could not be loaded. Refresh to update your balance. Please do not submit the transaction again.");
+      if (existing.fingerprint !== fingerprint) throw new FiSubmissionBlockedError("payload_changed", slot,
+        "This form changed after a submission whose outcome is not yet confirmed. Retry the original values with the same key, or refresh to reconcile before entering changed values.");
+      return { key: existing.key, token: existing.token };
+    }
+    const key = makeKey(); const token = `${this.instanceId}.${this.nextToken++}`;
+    this.records.set(slot, { key, fingerprint, savedPendingRefresh: false, token, rev: ++this.revision }); this.tombstones.delete(slot);
+    return { key, token };
+  }
+  keyFor(slot: string, payload: unknown, makeKey: () => string): string { return this.begin(slot, payload, makeKey).key; }
+  /** Confirmed write, refresh failed: lock slot. Stale token = no-op. */
+  markSavedPendingRefresh(slot: string, token?: string, key?: string): boolean {
+    const r = this.records.get(slot); if (!r || !this.identityMatches(r, token, key)) return false;
+    if (!r.savedPendingRefresh) { r.savedPendingRefresh = true; r.rev = ++this.revision; }
+    return true;
+  }
+  isSavedPendingRefresh(slot: string): boolean { return this.records.get(slot)?.savedPendingRefresh ?? false; }
+  /** 028E.5E.1 Task A: record a CONFIRMED server success against the
+   *  initiating submission's original scope and complete identity,
+   *  immediately — before lock release, refresh, or any UI generation check.
+   *  A workspace switch / sign-out / unmount during the RPC therefore cannot
+   *  drop protection and let a queued equivalent submission execute. If the
+   *  record was removed while the RPC was in flight it is recreated as
+   *  saved-pending-refresh; a replacement record (different key/token) is
+   *  preserved untouched and false is returned. Metadata only. */
+  recordConfirmedSave(slot: string, payload: unknown, key: string, token: string): boolean {
+    const r = this.records.get(slot);
+    if (r) {
+      if (!this.identityMatches(r, token, key)) return false; // preserve replacement
+      if (!r.savedPendingRefresh) { r.savedPendingRefresh = true; r.rev = ++this.revision; }
+      return true;
+    }
+    this.records.set(slot, { key, fingerprint: fiPayloadFingerprint(payload), savedPendingRefresh: true, token, rev: ++this.revision });
+    this.tombstones.delete(slot);
+    return true;
+  }
+  /** 028E.5E.1 Task B: capture the complete identity of the unresolved
+   *  record a manual reset would target. Null when absent or confirmed
+   *  saved (no reset is ever offered for a confirmed save, FI-22). */
+  capturePending(slot: string): FiPendingSubmissionRef | null {
+    const r = this.records.get(slot);
+    if (!r || r.savedPendingRefresh) return null;
+    return { scope: this.scope, slot, key: r.key, token: r.token };
+  }
+  /** 028E.5E.1 Task B: identity-bound manual reset. Refuses foreign scope,
+   *  confirmed saves, and stale actions whose record was cancelled,
+   *  reconciled, saved or replaced since capture. Callers re-read shared
+   *  storage (merge) before invoking. */
+  resetIdentity(ref: FiPendingSubmissionRef): boolean {
+    if (ref.scope !== this.scope) return false;
+    return this.clear(ref.slot, ref.token, ref.key);
+  }
+  /** FI-23 (028E.5E): authoritative revalidation immediately before executing
+   *  a (possibly queued) submission, after re-reading shared storage inside
+   *  the lock. Rejects if the record was confirmed-saved, reconciled/cleared,
+   *  cancelled, superseded by a different key/token, or payload-changed —
+   *  a queued duplicate must never execute, nor silently become a new
+   *  legitimate submission. Genuinely ambiguous (unresolved, same identity)
+   *  retries validate ok and reuse the original key. */
+  validateBeforeExecute(slot: string, payload: unknown, key: string, token: string): { ok: true } | { ok: false; reason: "saved_pending_refresh" | "reconciled_or_cancelled" | "superseded" | "payload_changed" } {
+    const r = this.records.get(slot);
+    if (!r) return { ok: false, reason: "reconciled_or_cancelled" };
+    if (r.savedPendingRefresh) return { ok: false, reason: "saved_pending_refresh" };
+    if (r.key !== key || r.token !== token) return { ok: false, reason: "superseded" };
+    if (r.fingerprint !== fiPayloadFingerprint(payload)) return { ok: false, reason: "payload_changed" };
+    return { ok: true };
+  }
+  savedSlots(): string[] { return [...this.records].filter(([, r]) => r.savedPendingRefresh).map(([s]) => s); }
+  /** FI-25: identities of saved submissions, captured when a refresh begins.
+   *  Only these exact records may be released by that refresh. */
+  captureSaved(): FiSavedSubmissionRef[] {
+    return [...this.records].filter(([, r]) => r.savedPendingRefresh).map(([slot, r]) => ({ slot, key: r.key, token: r.token }));
+  }
+  /** ONLY release path for a confirmed saved submission: reconciliation.
+   *  Token-bound when a token is supplied (FI-24/FI-25). */
+  reconcile(slot: string, token?: string, key?: string): boolean {
+    const r = this.records.get(slot); if (!r?.savedPendingRefresh) return false;
+    if (!this.identityMatches(r, token, key)) return false;
+    this.records.delete(slot); this.tombstones.set(slot, ++this.revision); return true;
+  }
+  /** FI-25 scoped release: with captured refs, releases only records that
+   *  still match slot+key+token — submissions saved after the refresh began,
+   *  or replaced since capture, stay protected. Without refs (legacy callers)
+   *  releases all currently-saved slots. */
+  resolveAfterRefresh(captured?: readonly FiSavedSubmissionRef[]): string[] {
+    if (!captured) return this.savedSlots().filter((s) => this.reconcile(s));
+    const released: string[] = [];
+    for (const ref of captured) {
+      const r = this.records.get(ref.slot);
+      if (r?.savedPendingRefresh && r.key === ref.key && r.token === ref.token && this.reconcile(ref.slot, ref.token, ref.key)) released.push(ref.slot);
+    }
+    return released;
+  }
+  /** Success-path clear. REFUSES confirmed saved records (FI-22) and stale tokens. */
+  clear(slot: string, token?: string, key?: string): boolean {
+    const r = this.records.get(slot);
+    if (!r || r.savedPendingRefresh || !this.identityMatches(r, token, key)) return false;
+    this.records.delete(slot); this.tombstones.set(slot, ++this.revision); return true;
+  }
+  /** Manual reset: only for unresolved/ambiguous records, never confirmed saves. */
+  reset(slot: string, token?: string, key?: string): boolean { return this.clear(slot, token, key); }
+  /** Clears unresolved records only; confirmed saved protection survives. */
+  clearAll(): void { for (const [slot, r] of this.records) if (!r.savedPendingRefresh) { this.records.delete(slot); this.tombstones.set(slot, ++this.revision); } }
+  /** Metadata only (slot, key, payload hash, flag, seq/rev) — no payload/financial data. */
+  serialize(): string {
+    return JSON.stringify({ v: 2, scope: this.scope, revision: this.revision, records: [...this.records].map(([slot, r]) => ({ slot, key: r.key, fingerprint: r.fingerprint, savedPendingRefresh: r.savedPendingRefresh, token: r.token, rev: r.rev })), tombstones: [...this.tombstones].map(([slot, rev]) => ({ slot, rev })) });
+  }
+  /** FI-23 cross-tab merge: union another tab's persisted metadata into this
+   *  guard without ever downgrading protection. A confirmed-saved record
+   *  always wins over an unresolved one; otherwise the higher revision wins
+   *  (key order breaks ties deterministically so tabs converge). Records only
+   *  present locally are preserved — a stale tab merging before it persists
+   *  can therefore never erase a newer tab's protected record. Scope mismatch
+   *  (different workspace/user) is ignored. Returns records changed. */
+  merge(json: string | null | undefined): number {
+    let changed = 0;
+    try {
+      const data = JSON.parse(json ?? "") as { scope?: string; revision?: number; records?: { slot: string; key: string; fingerprint: string; savedPendingRefresh: boolean; token?: string; seq?: number; rev?: number }[] };
+      if (data.scope !== this.scope || !Array.isArray(data.records)) return 0;
+      const tombs = (data as { tombstones?: { slot: string; rev: number }[] }).tombstones;
+      if (Array.isArray(tombs)) for (const t of tombs) {
+        if (!t.slot || typeof t.rev !== "number") continue;
+        const local = this.records.get(t.slot);
+        if (local && t.rev >= local.rev) { this.records.delete(t.slot); changed++; }
+        if (t.rev > (this.tombstones.get(t.slot) ?? -1)) this.tombstones.set(t.slot, t.rev);
+        if (t.rev > this.revision) this.revision = t.rev;
+      }
+      for (const inc of data.records) {
+        if (!inc.slot || !inc.key || !inc.fingerprint) continue;
+        const incoming: FiSubmissionRecord = { key: inc.key, fingerprint: inc.fingerprint, savedPendingRefresh: !!inc.savedPendingRefresh, token: inc.token ?? `${inc.key}:legacy${inc.seq ?? 0}`, rev: inc.rev ?? 0 };
+        if ((this.tombstones.get(inc.slot) ?? -1) >= (inc.rev ?? 0)) continue; // deleted newer than this record
+        const local = this.records.get(inc.slot);
+        if (!local) { this.records.set(inc.slot, incoming); changed++; }
+        else if (incoming.savedPendingRefresh && !local.savedPendingRefresh) { this.records.set(inc.slot, incoming); changed++; }
+        else if (local.savedPendingRefresh && !incoming.savedPendingRefresh) { /* never downgrade */ }
+        else if (incoming.rev > local.rev || (incoming.rev === local.rev && incoming.key > local.key)) { this.records.set(inc.slot, incoming); changed++; }
+        const adopted = this.records.get(inc.slot)!; if (adopted.rev > (this.tombstones.get(inc.slot) ?? -1)) this.tombstones.delete(inc.slot);
+        if (adopted.rev > this.revision) this.revision = adopted.rev;
+      }
+      if (typeof data.revision === "number" && data.revision > this.revision) this.revision = data.revision;
+    } catch { /* corrupted metadata: keep local protection rather than crash */ }
+    return changed;
+  }
+  static restore(scope: string, json: string | null | undefined): FiSubmissionGuard {
+    const g = new FiSubmissionGuard(scope);
+    g.merge(json);
+    return g;
+  }
+}
+
+
+/** FI-23/FI-24 (028E.5E): production submission coordinator used by the Money
+ *  component. The RPC is invoked ONLY after acquiring the per-slot lock,
+ *  re-reading shared storage (sync) and revalidating the complete submission
+ *  identity (scope guard + slot + key + token + payload fingerprint) plus
+ *  workspace/user generation (isCurrent). A submission queued behind another
+ *  tab therefore cannot execute after that tab confirmed-saved (refresh
+ *  failed), reconciled, or superseded it. Without Web Locks, withLock runs
+ *  inline: storage revalidation still applies at execution time, but two
+ *  tabs can race between validation and RPC — server-side idempotency (where
+ *  the RPC accepts a key) remains the authoritative defence; no universal
+ *  exactly-once claim is made. */
+export type FiGuardedOutcome =
+  | { status: "saved" }
+  | { status: "saved_pending_refresh" }
+  | { status: "blocked"; reason: string }
+  | { status: "stale" }
+  | { status: "failed"; error: unknown };
+export async function fiExecuteGuardedSubmission(args: {
+  guard: FiSubmissionGuard; slot: string; payload: unknown; key: string; token: string;
+  sync: () => void; persist: () => void;
+  withLock: <T>(run: () => Promise<T>) => Promise<T>;
+  isCurrent: () => boolean;
+  run: (key: string) => Promise<unknown>;
+  refresh: () => Promise<void>;
+  onRunSuccess?: () => void;
+}): Promise<FiGuardedOutcome> {
+  return args.withLock(async (): Promise<FiGuardedOutcome> => {
+    args.sync(); // re-read shared storage AFTER acquiring the lock
+    if (!args.isCurrent()) return { status: "stale" };
+    const verdict = args.guard.validateBeforeExecute(args.slot, args.payload, args.key, args.token);
+    if (!verdict.ok) { args.persist(); return { status: "blocked", reason: verdict.reason }; }
+    try { await args.run(args.key); }
+    catch (error) { return { status: "failed", error }; } // ambiguous: record+key preserved for same-key retry
+    // 028E.5E.1 Task A: confirmed success is recorded against the original
+    // scope+identity IMMEDIATELY, inside the lock and before refresh or any
+    // UI generation check. Outcome recording is thereby separated from UI
+    // updates: a workspace switch / sign-out / unmount during the RPC can
+    // no longer return "stale" without protection and let a queued
+    // equivalent submission execute. Only UI effects below are gated on
+    // isCurrent(), so a different workspace is never mutated.
+    args.sync(); args.guard.recordConfirmedSave(args.slot, args.payload, args.key, args.token); args.persist();
+    if (!args.isCurrent()) return { status: "stale" }; // saved + protected; UI untouched
+    args.onRunSuccess?.();
+    try {
+      await args.refresh();
+      if (!args.isCurrent()) return { status: "stale" }; // protection remains for reconciliation
+      args.sync(); args.guard.reconcile(args.slot, args.token, args.key); args.persist();
+      return { status: "saved" };
+    } catch {
+      if (!args.isCurrent()) return { status: "stale" }; // protection already recorded above
+      args.sync(); args.guard.recordConfirmedSave(args.slot, args.payload, args.key, args.token); args.persist();
+      return { status: "saved_pending_refresh" };
+    }
+  });
+}
+
+
+/** FI-28/FI-30: refresh coordination with epoch isolation.
+ *  Within one scope (epoch), compatible refresh requests coalesce: while
+ *  one refresh runs, further requests queue exactly ONE trailing refresh
+ *  (latest task) and all queued callers settle with it, so a refresh
+ *  requested after a committed write always executes a read that starts
+ *  after that write instead of failing or reusing a stale in-flight read.
+ *  invalidate() (workspace/user/session change, sign-out, unmount) starts
+ *  a new epoch: it rejects only the obsolete epoch's QUEUED work. The
+ *  obsolete epoch's already-running refresh keeps its own lane — its
+ *  completion can never reject, clear, resolve or queue work in the new
+ *  epoch, and new-epoch requests start immediately without waiting for
+ *  it. Callers must still guard state setters by epoch/scope (a running
+ *  obsolete task's own side effects are the caller's to suppress).
+ *  Refresh never replays a financial mutation: tasks are reads only. */
+export class FiRefreshCoordinator {
+  private epoch = 0;
+  private lanes = new Map<number, {
+    running: Promise<void> | null;
+    queued: { task: () => Promise<void>; resolve: () => void; reject: (e: unknown) => void }[];
+  }>();
+  /** Current scope epoch; capture before a refresh and compare before
+   *  applying its results or errors to state. */
+  get currentEpoch(): number { return this.epoch; }
+  private lane(epoch: number) {
+    let lane = this.lanes.get(epoch);
+    if (!lane) { lane = { running: null, queued: [] }; this.lanes.set(epoch, lane); }
+    return lane;
+  }
+  request(task: () => Promise<void>): Promise<void> {
+    const epoch = this.epoch;
+    const lane = this.lane(epoch);
+    if (!lane.running) return this.start(epoch, lane, task);
+    return new Promise<void>((resolve, reject) => { lane.queued.push({ task, resolve, reject }); });
+  }
+  private start(epoch: number, lane: ReturnType<FiRefreshCoordinator["lane"]>, task: () => Promise<void>): Promise<void> {
+    const run = (async () => { await task(); })();
+    lane.running = run;
+    const settle = () => {
+      if (lane.running === run) lane.running = null;
+      if (epoch !== this.epoch) {
+        // Obsolete lane: touch nothing outside it. Queued obsolete work
+        // was already rejected by invalidate(); reject defensively and
+        // drop the lane so it cannot affect the current epoch.
+        const q = lane.queued; lane.queued = [];
+        q.forEach((w) => w.reject(new Error("stale refresh scope")));
+        if (this.lanes.get(epoch) === lane) this.lanes.delete(epoch);
+        return;
+      }
+      if (lane.queued.length) {
+        const waiters = lane.queued; lane.queued = [];
+        const latest = waiters[waiters.length - 1].task;
+        this.start(epoch, lane, latest).then(
+          () => waiters.forEach((w) => w.resolve()),
+          (e) => waiters.forEach((w) => w.reject(e)),
+        );
+      }
+    };
+    run.then(settle, settle);
+    return run;
+  }
+  invalidate(): void {
+    this.epoch++;
+    for (const [epoch, lane] of this.lanes) {
+      if (epoch === this.epoch) continue;
+      const q = lane.queued; lane.queued = [];
+      q.forEach((w) => w.reject(new Error("stale refresh scope")));
+      if (!lane.running) this.lanes.delete(epoch);
+    }
+  }
+  get inFlight(): boolean { return this.lanes.get(this.epoch)?.running != null; }
+}
+
+export * from "./truebalance/index";

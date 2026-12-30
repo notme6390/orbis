@@ -1,5 +1,5 @@
 "use client";
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { formatINR, parseRupees, formatPercent, toCsv, parseCsv } from "@orbis/money";
 import {
   type LedgerState, type AccountType, accountBalance, dashboardMetrics, categorySpending,
@@ -8,26 +8,29 @@ import {
   monthlyFlows, refundableRemainingPaise, createDebtWithLiability, recordDebtPayment,
   upsertBudget, createGoal, addGoalContribution, createRecurringItem, markRecurringPaid,
   migrateLegacyDebts, monthlyEquivalentPaise, parseTransactionImportRow, planTransactionImport,
-  type RecurringFrequency,
+  type RecurringFrequency, isFIManagedTransaction, isCounterpartyAccount, isCounterpartyUnresolved, isTransactionUnresolvedAccount, assertAccountMutable, FiRefreshCoordinator, debtReconciliation, transactionPresentation,
+  type OptionalMetadataStatus,
 } from "@orbis/personal";
 import { Card, Stat, EmptyState, ProgressBar, BarChart, Skeleton, StatusStamp, NoticeBanner } from "@orbis/ui";
 import { LayoutDashboard, ArrowLeftRight, Landmark, Wallet, Target, Receipt, CreditCard, TrendingUp, ArrowUpDown, Settings as SettingsIcon } from "lucide-react";
 import { Shell, AuthGate, useLocalState, useFormIdempotencyKey, usePromptIdempotencyKeys, download, signOut, SUPABASE_MODE } from "@/lib/shell";
 import { demoSeed, WORKSPACE_ID } from "@/lib/seed";
 import * as db from "@/lib/supabase-data";
+import { FinancialIntelligence } from "@/components/FinancialIntelligence";
+import { ShieldCheck } from "lucide-react";
 
 const VIEWS = [
   { id: "dashboard", label: "Dashboard" }, { id: "transactions", label: "Transactions", mobileLabel: "Ledger" },
   { id: "accounts", label: "Accounts" }, { id: "budgets", label: "Budgets" },
   { id: "goals", label: "Goals" }, { id: "recurring", label: "Bills & Subs" },
-  { id: "debts", label: "Debts" }, { id: "reports", label: "Reports" },
+  { id: "debts", label: "Debts" }, { id: "intelligence", label: "TrueBalance", mobileLabel: "TrueBal." }, { id: "reports", label: "Reports" },
   { id: "import", label: "Import / Export" }, { id: "settings", label: "Settings" },
 ];
 
 const VIEW_ICONS: Record<string, React.ReactNode> = {
   dashboard: <LayoutDashboard size={18} />, transactions: <ArrowLeftRight size={18} />,
   accounts: <Landmark size={18} />, budgets: <Wallet size={18} />, goals: <Target size={18} />,
-  recurring: <Receipt size={18} />, debts: <CreditCard size={18} />, reports: <TrendingUp size={18} />,
+  recurring: <Receipt size={18} />, debts: <CreditCard size={18} />, intelligence: <ShieldCheck size={18} />, reports: <TrendingUp size={18} />,
   import: <ArrowUpDown size={18} />, settings: <SettingsIcon size={18} />,
 };
 const VIEW_META: Record<string, { title: string; hint: string }> = {
@@ -38,6 +41,7 @@ const VIEW_META: Record<string, { title: string; hint: string }> = {
   goals: { title: "Savings goals", hint: "Earmarked inside your accounts, never double-counted as spending." },
   recurring: { title: "Bills & subscriptions", hint: "Upcoming commitments and one-tap mark-paid recording." },
   debts: { title: "Debts & loans", hint: "Liabilities included in net worth. Not a lender statement." },
+  intelligence: { title: "Financial Intelligence", hint: "Safe-to-Spend, people ledger, reserves and commitments — protected money explained." },
   reports: { title: "Reports", hint: "Actual records only — no forecasts mixed in." },
   import: { title: "Import / Export", hint: "Your data, portable. Duplicates detected and skipped." },
   settings: { title: "Settings", hint: "Profile, workspace, categories and audit history." },
@@ -55,6 +59,7 @@ function MoneyApp({ user }: { user: { id: string; email: string } }) {
   const [workspaceId, setWorkspaceId] = useState(WORKSPACE_ID);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [metadataWarnings, setMetadataWarnings] = useState<OptionalMetadataStatus[]>([]);
   // Directive 016.1 shell-first (POS ORB-088 model): once session +
   // personal membership are known, the shell/nav renders and ledger
   // tables load behind a skeleton. Keyed by user id so a previous
@@ -63,19 +68,56 @@ function MoneyApp({ user }: { user: { id: string; email: string } }) {
   const [shellScope, setShellScope] = useState<{ userId: string; workspaceId: string } | null>(null);
 
   const state = SUPABASE_MODE ? remote : local;
+  // FI-28: coalesce overlapping ledger reloads; a reload requested during
+  // one queues a trailing reload so it never applies a pre-write snapshot
+  // over post-write state and never fails as "already running".
+  const reloadCoordinatorRef = useRef<FiRefreshCoordinator | null>(null);
+  if (!reloadCoordinatorRef.current) reloadCoordinatorRef.current = new FiRefreshCoordinator();
+  // FI-30: scope generation for ledger loads. User/workspace/session
+  // changes and unmount invalidate the coordinator epoch and bump this
+  // generation, so a late loadPersonalLedger callback, result or error
+  // from a previous scope can never update the current user's state.
+  const reloadGenerationRef = useRef(0);
+  const currentUserIdRef = useRef(user.id);
+  currentUserIdRef.current = user.id;
   const reload = async () => {
     if (!SUPABASE_MODE) return;
-    try {
-      const r = await db.loadPersonalLedger(user.id, (wsId) => {
-        setWorkspaceId(wsId);
-        setShellScope({ userId: user.id, workspaceId: wsId });
-      });
-      setWorkspaceId(r.workspaceId); setRemote(r.state);
-    } catch (e) { setError(e instanceof Error ? e.message : "Failed to load data"); }
+    const forUserId = user.id;
+    const generation = reloadGenerationRef.current;
+    const current = () => generation === reloadGenerationRef.current && forUserId === currentUserIdRef.current;
+    if (!current()) throw new Error("stale refresh scope");
+    await reloadCoordinatorRef.current!.request(async () => {
+      try {
+        const r = await db.loadPersonalLedger(user.id, (wsId) => {
+          if (!current()) return;
+          setWorkspaceId(wsId);
+          setShellScope({ userId: user.id, workspaceId: wsId });
+        });
+        if (!current()) return;
+        setWorkspaceId(r.workspaceId); setRemote(r.state); setMetadataWarnings(r.metadataWarnings ?? []);
+      } catch (e) {
+        if (current()) setError(e instanceof Error ? e.message : "Failed to load data");
+        throw e;
+      }
+    });
   };
-  useEffect(() => { setRemote(null); setShellScope(null); void reload(); },
+  useEffect(() => {
+    reloadGenerationRef.current += 1;
+    reloadCoordinatorRef.current?.invalidate();
+    setRemote(null); setShellScope(null); setError(""); setMetadataWarnings([]);
+    void reload().catch(() => undefined);
+    return () => {
+      reloadGenerationRef.current += 1;
+      reloadCoordinatorRef.current?.invalidate();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [user.id]);
+  }, [user.id]);
+  const handleSignOut = async () => {
+    reloadGenerationRef.current += 1;
+    reloadCoordinatorRef.current?.invalidate();
+    setRemote(null); setShellScope(null); setMetadataWarnings([]);
+    await signOut();
+  };
 
   const apply = (next: LedgerState) => { if (!SUPABASE_MODE) setLocal(next); };
   const run = async (fn: () => Promise<void> | void, okMsg?: string) => {
@@ -90,7 +132,7 @@ function MoneyApp({ user }: { user: { id: string; email: string } }) {
     if (hydrated && SUPABASE_MODE && shellScope?.userId === user.id) {
       return (
         <Shell appName="Orbis Money" tagline="Intelligent Personal Finance" views={VIEWS} view={view} setView={setView}
-          userLabel={user.email} onSignOut={signOut} layout="sidebar" icons={VIEW_ICONS}>
+          userLabel={user.email} onSignOut={handleSignOut} layout="sidebar" icons={VIEW_ICONS}>
           <p className="eyebrow mb-3">Loading Orbis Money…</p>
           {error ? (
             <div role="alert" className="rounded-[4px] border border-red-500/40 bg-red-500/10 p-4">
@@ -98,7 +140,7 @@ function MoneyApp({ user }: { user: { id: string; email: string } }) {
               <p className="mt-1 text-sm">{error}</p>
               <div className="mt-3 flex flex-wrap gap-2">
                 <button type="button" className="btn" onClick={() => { setError(""); void reload(); }}>Retry</button>
-                <button type="button" className="btn-ghost" onClick={() => void signOut()}>Sign out</button>
+                <button type="button" className="btn-ghost" onClick={() => void handleSignOut()}>Sign out</button>
               </div>
             </div>
           ) : <Skeleton label="Loading Orbis Money" rows={4} />}
@@ -113,12 +155,12 @@ function MoneyApp({ user }: { user: { id: string; email: string } }) {
             <p className="mt-1 text-sm">{error}</p>
             <div className="mt-3 flex flex-wrap gap-2">
               <button type="button" className="btn" onClick={() => { setError(""); void reload(); }}>Retry</button>
-              <button type="button" className="btn-ghost" onClick={() => void signOut()}>Sign out</button>
+              <button type="button" className="btn-ghost" onClick={() => void handleSignOut()}>Sign out</button>
             </div>
           </div>
         ) : (<>
           <Skeleton label="Loading Orbis Money" rows={4} />
-          <button type="button" className="btn-ghost mt-4" onClick={() => void signOut()}>Sign out</button>
+          <button type="button" className="btn-ghost mt-4" onClick={() => void handleSignOut()}>Sign out</button>
         </>)}
       </main>);
   }
@@ -131,9 +173,38 @@ function MoneyApp({ user }: { user: { id: string; email: string } }) {
 
   return (
     <Shell appName="Orbis Money" tagline="Intelligent Personal Finance" views={VIEWS} view={view} setView={setView}
-      userLabel={user.email} onSignOut={signOut} layout="sidebar" icons={VIEW_ICONS}>
+      userLabel={user.email} onSignOut={handleSignOut} layout="sidebar" icons={VIEW_ICONS}>
       {error && <NoticeBanner kind="error">{error}</NoticeBanner>}
       {notice && <NoticeBanner kind="notice">{notice}</NoticeBanner>}
+      {metadataWarnings.length > 0 && (
+        <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+          <div className="min-w-0 flex-1 [&>p]:mb-0">
+            <NoticeBanner kind={metadataWarnings.some((w) => w.status === "network_error" || w.status === "permission_denied") ? "error" : "notice"}>
+              {metadataWarnings.map((w) => {
+                if (w.table === "financial_obligations") {
+                  const reason = w.status === "missing_schema"
+                    ? "unavailable on this schema version"
+                    : w.status === "permission_denied"
+                      ? "could not be loaded (permission denied)"
+                      : w.status === "network_error"
+                        ? "could not be loaded due to a network or server error"
+                        : "could not be loaded";
+                  return `Connected financial_obligations metadata ${reason}. Unlinked loan accounts are temporarily protected from generic transactions, transfers, recurring assignments, CSV imports, and archiving until classification recovers.`;
+                }
+                if (w.status === "missing_schema") return `Connected ${w.table} metadata is unavailable on this schema version. Combined interest & fees are shown where exact fee breakdown is unavailable.`;
+                if (w.status === "permission_denied") return `Could not load ${w.table} metadata (permission denied). Combined interest & fees are shown where exact fee breakdown is unavailable.`;
+                if (w.status === "network_error") return `Could not load ${w.table} metadata due to a network or server error. Refresh to retry; exact fee breakdown may be unavailable.`;
+                return w.message || `Could not load ${w.table} metadata. Combined interest & fees are shown where exact fee breakdown is unavailable.`;
+              }).join(" ")}
+            </NoticeBanner>
+          </div>
+          {SUPABASE_MODE && (
+            <button type="button" className="btn-ghost !min-h-[44px] shrink-0" onClick={() => { setError(""); void reload().catch(() => undefined); }}>
+              Retry metadata
+            </button>
+          )}
+        </div>
+      )}
 
       <div className="obs-page-head mb-3 flex flex-wrap items-end justify-between gap-x-4 gap-y-2">
         <div className="min-w-0">
@@ -168,6 +239,7 @@ function MoneyApp({ user }: { user: { id: string; email: string } }) {
         <Recurring state={state} ws={ws} accounts={accounts} categories={categories} user={user} apply={apply} run={run} />
       )}
       {view === "debts" && <Debts state={state} ws={ws} accounts={accounts} user={user} apply={apply} run={run} />}
+      {view === "intelligence" && <FinancialIntelligence state={state} ws={ws} metrics={metrics} applyLedger={apply} onConnectedRefresh={reload} actorId={user.id} />}
       {view === "reports" && <Reports state={state} ws={ws} month={month} catName={catName} metrics={metrics} />}
       {view === "import" && (
         <ImportExport state={state} ws={ws} accounts={accounts} categories={categories} user={user} apply={apply} run={run} catName={catName} accName={accName} />
@@ -184,6 +256,49 @@ type Ctx = {
   run: (fn: () => Promise<void> | void, ok?: string) => Promise<void>;
 };
 
+/** FI-62 / FI-71: one signed presentation for every Money surface.
+ *  Visible and screen-reader sign/description agree (unsigned magnitude for
+ *  internal transfers), and visual breakdown/non-cash labels are aria-hidden
+ *  so assistive tech announces the single sr-only summary exactly once. */
+function TxnAmount({ state, t, className = "", align = "right" }: {
+  state: LedgerState; t: LedgerState["transactions"][0]; className?: string; align?: "right" | "left";
+}) {
+  const p = transactionPresentation(state, t);
+  const alignCls = align === "left" ? "text-left" : "text-right";
+  if (p.amountPaise === null) {
+    return (
+      <span className={`${alignCls} ${className}`}>
+        <span className="sr-only">Amount unavailable: {p.unknownReason ?? "unknown"}</span>
+        <span aria-hidden="true">Amount unavailable</span>
+      </span>
+    );
+  }
+  const tone = p.amountPaise > 0 && !p.isTransfer ? "text-[var(--pos)]" : p.amountPaise < 0 ? "text-[var(--neg)]" : "";
+  const formatted = formatINR(p.amountPaise, { sign: !p.isTransfer });
+  const breakdown = p.breakdown.map((b) => `${b.label} ${formatINR(b.amountPaise)}`).join(" · ");
+  const srParts = [`${p.label} ${formatted}`];
+  if (breakdown) srParts.push(breakdown);
+  if (p.isNonCash) srParts.push("Non-cash");
+  return (
+    <span className={`${alignCls} ${className}`}>
+      <span className="sr-only">{srParts.join(". ")}</span>
+      <span aria-hidden="true" className={`tnum whitespace-nowrap font-semibold ${tone}`}>
+        {formatted}
+      </span>
+      {breakdown && (
+        <span aria-hidden="true" className="block text-xs font-normal text-slate-600 dark:text-slate-400">
+          {breakdown}{p.isNonCash ? " · non-cash" : ""}
+        </span>
+      )}
+      {!breakdown && p.isNonCash && (
+        <span aria-hidden="true" className="block text-xs font-normal text-slate-600 dark:text-slate-400">
+          non-cash
+        </span>
+      )}
+    </span>
+  );
+}
+
 function Dashboard({ state, ws, month, metrics, catName, go }: {
   state: LedgerState; ws: string; month: string;
   metrics: ReturnType<typeof dashboardMetrics>; catName: (id: string | null) => string; go: (v: string) => void;
@@ -195,20 +310,18 @@ function Dashboard({ state, ws, month, metrics, catName, go }: {
   const cashflow = useMemo(() => {
     const months: string[] = []; let m = month;
     for (let i = 0; i < 6; i++) { months.unshift(m); m = prevMonth(m); }
-    return months.map((mm) => { const f = monthlyFlows(state, ws, mm); return { label: new Date(`${mm}-02T00:00:00`).toLocaleDateString("en-IN", { month: "short", year: "2-digit" }), value: f.incomePaise - f.expensePaise, display: f.incomePaise - f.expensePaise === 0 ? formatINR(0) : `${f.incomePaise - f.expensePaise > 0 ? "+" : "−"}${formatINR(Math.abs(f.incomePaise - f.expensePaise))}` }; });
+    return months.map((mm) => { const f = monthlyFlows(state, ws, mm); return { label: new Date(`${mm}-02T00:00:00`).toLocaleDateString("en-IN", { month: "short", year: "2-digit" }), value: f.incomePaise - f.expensePaise, display: `${f.incomePaise - f.expensePaise >= 0 ? "+" : "−"}${formatINR(Math.abs(f.incomePaise - f.expensePaise))}` }; });
   }, [state, ws, month]);
-  const amountOf = (txnId: string) => state.entries.filter((e) => e.transactionId === txnId)
-    .reduce((s, e) => s + Math.abs(e.amountPaise), 0) / (state.transactions.find((t) => t.id === txnId)?.type === "transfer" ? 2 : 1);
   return (
-    <div className="space-y-3 sm:space-y-4">
+    <div className="space-y-4">
       <section className="hero-panel p-4 sm:p-7" aria-label="Net worth summary">
         <div className="relative z-10 flex flex-wrap items-end justify-between gap-4">
           <div>
             <p className="obs-networth-label text-[11px] font-bold tracking-[.14em] text-emerald-300">Net worth</p>
             <p className="font-display mt-1 text-[40px] font-semibold leading-none sm:text-6xl">{formatINR(metrics.netWorthPaise)}</p>
-            <p className="mt-3 text-sm text-slate-300">Assets minus liabilities</p>
+            <p className="mt-3 text-sm text-slate-300">Assets minus liabilities · Total balance (assets) <strong className="text-white">{formatINR(metrics.totalBalancePaise)}</strong></p>
             <p className="mt-1 text-xs text-slate-400">User-recorded, not live bank balance · {month} (Asia/Kolkata)</p>
-            <dl className="obs-hero-breakdown"><div><dt>Total balance (assets)</dt><dd>{formatINR(metrics.totalBalancePaise)}</dd></div><div><dt>Liabilities</dt><dd>{formatINR(metrics.totalBalancePaise - metrics.netWorthPaise)}</dd></div></dl>
+            <dl className="obs-hero-breakdown"><div><dt>Assets</dt><dd>{formatINR(metrics.totalBalancePaise)}</dd></div><div><dt>Liabilities</dt><dd>{formatINR(metrics.totalBalancePaise - metrics.netWorthPaise)}</dd></div></dl>
           </div>
           <div className="border-t border-slate-700 pt-3 sm:border-l sm:border-t-0 sm:pl-4 sm:pt-0">
             <p className="text-[11px] font-bold uppercase tracking-widest text-slate-400">Savings rate</p>
@@ -229,7 +342,6 @@ function Dashboard({ state, ws, month, metrics, catName, go }: {
       <div className="grid gap-4 lg:grid-cols-2">
         <Card>
           <h2 className="section-title mb-2">Budget utilization</h2>
-          {budgets.length > 0 && (()=>{const spent=budgets.reduce((s,b)=>s+budgetUtilization(state,b).spentPaise,0);const limit=budgets.reduce((s,b)=>s+b.limitPaise,0);return <p className="mb-3 text-sm"><strong>{formatINR(spent)}</strong> spent of <strong>{formatINR(limit)}</strong> budgeted{limit>0?` (${formatPercent((spent/limit)*100)})`:""}</p>;})()}
           {budgets.length === 0 ? <EmptyState title="No budgets for this month" hint="Add one in Budgets." /> :
             budgets.map((b) => { const u = budgetUtilization(state, b); return (
               <div key={b.id} className="mb-3">
@@ -250,16 +362,77 @@ function Dashboard({ state, ws, month, metrics, catName, go }: {
         {recent.length === 0 ? <EmptyState title="No transactions yet" hint="Add your first income or expense." /> : (
           <ul className="divide-y divide-slate-100 dark:divide-slate-800">
             {recent.map((t) => (
-              <li key={t.id} className="ledger-row flex items-center justify-between px-2 py-2.5 text-sm">
-                <span><span className="mr-2"><StatusStamp status={t.type} /></span>{t.description}
-                  <span className="block text-xs text-slate-500">{t.occurredOn} · {catName(t.categoryId)}{t.status === "reversed" ? " · reversed" : ""}</span></span>
-                <span className={`font-semibold ${t.type === "income" || t.type === "refund" ? "text-[var(--pos)]" : t.type === "expense" ? "text-[var(--neg)]" : ""}`}>{t.type === "expense" ? "−" : t.type === "income" || t.type === "refund" ? "+" : ""}{formatINR(amountOf(t.id))}</span>
+              <li key={t.id} className="ledger-row flex flex-col gap-1.5 px-2 py-2.5 text-sm sm:flex-row sm:items-start sm:justify-between sm:gap-3">
+                <span className="min-w-0 sm:flex-1" style={{ overflowWrap: "break-word" }}><span className="mr-2"><StatusStamp status={t.type} /></span>{t.description}
+                  <span className="block text-xs text-slate-600 dark:text-slate-400">{t.occurredOn} · {catName(t.categoryId)}{t.status === "reversed" ? " · reversed" : ""}</span></span>
+                <TxnAmount state={state} t={t} className="self-end sm:self-auto sm:shrink-0 sm:max-w-[48%]" />
               </li>))}
           </ul>)}
         <button className="btn mt-3" onClick={() => go("transactions")}>Add / view transactions</button>
       </Card>
     </div>
   );
+}
+
+// FI-08 / FI-70 / FI-81: single authoritative counterparty classifier from @orbis/personal
+// (explicit flag / migration-18 financial_obligations / account_type='receivable').
+// isAccountRestricted also excludes loan accounts whose classification is temporarily
+// unresolved during an obligation metadata failure (fail-closed without permanent mislabelling).
+const isCounterparty = (a: LedgerState["accounts"][0]) => isCounterpartyAccount(a);
+const isAccountRestricted = (a: LedgerState["accounts"][0]) => isCounterpartyAccount(a) || isCounterpartyUnresolved(a);
+
+/** FI-33: accessible Observatory dialog replacing native prompt() in financial
+ * workflows. Focus trapped, Escape cancels (no mutation), focus restored. */
+type DialogField = { name: string; label: string; initial?: string; inputMode?: "decimal" | "text"; required?: boolean; options?: { value: string; label: string }[] };
+function useFinancialDialog() {
+  const [req, setReq] = useState<{ title: string; fields: DialogField[]; resolve: (v: Record<string,string> | null) => void } | null>(null);
+  const [values, setValues] = useState<Record<string,string>>({});
+  const boxRef = useRef<HTMLDivElement>(null);
+  const returnFocus = useRef<Element | null>(null);
+  const ask = (title: string, fields: DialogField[]) => new Promise<Record<string,string> | null>((resolve) => {
+    returnFocus.current = document.activeElement;
+    setValues(Object.fromEntries(fields.map((f) => [f.name, f.initial ?? ""])));
+    setReq({ title, fields, resolve });
+  });
+  const close = (v: Record<string,string> | null) => { req?.resolve(v); setReq(null); (returnFocus.current as HTMLElement | null)?.focus?.(); };
+  useEffect(() => { if (req) boxRef.current?.querySelector<HTMLElement>("input,select")?.focus(); }, [req]);
+  const node = req ? (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => close(null)}>
+      <div ref={boxRef} role="dialog" aria-modal="true" aria-label={req.title}
+        className="w-full max-w-md rounded-[6px] border border-[var(--border)] bg-[var(--surface)] p-5 text-[var(--text)]"
+        onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") close(null);
+          if (e.key === "Tab") {
+            const els = Array.from(boxRef.current?.querySelectorAll<HTMLElement>("input,select,button") ?? []);
+            if (!els.length) return;
+            const first = els[0], last = els[els.length - 1];
+            if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+            else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+          }
+        }}>
+        <h2 className="mb-3 font-semibold">{req.title}</h2>
+        <form onSubmit={(e) => { e.preventDefault(); close(values); }} className="grid gap-3">
+          {req.fields.map((f) => (
+            <div key={f.name}><label htmlFor={`fd-${f.name}`}>{f.label}</label>
+              {f.options ? (
+                <select id={`fd-${f.name}`} className="min-h-[44px] w-full" value={values[f.name] ?? ""}
+                  onChange={(e) => setValues({ ...values, [f.name]: e.target.value })}>
+                  {f.options.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+                </select>
+              ) : (
+                <input id={`fd-${f.name}`} required={f.required !== false} inputMode={f.inputMode ?? "decimal"}
+                  value={values[f.name] ?? ""} onChange={(e) => setValues({ ...values, [f.name]: e.target.value })} />
+              )}</div>
+          ))}
+          <div className="flex gap-2">
+            <button type="button" className="btn-ghost min-h-[44px] flex-1" onClick={() => close(null)}>Cancel</button>
+            <button type="submit" className="btn min-h-[44px] flex-1 justify-center">Confirm</button>
+          </div>
+        </form>
+      </div>
+    </div>) : null;
+  return { node, ask };
 }
 
 function Transactions({ state, ws, month, accounts, categories, catName, accName, user, apply, run }: Ctx & {
@@ -274,11 +447,12 @@ function Transactions({ state, ws, month, accounts, categories, catName, accName
   const [search, setSearch] = useState(""); const [filterType, setFilterType] = useState("all");
   const [filterMonth, setFilterMonth] = useState(month);
   const [detail, setDetail] = useState<string | null>(null);
-  const activeAccounts = accounts.filter((a) => !a.archivedAt);
+  const activeAccounts = accounts.filter((a) => !a.archivedAt && !isAccountRestricted(a));
   const cats = categories.filter((c) => !c.archivedAt && c.kind === (type === "income" ? "income" : "expense"));
   const formKey = useFormIdempotencyKey("idem",
     JSON.stringify([type, amount, desc, date, accountId, toAccountId, categoryId]));
   const promptKey = usePromptIdempotencyKeys();
+  const dialog = useFinancialDialog();
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -296,22 +470,22 @@ function Transactions({ state, ws, month, accounts, categories, catName, accName
     }, "Transaction recorded.");
   };
 
-  const refund = (txnId: string) => {
+  const refund = async (txnId: string) => {
     const original = state.transactions.find((t) => t.id === txnId); if (!original) return;
     const entry = state.entries.find((e) => e.transactionId === txnId); if (!entry) return;
     const remaining = refundableRemainingPaise(state, txnId);
     if (remaining <= 0) { window.alert("This expense is already fully refunded."); return; }
-    const amt = window.prompt(`Refund amount in ₹ (max ${remaining / 100} remaining; reduces expenses in the refund month):`, String(remaining / 100));
-    if (!amt) return;
+    const ans = await dialog.ask("Record refund", [{ name: "amt", label: `Refund amount in ₹ (max ${remaining / 100} remaining; reduces expenses in the refund month)`, initial: String(remaining / 100) }]);
+    if (!ans) return; const amt = ans.amt;
     void run(async () => {
       const amountPaise = parseRupees(amt); const key = promptKey("idem", `refund:${txnId}`, amt);
       if (SUPABASE_MODE) await db.rpcPostTransaction({ workspaceId: ws, type: "refund", accountId: entry.accountId, categoryId: original.categoryId, amountPaise, occurredOn: todayIST(), description: `Refund: ${original.description}`, idempotencyKey: key, refundOfId: txnId });
       else apply(postTransaction(state, { workspaceId: ws, type: "refund", accountId: entry.accountId, categoryId: original.categoryId, amountPaise, occurredOn: todayIST(), description: `Refund: ${original.description}`, refundOfId: txnId, actorId: user.id, idempotencyKey: key }).state);
     }, "Refund recorded.");
   };
-  const reverse = (txnId: string) => {
-    const reason = window.prompt("Reason for reversal (original stays in history):");
-    if (!reason) return;
+  const reverse = async (txnId: string) => {
+    const ans = await dialog.ask("Reverse transaction", [{ name: "reason", label: "Reason for reversal (original stays in history)", inputMode: "text" }]);
+    if (!ans?.reason) return; const reason = ans.reason;
     void run(async () => {
       const key = promptKey("idem", `reverse:${txnId}`, reason);
       if (SUPABASE_MODE) await db.rpcReverseTransaction({ workspaceId: ws, transactionId: txnId, reason, idempotencyKey: key });
@@ -324,13 +498,10 @@ function Transactions({ state, ws, month, accounts, categories, catName, accName
     .filter((t) => !filterMonth || t.occurredOn.startsWith(filterMonth))
     .filter((t) => !search || `${t.description} ${catName(t.categoryId)}`.toLowerCase().includes(search.toLowerCase()))
     .sort((a, b) => b.occurredOn.localeCompare(a.occurredOn) || b.createdAt.localeCompare(a.createdAt));
-  const amountOf = (t: LedgerState["transactions"][0]) => {
-    const es = state.entries.filter((e) => e.transactionId === t.id);
-    return t.type === "transfer" ? Math.abs(es[0]?.amountPaise ?? 0) : Math.abs(es.reduce((s, e) => s + e.amountPaise, 0));
-  };
 
   return (
     <div className="space-y-4">
+      {dialog.node}
       <Card>
         <h2 className="section-title mb-3">Add transaction</h2>
         <form onSubmit={submit} className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -379,26 +550,34 @@ function Transactions({ state, ws, month, accounts, categories, catName, accName
         </div>
         {list.length === 0 ? <EmptyState title="No transactions match" /> : (
           <ul className="divide-y divide-slate-100 dark:divide-slate-800">
-            {list.map((t) => (
+            {list.map((t) => {
+              const fiManaged = isFIManagedTransaction(state, t);
+              const unresolvedAcct = !fiManaged && isTransactionUnresolvedAccount(state, t);
+              return (
               <li key={t.id} className="ledger-row px-2 py-2.5 text-sm">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span><span className="mr-2"><StatusStamp status={t.type} /></span>
-                    <button className="font-medium underline-offset-2 hover:underline" onClick={() => setDetail(detail === t.id ? null : t.id)}>{t.description}</button>
-                    <span className="block text-xs text-slate-500">{t.occurredOn} · {catName(t.categoryId)}{t.status === "reversed" ? " · reversed" : ""}</span></span>
-                  <span className="flex items-center gap-2">
-                    <span className={`min-w-[5.5rem] text-right font-display text-lg font-semibold ${t.type === "income" || t.type === "refund" ? "text-[var(--pos)]" : t.type === "expense" ? "text-[var(--neg)]" : ""}`}>{t.type === "expense" ? "−" : t.type === "income" || t.type === "refund" ? "+" : ""}{formatINR(amountOf(t))}</span>
-                    {t.type === "expense" && t.status === "posted" && <button className="btn-ghost" onClick={() => refund(t.id)}>Refund</button>}
-                    {t.status === "posted" && t.type !== "reversal" && <button className="btn-ghost" onClick={() => reverse(t.id)}>Reverse</button>}
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between sm:gap-3">
+                  <span className="min-w-0 sm:flex-1" style={{ overflowWrap: "break-word" }}><span className="mr-2"><StatusStamp status={t.type} /></span>
+                    <button className="font-medium underline-offset-2 hover:underline text-left" onClick={() => setDetail(detail === t.id ? null : t.id)}>{t.description}</button>
+                    <span className="block text-xs text-slate-600 dark:text-slate-400">{t.occurredOn} · {catName(t.categoryId)}{t.status === "reversed" ? " · reversed" : ""}</span>
+                    {fiManaged && t.status === "posted" && <span className="mt-0.5 block text-xs text-slate-600 dark:text-slate-400">Financial Intelligence — manage in TrueBalance / People ledger</span>}
+                    {unresolvedAcct && t.status === "posted" && <span className="mt-0.5 block text-xs text-amber-800 dark:text-amber-300">Classification temporarily unavailable — retry metadata before refunding or reversing</span>}
+                  </span>
+                  <span className="flex flex-wrap items-center justify-end gap-2 sm:shrink-0 sm:max-w-[52%]">
+                    <TxnAmount state={state} t={t} className="min-w-[5.5rem] font-display text-lg" />
+                    {t.type === "expense" && t.status === "posted" && !fiManaged && !unresolvedAcct && <button className="btn-ghost" onClick={() => refund(t.id)}>Refund</button>}
+                    {t.status === "posted" && t.type !== "reversal" && !fiManaged && !unresolvedAcct && <button className="btn-ghost" onClick={() => reverse(t.id)}>Reverse</button>}
                   </span>
                 </div>
                 {detail === t.id && (
                   <div className="mt-2 rounded-[4px] border bg-[var(--surface-2)] p-3 text-xs dark:bg-slate-800">
-                    <p>Entries: {state.entries.filter((e) => e.transactionId === t.id).map((e) => `${accName(e.accountId)} ${formatINR(e.amountPaise, { sign: true })}`).join(" · ")}</p>
+                    <div className="flex flex-wrap items-start gap-2"><span className="font-semibold">Summary:</span><TxnAmount state={state} t={t} align="left" /></div>
+                    <p className="mt-1">Entries: {state.entries.filter((e) => e.transactionId === t.id).map((e) => `${accName(e.accountId)} ${formatINR(e.amountPaise, { sign: true })}`).join(" · ")}</p>
                     {t.notes && <p className="mt-1">Notes: {t.notes}</p>}
                     <p className="mt-1">Idempotency key: {t.idempotencyKey} · Created: {new Date(t.createdAt).toLocaleString("en-IN")}</p>
                     <p className="mt-1">Posted transactions cannot be edited or deleted — corrections use reversal, preserving history.</p>
                   </div>)}
-              </li>))}
+              </li>);
+            })}
           </ul>)}
       </Card>
     </div>
@@ -420,6 +599,10 @@ function Accounts({ state, ws, accounts, user, apply, run }: Ctx & { accounts: L
     }, "Account created. Opening balance is excluded from income.");
   };
   const archive = (id: string) => void run(async () => {
+    const target = accounts.find((a) => a.id === id);
+    if (target && isCounterparty(target)) throw new Error("Financial Intelligence counterparty accounts cannot be archived — manage them in the People ledger");
+    if (target && isCounterpartyUnresolved(target)) throw new Error("Account classification is temporarily unavailable — retry loading obligation metadata before archiving");
+    if (!SUPABASE_MODE) assertAccountMutable(state, ws, id);
     if (SUPABASE_MODE) await db.updateRow("financial_accounts", id, { archived_at: new Date().toISOString() });
     else { const next = JSON.parse(JSON.stringify(state)) as LedgerState; const a = next.accounts.find((x) => x.id === id); if (a) a.archivedAt = new Date().toISOString(); apply(next); }
   }, "Account archived (history preserved).");
@@ -428,11 +611,11 @@ function Accounts({ state, ws, accounts, user, apply, run }: Ctx & { accounts: L
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
         {accounts.map((a) => { const bal = accountBalance(state, a.id); return (
           <Card key={a.id} className={`accent-top ${a.archivedAt ? "opacity-60" : ""}`}>
-            <p className="text-xs uppercase tracking-wide text-slate-500">{a.type.replace("_", " ")} · {a.kind}{a.archivedAt ? " · archived" : ""}</p>
+            <p className="text-xs uppercase tracking-wide text-slate-500">{a.type.replace("_", " ")} · {a.kind}{a.archivedAt ? " · archived" : ""}{isCounterparty(a) ? " · Financial Intelligence counterparty (People ledger only)" : isCounterpartyUnresolved(a) ? " · Classification temporarily unavailable (retry to verify)" : ""}</p>
             <h3 className="font-semibold">{a.name}</h3>
             <p className={`font-display mt-1 text-3xl font-semibold ${bal < 0 ? "text-[var(--neg)]" : ""}`}>{formatINR(bal)}</p>
             {a.kind === "liability" && <p className="text-xs text-slate-500">{formatINR(Math.abs(bal))} owed{a.creditLimitPaise ? ` of ${formatINR(a.creditLimitPaise)} limit` : ""}{a.dueDay ? ` · due day ${a.dueDay}` : ""}. Repay via Transfer to this card — repayment is not an expense; interest is.</p>}
-            {!a.archivedAt && <button className="btn-ghost mt-3" onClick={() => archive(a.id)}>Archive</button>}
+            {!a.archivedAt && !isAccountRestricted(a) && <button className="btn-ghost mt-3" onClick={() => archive(a.id)}>Archive</button>}
           </Card>); })}
       </div>
       <Card>
@@ -508,6 +691,7 @@ function Budgets({ state, ws, month, categories, catName, apply, run }: Ctx & {
 }
 
 function Goals({ state, ws, user, apply, run }: Ctx & { user: { id: string } }) {
+  const dialog = useFinancialDialog();
   const [name, setName] = useState(""); const [target, setTarget] = useState(""); const [deadline, setDeadline] = useState("");
   const goals = state.goals.filter((g) => g.workspaceId === ws && !g.archivedAt);
   const submit = (e: React.FormEvent) => {
@@ -524,9 +708,9 @@ function Goals({ state, ws, user, apply, run }: Ctx & { user: { id: string } }) 
       setName(""); setTarget("");
     }, "Goal created.");
   };
-  const contribute = (goalId: string) => {
-    const amt = window.prompt("Contribution amount in ₹ (earmark only — not counted as an expense; negative withdraws):");
-    if (!amt) return;
+  const contribute = async (goalId: string) => {
+    const ans = await dialog.ask("Goal contribution", [{ name: "amt", label: "Contribution amount in ₹ (earmark only — not counted as an expense; negative withdraws)" }]);
+    if (!ans) return; const amt = ans.amt;
     void run(async () => {
       const goal = state.goals.find((g) => g.id === goalId);
       if (goal && goalProgress(state, goal).savedPaise + parseRupees(amt) < 0) {
@@ -544,6 +728,7 @@ function Goals({ state, ws, user, apply, run }: Ctx & { user: { id: string } }) 
   };
   return (
     <div className="space-y-4">
+      {dialog.node}
       <div className="grid gap-3 sm:grid-cols-2">
         {goals.map((g) => { const p = goalProgress(state, g); return (
           <Card key={g.id} className="accent-top">
@@ -635,7 +820,7 @@ function Recurring({ state, ws, accounts, categories, user, apply, run }: Ctx & 
           <div><label htmlFor="racc">Account</label>
             <select id="racc" value={accountId} onChange={(e) => setAccountId(e.target.value)}>
               <option value="">Select account</option>
-              {accounts.filter((a) => !a.archivedAt).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+              {accounts.filter((a) => !a.archivedAt && !isAccountRestricted(a)).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
             </select></div>
           <div><label htmlFor="rcat">Category</label>
             <select id="rcat" value={categoryId} onChange={(e) => setCategoryId(e.target.value)}>
@@ -650,13 +835,14 @@ function Recurring({ state, ws, accounts, categories, user, apply, run }: Ctx & 
 }
 
 function Debts({ state, ws, accounts, user, apply, run }: Ctx & { accounts: LedgerState["accounts"]; user: { id: string } }) {
+  const dialog = useFinancialDialog();
   const [name, setName] = useState(""); const [lender, setLender] = useState("");
   const [principal, setPrincipal] = useState(""); const [outstanding, setOutstanding] = useState("");
   const [rate, setRate] = useState(""); const [emi, setEmi] = useState(""); const [dueDay, setDueDay] = useState("5");
   const [isNewLoan, setIsNewLoan] = useState(false); const [proceedsAccountId, setProceedsAccountId] = useState("");
   const debts = state.debts.filter((d) => d.workspaceId === ws && !d.archivedAt);
   const legacyDebts = debts.filter((d) => !d.accountId);
-  const assetAccounts = accounts.filter((a) => a.kind === "asset" && !a.archivedAt);
+  const assetAccounts = accounts.filter((a) => a.kind === "asset" && !a.archivedAt && !isAccountRestricted(a));
   const formKey = useFormIdempotencyKey("idem",
     JSON.stringify([name, lender, principal, outstanding, rate, emi, dueDay, isNewLoan, proceedsAccountId]));
   const promptKey = usePromptIdempotencyKeys();
@@ -676,21 +862,39 @@ function Debts({ state, ws, accounts, user, apply, run }: Ctx & { accounts: Ledg
       setName(""); setPrincipal(""); setOutstanding("");
     }, "Debt recorded as a liability — net worth now includes it.");
   };
-  const repay = (debtId: string) => {
+  const repay = async (debtId: string) => {
     const debt = debts.find((d) => d.id === debtId); if (!debt) return;
-    const asset = accounts.find((a) => a.kind === "asset" && !a.archivedAt);
-    if (!asset) { window.alert("Add an asset account first."); return; }
-    const total = window.prompt(`EMI payment from ${asset.name} in ₹ (principal + interest):`, String(debt.emiPaise / 100));
-    if (!total) return;
-    const interest = window.prompt("Of that, interest portion in ₹ (recorded as expense; principal reduces outstanding):", "0");
-    if (interest === null) return;
+    const rec = debtReconciliation(state, debt);
+    if (debt.accountId && !rec.consistent) { window.alert("Reconciliation required before recording a new payment. Review the warning on this debt; no records were changed."); return; }
+    const assets = accounts.filter((a) => a.kind === "asset" && !a.archivedAt && !isAccountRestricted(a));
+    if (!assets.length) { window.alert("Add an asset account first."); return; }
+    const ans = await dialog.ask("Record Payment", [
+      { name: "source", label: "Pay from account (name · type · current balance)", initial: assets[0].id,
+        options: assets.map((a) => ({ value: a.id, label: `${a.name} · ${a.type} · ${formatINR(accountBalance(state, a.id))}` })) },
+      { name: "total", label: `Total payment in ₹ (principal + interest; outstanding ${formatINR(debt.outstandingPaise)})`, initial: String(debt.emiPaise / 100) },
+      { name: "interest", label: "Of that, interest portion in ₹ (expense; remainder is principal reducing outstanding)", initial: "0" },
+    ]);
+    if (!ans) return;
+    const asset = assets.find((a) => a.id === ans.source && a.workspaceId === ws);
+    if (!asset) { window.alert("Selected payment account is no longer available. Please select a valid account; no payment was recorded."); return; }
+    let totalPaise: number; let interestPaise: number;
+    try { totalPaise = parseRupees(ans.total); interestPaise = parseRupees(ans.interest || "0"); }
+    catch { window.alert("Enter valid payment and interest amounts; no payment was recorded."); return; }
+    if (totalPaise <= 0) { window.alert("Total payment must be greater than zero; no payment was recorded."); return; }
+    if (interestPaise < 0 || interestPaise > totalPaise) { window.alert("Interest must be between zero and the total payment; no payment was recorded."); return; }
+    const principalPaise = totalPaise - interestPaise;
+    if (principalPaise > debt.outstandingPaise) { window.alert("Principal portion exceeds outstanding; no payment was recorded."); return; }
+    const confirm = await dialog.ask("Confirm payment", [
+      { name: "summary", label: `From ${asset.name} (${asset.type}, balance ${formatINR(accountBalance(state, asset.id))}): total ${formatINR(totalPaise)}, interest ${formatINR(interestPaise)}, principal ${formatINR(principalPaise)}, remaining outstanding after payment ${formatINR(debt.outstandingPaise - principalPaise)}. Type CONFIRM to proceed.`, inputMode: "text", initial: "" },
+    ]);
+    if (!confirm || confirm.summary.trim().toUpperCase() !== "CONFIRM") return;
     void run(async () => {
-      const totalPaise = parseRupees(total); const interestPaise = parseRupees(interest || "0");
       const cat = state.categories.find((c) => c.workspaceId === ws && c.name === "Other Expense");
+      const key = promptKey("idem", `emi:${debtId}`, `${asset.id}:${ans.total}:${ans.interest}`);
       if (SUPABASE_MODE) {
-        await db.rpcRecordDebtPayment({ workspaceId: ws, debtId, fromAccountId: asset.id, totalPaise, interestPaise, categoryId: cat?.id ?? null, occurredOn: todayIST(), idempotencyKey: promptKey("idem", `emi:${debtId}`, `${total}:${interest}`) });
+        await db.rpcRecordDebtPayment({ workspaceId: ws, debtId, fromAccountId: asset.id, totalPaise, interestPaise, categoryId: cat?.id ?? null, occurredOn: todayIST(), idempotencyKey: key });
       } else {
-        apply(recordDebtPayment(state, { workspaceId: ws, debtId, fromAccountId: asset.id, totalPaise, interestPaise, categoryId: cat?.id ?? null, occurredOn: todayIST(), actorId: user.id, idempotencyKey: promptKey("idem", `emi:${debtId}`, `${total}:${interest}`) }).state);
+        apply(recordDebtPayment(state, { workspaceId: ws, debtId, fromAccountId: asset.id, totalPaise, interestPaise, categoryId: cat?.id ?? null, occurredOn: todayIST(), actorId: user.id, idempotencyKey: key }).state);
       }
     }, "Repayment recorded: cash out, outstanding reduced by principal, interest expensed.");
   };
@@ -711,6 +915,7 @@ function Debts({ state, ws, accounts, user, apply, run }: Ctx & { accounts: Ledg
   }, "Legacy debts migrated.");
   return (
     <div className="space-y-4">
+      {dialog.node}
       {!SUPABASE_MODE && legacyDebts.length > 0 && (
         <Card>
           <h2 className="mb-1 font-semibold">Legacy debts need migration</h2>
@@ -729,7 +934,17 @@ function Debts({ state, ws, accounts, user, apply, run }: Ctx & { accounts: Ledg
             <p className="text-sm text-slate-500">{d.lender} · {(d.interestRateBps / 100).toFixed(2)}% p.a. · EMI {formatINR(d.emiPaise)} · due day {d.dueDay}</p>
             <p className="font-display mt-1 text-3xl font-semibold text-[var(--neg)]">{formatINR(d.outstandingPaise)}</p>
             <p className="text-xs text-slate-500">outstanding of {formatINR(d.principalPaise)} principal. Included in net worth. Not a lender statement.</p>
-            <button className="btn-ghost mt-3" onClick={() => repay(d.id)}>Record EMI payment</button>
+            {(() => { const r = debtReconciliation(state, d); return d.accountId && !r.consistent ? (
+              <p role="alert" className="mt-2 text-sm text-[var(--neg)]">
+                Reconciliation warning: debt outstanding is {formatINR(r.outstandingPaise)} but the linked
+                liability account balance is {formatINR(r.liabilityBalancePaise ?? 0)}. These should match.
+                Difference: {formatINR(Math.abs(r.discrepancyPaise ?? 0))}. History is preserved and
+                nothing was changed automatically. New payments are paused until this is resolved:
+                review the linked account history, identify the incorrect entry, and use the supported
+                reversal/recovery workflow for that specific entry — do not reverse transactions blindly.
+              </p>) : null; })()}
+            <button className="btn-ghost mt-3 min-h-[44px]" disabled={!!d.accountId && !debtReconciliation(state, d).consistent}
+              onClick={() => void repay(d.id)}>Record Payment</button>
           </Card>))}
         {debts.length === 0 && <EmptyState title="No debts tracked" hint="Loans and EMIs appear here. Credit cards live in Accounts." />}
       </div>
@@ -865,6 +1080,7 @@ function ImportExport({ state, ws, accounts, categories, user, apply, run, catNa
   // Expected columns (header row optional): date,type,description,category,amount_rupees
   const doImport = () => void run(async () => {
     if (!importAccount) throw new Error("Choose the account these rows belong to");
+    { const ia = accounts.find((a) => a.id === importAccount); if (ia && isCounterparty(ia)) throw new Error("CSV imports cannot post into a Financial Intelligence counterparty account"); if (ia && isCounterpartyUnresolved(ia)) throw new Error("Account classification is temporarily unavailable — retry loading obligation metadata before importing"); }
     const errs: string[] = []; let next = state; let imported = 0; let duplicates = 0;
     const dataRows = rows.filter((r) => !/^date$/i.test(r[0]?.trim() ?? ""));
     // Parse every row first, then plan occurrence-aware against the keys
@@ -925,7 +1141,7 @@ function ImportExport({ state, ws, accounts, categories, user, apply, run, catNa
           <div><label htmlFor="imp-acc">Import into account</label>
             <select id="imp-acc" value={importAccount} onChange={(e) => setImportAccount(e.target.value)}>
               <option value="">Select account</option>
-              {accounts.filter((a) => !a.archivedAt).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+              {accounts.filter((a) => !a.archivedAt && !isAccountRestricted(a)).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
             </select></div>
           <div><label htmlFor="imp-file">CSV file</label>
             <input id="imp-file" type="file" accept=".csv,text/csv" onChange={(e) => { const f = e.target.files?.[0]; if (f) void onFile(f); }} /></div>
@@ -968,6 +1184,7 @@ function Settings({ state, ws, categories, user, apply, run, setLocal }: Ctx & {
   const wipeDemo = () => {
     if (!window.confirm("Delete all demo data in this browser and reseed fictional demo data?")) return;
     localStorage.removeItem("orbis-money-demo-v1");
+    localStorage.removeItem("orbis-money-fi-demo-v2");
     setLocal(demoSeed());
     window.alert("Demo data reset.");
   };

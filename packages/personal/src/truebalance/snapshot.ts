@@ -290,8 +290,12 @@ export function calculateFromSnapshot(raw: unknown,
   options?: { remainingDays?: number; planning?: TrueBalanceInput["planning"] },
 ): { result: TrueBalanceResult; notes: string[] } {
   const { input, reconciliation, notes } = adaptTrueBalanceSnapshot(raw);
-  if (options?.remainingDays !== undefined) input.remainingDays = options.remainingDays;
-  if (options?.planning !== undefined) input.planning = options.planning;
+  // FI-27: caller planning context fills only what the authoritative
+  // snapshot omits (migration-18 snapshot carries no planning/remainingDays).
+  // It never overrides snapshot values; if both end up present the engine
+  // still validates they agree.
+  if (input.remainingDays === undefined && options?.remainingDays !== undefined) input.remainingDays = options.remainingDays;
+  if (input.planning === undefined && options?.planning !== undefined) input.planning = options.planning;
   if (reconciliation.status === "discrepancy") {
     fail("RECONCILIATION_DISCREPANCY",
       `obligation cache disagrees with ledger for ${(reconciliation.mismatches ?? []).map((m) => m.obligationId).join(", ") || "unknown obligation"}; Safe-to-Spend is unavailable until reconciled`,

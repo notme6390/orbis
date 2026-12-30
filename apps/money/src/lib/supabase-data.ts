@@ -1,5 +1,12 @@
 import { supabaseBrowserClient } from "@orbis/db";
-import { emptyLedger, type LedgerState } from "@orbis/personal";
+import {
+  classifyOptionalTableResult,
+  emptyLedger,
+  parseSettlementEventRow,
+  type LedgerState,
+  type OptionalMetadataStatus,
+  type TransactionSettlementSplit,
+} from "@orbis/personal";
 
 /**
  * Supabase mode data layer. Genuine queries/RPCs matching supabase/migrations.
@@ -43,13 +50,28 @@ export async function loadPersonalWorkspace(userId?: string): Promise<{
 export async function loadPersonalLedger(
   userId?: string,
   onWorkspace?: (workspaceId: string) => void,
-): Promise<{ workspaceId: string; state: LedgerState }> {
+): Promise<{
+  workspaceId: string;
+  state: LedgerState;
+  metadataStatus: {
+    settlement_events: OptionalMetadataStatus;
+    financial_obligations: OptionalMetadataStatus;
+  };
+  metadataWarnings: OptionalMetadataStatus[];
+}> {
   const sb = supabaseBrowserClient();
   if (!sb) throw new Error("Supabase not configured");
   const { workspaceId, workspace: wsRow } = await loadPersonalWorkspace(userId);
   // Shell-first: membership confirmed, nav may render while tables load.
   onWorkspace?.(workspaceId);
-  const [accounts, categories, transactions, entries, budgets, goals, contributions, recurring, debts] = await Promise.all([
+  // FI-68 / FI-70: optional migration-18 queries capture network throws instead
+  // of aborting core ledger load, while classifying missing schema, permission
+  // denial, network failure and legitimate empty results explicitly.
+  const safeOptional = async (query: PromiseLike<{ data: unknown[] | null; error: unknown }>) => {
+    try { return await query; }
+    catch (error) { return { data: null, error }; }
+  };
+  const [accounts, categories, transactions, entries, budgets, goals, contributions, recurring, debts, settlements, obligations] = await Promise.all([
     sb.from("financial_accounts").select("*").eq("workspace_id", workspaceId),
     sb.from("categories").select("*").eq("workspace_id", workspaceId),
     sb.from("transactions").select("*").eq("workspace_id", workspaceId).order("occurred_on", { ascending: false }),
@@ -59,44 +81,126 @@ export async function loadPersonalLedger(
     sb.from("goal_contributions").select("*").eq("workspace_id", workspaceId),
     sb.from("recurring_items").select("*").eq("workspace_id", workspaceId),
     sb.from("debts").select("*").eq("workspace_id", workspaceId),
+    // FI-64 / FI-68: presentation-only settlement split by transaction_id.
+    safeOptional(sb.from("settlement_events").select("transaction_id,principal_paise,interest_paise,fee_paise,reversal_of_id").eq("workspace_id", workspaceId)),
+    // FI-70: authoritative counterparty relationship from migration 18.
+    safeOptional(sb.from("financial_obligations").select("balance_account_id,existing_debt_id,direction,status").eq("workspace_id", workspaceId)),
   ]);
   for (const r of [accounts, categories, transactions, entries, budgets, goals, contributions, recurring, debts]) {
     if (r.error) throw r.error;
   }
+  const settlementStatus = classifyOptionalTableResult("settlement_events", settlements);
+  const obligationStatus = classifyOptionalTableResult("financial_obligations", obligations);
+  const metadataWarnings: OptionalMetadataStatus[] = [];
+  if (settlementStatus.status !== "ok" && settlementStatus.status !== "empty") metadataWarnings.push(settlementStatus);
+  if (obligationStatus.status !== "ok" && obligationStatus.status !== "empty") metadataWarnings.push(obligationStatus);
+
+  // Authoritative counterparty account IDs when financial_obligations loaded cleanly.
+  // Obligations linked to an existing_debt_id reuse the user's managed debt liability
+  // account (not a People-ledger-only counterparty), so exclude them here.
+  const obligationsLoaded = obligationStatus.status === "ok" || obligationStatus.status === "empty";
+  const counterpartyAccountIds = new Set<string>();
+  if (obligationsLoaded) {
+    for (const o of (obligations.data ?? []) as Record<string, unknown>[]) {
+      if (typeof o.balance_account_id === "string" && !o.existing_debt_id) {
+        counterpartyAccountIds.add(o.balance_account_id);
+      }
+    }
+  }
+
   const state = emptyLedger();
   state.workspaces = [{
     id: workspaceId, type: "personal", name: wsRow?.name ?? "Personal",
     timezone: wsRow?.timezone ?? "Asia/Kolkata", archivedAt: wsRow?.archived_at ?? null,
   }];
-  state.accounts = (accounts.data ?? []).map((a: Record<string, unknown>) => ({
-    id: a.id as string, workspaceId, name: a.name as string,
-    type: a.account_type as LedgerState["accounts"][0]["type"],
-    kind: a.kind as "asset" | "liability", currency: "INR",
-    archivedAt: (a.archived_at as string | null) ?? null,
-    creditLimitPaise: a.credit_limit_paise != null ? Number(a.credit_limit_paise) : undefined,
-    dueDay: a.due_day != null ? Number(a.due_day) : undefined,
-  }));
+  // FI-81: compute managed legacy debt account IDs before mapping accounts so
+  // loan accounts created by debts remain distinguishable from unlinked loan
+  // accounts that might be FI payable counterparties during obligation metadata failures.
+  const debtAccountIds = new Set<string>();
+  for (const d of (debts.data ?? []) as Record<string, unknown>[]) {
+    if (typeof d.account_id === "string" && d.account_id) debtAccountIds.add(d.account_id);
+  }
+
+  state.accounts = (accounts.data ?? []).map((a: Record<string, unknown>) => {
+    const id = a.id as string;
+    const accountType = a.account_type as string;
+    // Migration 18 creates pure People-ledger counterparties only as
+    // 'receivable' (asset) or 'loan' (liability, not linked to debts).
+    // Ordinary cash/bank/wallet/savings/credit_card accounts and managed legacy
+    // debt accounts keep reliable classification even if financial_obligations fails.
+    let isCounterparty: boolean | undefined;
+    let counterpartyStatus: "confirmed_counterparty" | "confirmed_ordinary" | "unresolved";
+    if (accountType === "receivable") {
+      isCounterparty = true;
+      counterpartyStatus = "confirmed_counterparty";
+    } else if (obligationsLoaded) {
+      const confirmedCp = counterpartyAccountIds.has(id);
+      isCounterparty = confirmedCp;
+      counterpartyStatus = confirmedCp ? "confirmed_counterparty" : "confirmed_ordinary";
+    } else if (accountType === "loan" && !debtAccountIds.has(id)) {
+      isCounterparty = undefined;
+      counterpartyStatus = "unresolved";
+    } else {
+      isCounterparty = false;
+      counterpartyStatus = "confirmed_ordinary";
+    }
+    return {
+      id, workspaceId, name: a.name as string,
+      type: accountType as LedgerState["accounts"][0]["type"],
+      kind: a.kind as "asset" | "liability", currency: "INR",
+      archivedAt: (a.archived_at as string | null) ?? null,
+      isCounterparty,
+      counterpartyStatus,
+      creditLimitPaise: a.credit_limit_paise != null ? Number(a.credit_limit_paise) : undefined,
+      dueDay: a.due_day != null ? Number(a.due_day) : undefined,
+    };
+  });
   state.categories = (categories.data ?? []).map((c: Record<string, unknown>) => ({
     id: c.id as string, workspaceId, name: c.name as string,
     kind: c.kind as "income" | "expense", isSystem: Boolean(c.is_system),
     archivedAt: (c.archived_at as string | null) ?? null,
   }));
-  state.transactions = (transactions.data ?? []).map((t: Record<string, unknown>) => ({
-    id: t.id as string, workspaceId, type: t.type as LedgerState["transactions"][0]["type"],
-    categoryId: (t.category_id as string | null) ?? null, occurredOn: t.occurred_on as string,
-    description: t.description as string, notes: (t.notes as string) ?? "",
-    status: t.status as "posted" | "reversed",
-    reversalOfId: (t.reversal_of_id as string | null) ?? null,
-    refundOfId: (t.related_transaction_id as string | null) ?? null,
-    transferGroupId: (t.transfer_group_id as string | null) ?? null,
-    idempotencyKey: t.idempotency_key as string, createdBy: t.created_by as string,
-    createdAt: t.created_at as string,
-    // Debt-payment split: without these, monthlyFlows/categorySpending
-    // would report zero EMI interest expense in Supabase mode.
-    debtId: (t.debt_id as string | null) ?? null,
-    principalPaise: t.principal_paise != null ? Number(t.principal_paise) : undefined,
-    interestPaise: t.interest_paise != null ? Number(t.interest_paise) : undefined,
-  }));
+  // FI-68: store validated settlement metadata strictly on presentation-only
+  // settlementSplit — never overwrite transactions.principal_paise or
+  // transactions.interest_paise, and never coerce null/invalid fees to 0.
+  const settlementByTxn = new Map<string, TransactionSettlementSplit>();
+  let invalidSettlementRows = 0;
+  if (settlementStatus.status === "ok") {
+    for (const raw of (settlements.data ?? []) as Record<string, unknown>[]) {
+      const parsed = parseSettlementEventRow(raw);
+      if (!parsed) continue;
+      if (parsed.invalidField) invalidSettlementRows += 1;
+      settlementByTxn.set(parsed.transactionId, parsed.split);
+    }
+  }
+  if (invalidSettlementRows > 0) {
+    metadataWarnings.push({
+      table: "settlement_events",
+      status: "unknown_error",
+      message: `${invalidSettlementRows} settlement event row(s) had missing or invalid numeric split fields; affected fees are shown combined rather than as ₹0.`,
+    });
+  }
+  state.transactions = (transactions.data ?? []).map((t: Record<string, unknown>) => {
+    const id = t.id as string;
+    const settlementSplit = settlementByTxn.get(id);
+    return {
+      id, workspaceId, type: t.type as LedgerState["transactions"][0]["type"],
+      categoryId: (t.category_id as string | null) ?? null, occurredOn: t.occurred_on as string,
+      description: t.description as string, notes: (t.notes as string) ?? "",
+      status: t.status as "posted" | "reversed",
+      reversalOfId: (t.reversal_of_id as string | null) ?? null,
+      refundOfId: (t.related_transaction_id as string | null) ?? null,
+      transferGroupId: (t.transfer_group_id as string | null) ?? null,
+      idempotencyKey: t.idempotency_key as string, createdBy: t.created_by as string,
+      createdAt: t.created_at as string,
+      // Debt-payment split: without these, monthlyFlows/categorySpending
+      // would report zero EMI interest expense in Supabase mode.
+      debtId: (t.debt_id as string | null) ?? null,
+      principalPaise: t.principal_paise != null ? Number(t.principal_paise) : undefined,
+      interestPaise: t.interest_paise != null ? Number(t.interest_paise) : undefined,
+      ...(settlementSplit ? { settlementSplit, fiManaged: true } : {}),
+    };
+  });
   state.entries = (entries.data ?? []).map((e: Record<string, unknown>) => ({
     id: e.id as string, transactionId: e.transaction_id as string,
     accountId: e.account_id as string, amountPaise: Number(e.amount_paise),
@@ -133,7 +237,15 @@ export async function loadPersonalLedger(
     interestRateBps: Number(d.interest_rate_bps), emiPaise: Number(d.emi_paise),
     dueDay: Number(d.due_day), archivedAt: (d.archived_at as string | null) ?? null,
   }));
-  return { workspaceId, state };
+  return {
+    workspaceId,
+    state,
+    metadataStatus: {
+      settlement_events: settlementStatus,
+      financial_obligations: obligationStatus,
+    },
+    metadataWarnings,
+  };
 }
 
 export async function rpcPostTransaction(args: {

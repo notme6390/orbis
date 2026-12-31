@@ -1,0 +1,69 @@
+# PROPOSED WORKFLOW (Directive 028H.4 - NOT PUSHED, NOT EXECUTED)
+# Apply to .github/workflows/verify-028h4-pg16.yml (or update verify-028g-pg16.yml)
+# ONLY after PM acceptance and founder authorization for remote integration.
+# Disposable PostgreSQL 16 service container only - touches NO connected Supabase project.
+name: verify-028h4-pg16
+on:
+  push:
+    branches: [fix/028h4-m20-fi87, feat/money-financial-intelligence-ui]
+    paths:
+      - .github/workflows/verify-028h4-pg16.yml
+      - supabase/migrations/20261229000100_directive_028f1_managed_debt_integrity.sql
+      - supabase/migrations/20261230000100_directive_028h4_fi_integrity.sql
+      - supabase/tests/pg16/apply-migrations-20.mjs
+      - supabase/tests/pg16/directive-028h4-concurrency-pg.mjs
+      - packages/personal/src/index.ts
+      - packages/business/src/index.ts
+      - apps/one/src/components/App.tsx
+      - apps/one/src/lib/supabase-data.ts
+permissions:
+  contents: read
+jobs:
+  postgres16:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: ci-local-only
+          POSTGRES_DB: orbis_concurrency_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:ci-local-only@localhost:5432/orbis_concurrency_test
+      ORBIS_CONCURRENCY_ISOLATED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Install pinned pg driver (runner only, outside repo tree)
+        run: |
+          cd supabase/tests && npm init -y >/dev/null && npm install --no-save pg@8.13.1
+          node -e "import('pg').then(()=>console.log('pg driver OK'))"
+      - name: Verify frozen Migration 18, 19 and approved Migration 20 checksums
+        run: |
+          echo "1227002dc8c19fe0dcd67594e80e956caa59a0fb1ae93b9dbe88ba804453fb06  supabase/migrations/20261226000100_directive_028c1_financial_intelligence.sql" | sha256sum -c -
+          echo "a92ae4c6e891e9f9dd2c5b5bef374d454dd820da4913a5650bb9152416d77847  supabase/migrations/20261229000100_directive_028f1_managed_debt_integrity.sql" | sha256sum -c -
+          echo "e3d7e30ac4413128ad52effd0ac65aa54c5e35844a28ae0b14d0868747226a5f  supabase/migrations/20261230000100_directive_028h4_fi_integrity.sql" | sha256sum -c -
+      - name: Auth shim + apply migrations 1-20 (disposable PG16 only)
+        run: |
+          set -o pipefail
+          node supabase/tests/pg16/apply-migrations-20.mjs 2>&1 | tee /tmp/apply-migrations-20.log
+      - name: Genuine PG16 concurrency suite (all 8 baseline + 6 FI-72/FI-87 scenarios = 14)
+        run: |
+          set -o pipefail
+          node supabase/tests/pg16/directive-028h4-concurrency-pg.mjs 2>&1 | tee /tmp/concurrency-20.log
+          grep -q "RESULT scenarios executed=14/14 failed=0" /tmp/concurrency-20.log
+      - name: Preserve verification logs (limited retention)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-028h4-pg16-logs
+          path: |
+            /tmp/apply-migrations-20.log
+            /tmp/concurrency-20.log
+          retention-days: 14
+          if-no-files-found: warn

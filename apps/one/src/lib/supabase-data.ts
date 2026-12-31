@@ -1,4 +1,5 @@
 import { supabaseBrowserClient } from "@orbis/db";
+import { classifyOptionalTableResult, type OptionalMetadataStatus } from "@orbis/personal";
 
 /**
  * Supabase mode for One: one shared ORBIS project/Auth pool; owner transfers via
@@ -24,8 +25,18 @@ export async function loadMemberships() {
   });
 }
 export async function fetchWorkspaceLedger(
-  workspaceId: string, opts?: { ledgerRows?: boolean },
-) {
+  workspaceId: string,
+  opts?: { ledgerRows?: boolean; workspaceType?: string; workspaceRole?: string },
+): Promise<{
+  accounts: Record<string, unknown>[];
+  categories: Record<string, unknown>[];
+  transactions: Record<string, unknown>[];
+  entries: Record<string, unknown>[];
+  obligationsStatus: OptionalMetadataStatus | null;
+  counterpartyAccountIds: string[];
+  debtAccountIds: string[];
+  debts: Record<string, unknown>[];
+}> {
   const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");
   // Directive 014C: cashiers get account names only — no transactions or
   // entries reach the client, so balances/flows cannot be derived.
@@ -33,6 +44,14 @@ export async function fetchWorkspaceLedger(
   // the owner keeps everything.
   const ledgerRows = opts?.ledgerRows !== false;
   const skipped = async () => ({ data: [] as never[], error: null });
+  const safeOptional = async (query: PromiseLike<{ data: unknown[] | null; error: unknown }>) => {
+    try { return await query; }
+    catch (error) { return { data: null, error }; }
+  };
+  // FI-87: owner-only personal FI/debt metadata for account eligibility.
+  // Never queried for business workspaces or non-owner/staff roles.
+  // Note: FI-88 non-owner 200 [] / pagination completeness expansion is deferred pending PM approval.
+  const isPersonalOwner = ledgerRows && opts?.workspaceType === "personal" && opts?.workspaceRole === "owner";
   // Cashier account names via settlement RPC (ORB-103/107); the scoped
   // direct-read policy is the pre-migration-17 fallback.
   const cashierAccounts = async () => {
@@ -47,7 +66,7 @@ export async function fetchWorkspaceLedger(
       .select("id,workspace_id,name,account_type,kind,archived_at")
       .eq("workspace_id", workspaceId).eq("kind", "asset").is("archived_at", null);
   };
-  const [accounts, categories, transactions, entries] = await Promise.all([
+  const [accounts, categories, transactions, entries, obligations, debts] = await Promise.all([
     ledgerRows
       ? sb.from("financial_accounts").select("*").eq("workspace_id", workspaceId)
       : cashierAccounts(),
@@ -58,9 +77,50 @@ export async function fetchWorkspaceLedger(
     ledgerRows
       ? sb.from("entries").select("*, transactions!inner(workspace_id)").eq("transactions.workspace_id", workspaceId)
       : skipped(),
+    isPersonalOwner
+      ? safeOptional(sb.from("financial_obligations").select("balance_account_id,existing_debt_id,direction,status").eq("workspace_id", workspaceId))
+      : skipped(),
+    isPersonalOwner
+      ? safeOptional(sb.from("debts").select("id,account_id,name,lender,principal_paise,outstanding_paise,interest_rate_bps,emi_paise,due_day,archived_at").eq("workspace_id", workspaceId))
+      : skipped(),
   ]);
   for (const r of [accounts, categories, transactions, entries]) if (r.error) throw r.error;
-  return { accounts: accounts.data ?? [], categories: categories.data ?? [], transactions: transactions.data ?? [], entries: entries.data ?? [] };
+  let obligationsStatus: OptionalMetadataStatus | null = null;
+  const counterpartyAccountIds: string[] = [];
+  const debtAccountIds: string[] = [];
+  let debtRows: Record<string, unknown>[] = [];
+  if (isPersonalOwner) {
+    const obRes = obligations as { data: unknown[] | null; error: unknown };
+    obligationsStatus = classifyOptionalTableResult("financial_obligations", obRes);
+    if (obligationsStatus.status === "ok") {
+      for (const o of (obRes.data ?? []) as Record<string, unknown>[]) {
+        if (typeof o.balance_account_id === "string" && !o.existing_debt_id) {
+          counterpartyAccountIds.push(o.balance_account_id);
+        }
+      }
+    }
+    const debtRes = debts as { data: unknown[] | null; error: unknown };
+    if (!debtRes.error && Array.isArray(debtRes.data)) {
+      debtRows = debtRes.data as Record<string, unknown>[];
+      for (const d of debtRows) {
+        if (typeof d.account_id === "string" && d.account_id && !d.archived_at) {
+          debtAccountIds.push(d.account_id);
+        }
+      }
+    } else if (debtRes.error && obligationsStatus.status === "empty") {
+      obligationsStatus = classifyOptionalTableResult("financial_obligations", { data: null, error: debtRes.error });
+    }
+  }
+  return {
+    accounts: (accounts.data ?? []) as Record<string, unknown>[],
+    categories: (categories.data ?? []) as Record<string, unknown>[],
+    transactions: (transactions.data ?? []) as Record<string, unknown>[],
+    entries: (entries.data ?? []) as Record<string, unknown>[],
+    obligationsStatus,
+    counterpartyAccountIds,
+    debtAccountIds,
+    debts: debtRows,
+  };
 }
 export async function fetchOwnerGroups() {
   const sb = supabaseBrowserClient(); if (!sb) throw new Error("Supabase not configured");

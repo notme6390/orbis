@@ -188,4 +188,61 @@ test.describe("Orbis One failure paths", () => {
     await signOut(page);
     await expect(page.getByText(/Demo mode: no Supabase project is configured/)).toBeVisible();
   });
+
+  test("FI-87 excludes non-liquid, counterparty and unresolved accounts from owner transfers and prevents default mis-selection", async ({ page }) => {
+    await page.goto("/");
+    await page.evaluate((key) => {
+      const state = JSON.parse(localStorage.getItem(key) || "{}");
+      // Put ineligible accounts FIRST so naive accounts[0] selection would pick them.
+      state.ledger.accounts.unshift(
+        { id: "acc-recv-first", workspaceId: "ws_personal_demo", name: "Money to receive — Asha", type: "receivable", kind: "asset", currency: "INR", archivedAt: null, isCounterparty: true, counterpartyStatus: "confirmed_counterparty" },
+        { id: "acc-cp-sav", workspaceId: "ws_personal_demo", name: "Demo Counterparty Savings", type: "savings", kind: "asset", currency: "INR", archivedAt: null, isCounterparty: true, counterpartyStatus: "confirmed_counterparty" },
+        { id: "acc-unres-loan", workspaceId: "ws_personal_demo", name: "Unresolved Loan", type: "loan", kind: "liability", currency: "INR", archivedAt: null, counterpartyStatus: "unresolved" },
+        { id: "acc-per-cc", workspaceId: "ws_personal_demo", name: "Personal Card", type: "credit_card", kind: "liability", currency: "INR", archivedAt: null },
+        { id: "acc-biz-loan", workspaceId: "ws_business_demo", name: "Business Loan", type: "loan", kind: "liability", currency: "INR", archivedAt: null },
+        { id: "acc-biz-arch", workspaceId: "ws_business_demo", name: "Old Biz Bank", type: "bank", kind: "asset", currency: "INR", archivedAt: "2026-01-01" },
+      );
+      localStorage.setItem(key, JSON.stringify(state));
+    }, APPS.one.demoStorageKey);
+    await page.reload();
+    await navTo(page, "Owner Transfers");
+
+    const perSelect = page.getByLabel("Personal account");
+    const bizSelect = page.getByLabel("Business account");
+    const perOptions = await perSelect.locator("option").allTextContents();
+    const bizOptions = await bizSelect.locator("option").allTextContents();
+    expect(perOptions.join(" ")).toContain("Personal Bank");
+    expect(perOptions.join(" ")).not.toContain("Money to receive");
+    expect(perOptions.join(" ")).not.toContain("Demo Counterparty Savings");
+    expect(perOptions.join(" ")).not.toContain("Unresolved Loan");
+    expect(perOptions.join(" ")).not.toContain("Personal Card");
+    expect(bizOptions.join(" ")).toContain("Business Bank");
+    expect(bizOptions.join(" ")).not.toContain("Business Loan");
+    expect(bizOptions.join(" ")).not.toContain("Old Biz Bank");
+    await expect(page.getByText(/Restricted accounts excluded from transfer selection/)).toBeVisible();
+
+    await page.getByLabel("Amount (₹)").fill("250");
+    await page.getByRole("button", { name: "Post draw" }).click();
+    await expectNotice(page, /Owner draw recorded/);
+  });
+
+  test("FI-87 displays empty state and disables submission when no eligible personal account exists", async ({ page }) => {
+    await page.goto("/");
+    await page.evaluate((key) => {
+      const state = JSON.parse(localStorage.getItem(key) || "{}");
+      state.ledger.accounts = state.ledger.accounts.filter((a: { workspaceId: string }) => a.workspaceId !== "ws_personal_demo");
+      state.ledger.accounts.push(
+        { id: "acc-only-recv", workspaceId: "ws_personal_demo", name: "Money to receive — Ravi", type: "receivable", kind: "asset", currency: "INR", archivedAt: null, isCounterparty: true, counterpartyStatus: "confirmed_counterparty" },
+        { id: "acc-only-unres", workspaceId: "ws_personal_demo", name: "Unresolved Loan", type: "loan", kind: "liability", currency: "INR", archivedAt: null, counterpartyStatus: "unresolved" },
+      );
+      localStorage.setItem(key, JSON.stringify(state));
+    }, APPS.one.demoStorageKey);
+    await page.reload();
+    await navTo(page, "Owner Transfers");
+
+    await expect(page.getByText("No eligible liquid account available")).toBeVisible();
+    await expect(page.getByLabel("Personal account")).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Post draw" })).toBeDisabled();
+    await expect(page.getByLabel("Amount (₹)")).toBeDisabled();
+  });
 });

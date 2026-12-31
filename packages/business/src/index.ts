@@ -16,7 +16,7 @@ export * from "./profitability";
 import { percentOf, assertPaise, allocateProportional, mulQty, add, type Paise } from "@orbis/money";
 import {
   uid, payloadFingerprint, assertWorkspaceWritable, assertValidDate,
-  monthlyFlows, netWorth, monthOf,
+  isEligibleOwnerTransferAccount, monthlyFlows, netWorth, monthOf,
   type LedgerState, type Transaction,
 } from "@orbis/personal";
 import { planConsumption } from "./recipes";
@@ -1132,8 +1132,9 @@ export function postOwnerTransfer(
   const perAcc = ledger.accounts.find((a) => a.id === input.personalAccountId && a.workspaceId === input.personalWorkspaceId);
   if (!bizAcc || !perAcc) throw new Error("Account does not belong to the stated workspace");
   if (bizAcc.archivedAt || perAcc.archivedAt) throw new Error("Owner transfer accounts must be active");
-  if (bizAcc.kind !== "asset" || perAcc.kind !== "asset") {
-    throw new Error("Owner transfer accounts must be asset accounts");
+  if (!isEligibleOwnerTransferAccount(ledger, input.businessWorkspaceId, bizAcc)
+      || !isEligibleOwnerTransferAccount(ledger, input.personalWorkspaceId, perAcc)) {
+    throw new Error("Owner transfer accounts must be active cash, bank, wallet, or savings accounts (not receivable, loan, credit card, managed debt, Financial Intelligence counterparty, or unresolved accounts)");
   }
   const next: LedgerState = JSON.parse(JSON.stringify(ledger));
   const group: OwnerTransferGroup = {

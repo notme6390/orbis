@@ -190,6 +190,24 @@ export function isCounterpartyUnresolved(a: FinancialAccount | undefined): boole
 export function isCounterpartyOrUnresolved(a: FinancialAccount | undefined): boolean {
   return isCounterpartyAccount(a) || isCounterpartyUnresolved(a);
 }
+export const LIQUID_ELIGIBLE_ACCOUNT_TYPES = ["cash", "bank", "wallet", "savings"] as const;
+/** FI-87: active liquid asset account eligible for cash movements (excludes receivable, loan, credit card, archived, FI counterparty, and unresolved accounts). */
+export function isEligibleLiquidAssetAccount(a: FinancialAccount | undefined): boolean {
+  if (!a || a.archivedAt || a.kind !== "asset") return false;
+  if (!(LIQUID_ELIGIBLE_ACCOUNT_TYPES as readonly string[]).includes(a.type)) return false;
+  if (isCounterpartyOrUnresolved(a)) return false;
+  return true;
+}
+/** FI-87: owner-transfer account eligibility for both source and destination sides. */
+export function isEligibleOwnerTransferAccount(
+  state: Pick<LedgerState, "debts">,
+  workspaceId: string,
+  a: FinancialAccount | undefined,
+): boolean {
+  if (!a || a.workspaceId !== workspaceId) return false;
+  if (!isEligibleLiquidAssetAccount(a)) return false;
+  return !state.debts.some((d) => d.workspaceId === workspaceId && d.accountId === a.id && !d.archivedAt);
+}
 export function assertNotCounterpartyAccount(a: FinancialAccount | undefined, action = "modify"): void {
   if (isCounterpartyAccount(a)) throw new Error(`Financial Intelligence counterparty account cannot be ${action} directly — use the People ledger workflow`);
   if (isCounterpartyUnresolved(a)) throw new Error(`Account classification is temporarily unavailable (obligation metadata could not be loaded), so this loan account cannot be ${action} yet — retry loading workspace metadata first`);

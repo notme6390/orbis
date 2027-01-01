@@ -324,17 +324,34 @@ const scenarios = [
     assert.equal(await balOf(f.bizBank), bizBefore);
     assert.equal(await balOf(f.perCash), perBefore);
     assert.equal(Number((await suOne("select count(*) c from public.owner_transfer_groups where reversal_of_group_id=$1", [g1])).c), 1);
-    assert.equal(Number((await suOne("select count(*) c from public.audit_records where entity_type='owner_transfer_group' and entity_id=$1 and action='owner_transfer.reversed'", [g1])).c), 1);
-    assert.equal(Number((await suOne("select count(*) c from public.audit_records where entity_type='owner_transfer_group' and entity_id=$1 and action='owner_transfer.posted'", [revIds[0]])).c), 1);
+    assert.equal(Number((await suOne("select count(*) c from public.audit_records where entity_type='owner_transfer_group' and entity_id=$1 and action='owner_transfer.reversed' and after->>'reversal_group_id'=$2", [g1, revIds[0]])).c), 1);
+    assert.equal(Number((await suOne("select count(*) c from public.audit_records where entity_type='owner_transfer_group' and entity_id=$1 and action='owner_transfer.posted'", [revIds[0]])).c), 0);
     // Identical concurrent reversal retries sharing one key return the winning reversal group ID (FI-93 in reverse_owner_transfer).
     const g2 = (await one(f.uid, "select public.post_owner_transfer('draw',$1,$2,$3,$4,$5,'2026-12-29','s18g2') id", [f.bizWs, f.bizBank, f.perWs, f.perCash, R(300)])).id;
     const sameRevCall = () => one(f.uid, "select public.reverse_owner_transfer($1,'same-key-rev','s18same','2026-12-29') id", [g2]);
     const sameRevIds = settled("s18same", await Promise.allSettled([sameRevCall(), sameRevCall(), sameRevCall()]), 3, /$^/).map((r) => r.id);
     assert.ok(sameRevIds.every((i) => i === sameRevIds[0]), "s18same identical reversal group IDs");
+    const revG2 = await suOne("select reversal_of_group_id, kind, amount_paise::bigint amount from public.owner_transfer_groups where id=$1", [sameRevIds[0]]);
+    assert.equal(revG2.reversal_of_group_id, g2);
+    assert.equal(revG2.kind, "draw");
+    assert.equal(Number(revG2.amount), R(300));
+    assert.equal((await suOne("select status from public.owner_transfer_groups where id=$1", [g2])).status, "reversed");
     assert.equal(Number((await suOne("select count(*) c from public.owner_transfer_groups where reversal_of_group_id=$1", [g2])).c), 1);
-    assert.equal(Number((await suOne("select count(*) c from public.audit_records where entity_type='owner_transfer_group' and entity_id=$1 and action='owner_transfer.reversed'", [g2])).c), 1);
+    const revTx = await su("select type, reversal_of_id from public.transactions where transfer_group_id=$1", [sameRevIds[0]]);
+    assert.equal(revTx.length, 2);
+    assert.ok(revTx.every((t) => t.type === "reversal" && t.reversal_of_id !== null));
+    const revEntries = await su("select e.amount_paise::bigint a from public.entries e join public.transactions t on t.id=e.transaction_id where t.transfer_group_id=$1", [sameRevIds[0]]);
+    assert.equal(revEntries.length, 2);
+    assert.equal(revEntries.reduce((s, e) => s + Number(e.a), 0), 0);
+    assert.equal(Number((await suOne("select count(*) c from public.audit_records where entity_type='owner_transfer_group' and entity_id=$1 and action='owner_transfer.reversed' and after->>'reversal_group_id'=$2", [g2, sameRevIds[0]])).c), 1);
+    assert.equal(Number((await suOne("select count(*) c from public.audit_records where entity_type='owner_transfer_group' and entity_id=$1 and action='owner_transfer.posted'", [sameRevIds[0]])).c), 0);
+    await assert.rejects(
+      one(f.uid, "select public.reverse_owner_transfer($1,'changed-reason','s18same','2026-12-29') id", [g2]),
+      /idempotency key reused with a different payload/
+    );
     assert.equal(await balOf(f.bizBank), bizBefore);
     assert.equal(await balOf(f.perCash), perBefore);
+    assert.equal((await rpc(f.uid, "select * from public.fi_reconcile_obligations($1)", [f.perWs])).length, 0);
     await residualAuthz("s18");
   }],
   ["19 owner transfer and reversal interaction (distinct key + same-key collision)", async () => {
@@ -353,6 +370,38 @@ const scenarios = [
       one(f.uid, "select public.reverse_owner_transfer($1,'rev collide','s19coll','2026-12-29') id", [g2]),
       one(f.uid, "select public.post_owner_transfer('draw',$1,$2,$3,$4,$5,'2026-12-29','s19coll') id", [f.bizWs, f.bizBank, f.perWs, f.perCash, R(100)]),
     ]), 1, /idempotency key reused with a different payload/);
+    const collGroups = await su("select id, kind, amount_paise::bigint amount, reversal_of_group_id from public.owner_transfer_groups where actor_id=$1 and idempotency_key='s19coll'", [f.uid]);
+    assert.equal(collGroups.length, 1, "s19b exactly one group stored for colliding key");
+    const win = collGroups[0];
+    const winTx = await su("select id, type from public.transactions where transfer_group_id=$1", [win.id]);
+    const winEntries = await su("select e.amount_paise::bigint a from public.entries e join public.transactions t on t.id=e.transaction_id where t.transfer_group_id=$1", [win.id]);
+    assert.equal(winTx.length, 2, "s19b winning group has 2 transactions");
+    assert.equal(winEntries.length, 2, "s19b winning group has 2 entries");
+    const debits = winEntries.filter((e) => Number(e.a) < 0).reduce((s, e) => s + Number(e.a), 0);
+    const credits = winEntries.filter((e) => Number(e.a) > 0).reduce((s, e) => s + Number(e.a), 0);
+    assert.equal(debits + credits, 0, "s19b winning group entries balance to zero");
+    assert.equal(Number((await suOne("select count(*) c from public.owner_transfer_groups where actor_id=$1", [f.uid])).c), 4, "s19b total groups = 4 (g1, s19rev, g2, winner)");
+    assert.equal(Number((await suOne("select count(*) c from public.transactions where transfer_group_id in (select id from public.owner_transfer_groups where actor_id=$1)", [f.uid])).c), 8, "s19b total transactions = 8");
+    assert.equal(Number((await suOne("select count(*) c from public.entries where transaction_id in (select id from public.transactions where transfer_group_id in (select id from public.owner_transfer_groups where actor_id=$1))", [f.uid])).c), 8, "s19b total entries = 8");
+    if (win.reversal_of_group_id === g2) {
+      assert.equal(Number(win.amount), R(300));
+      assert.equal((await suOne("select status from public.owner_transfer_groups where id=$1", [g2])).status, "reversed");
+      assert.equal(await balOf(f.bizBank), bizBefore);
+      assert.equal(await balOf(f.perCash), perBefore);
+      assert.equal(Number((await suOne("select count(*) c from public.audit_records where entity_type='owner_transfer_group' and entity_id=$1 and action='owner_transfer.reversed' and after->>'reversal_group_id'=$2", [g2, win.id])).c), 1);
+      assert.equal(Number((await suOne("select count(*) c from public.audit_records where entity_type='owner_transfer_group' and entity_id=$1 and action='owner_transfer.posted'", [win.id])).c), 0);
+    } else {
+      assert.equal(win.reversal_of_group_id, null);
+      assert.equal(win.kind, "draw");
+      assert.equal(Number(win.amount), R(100));
+      assert.equal((await suOne("select status from public.owner_transfer_groups where id=$1", [g2])).status, "posted");
+      assert.equal(Number((await suOne("select count(*) c from public.owner_transfer_groups where reversal_of_group_id=$1", [g2])).c), 0);
+      assert.equal(await balOf(f.bizBank), bizBefore - R(400));
+      assert.equal(await balOf(f.perCash), perBefore + R(400));
+      assert.equal(Number((await suOne("select count(*) c from public.audit_records where entity_type='owner_transfer_group' and entity_id=$1 and action='owner_transfer.posted'", [win.id])).c), 1);
+      assert.equal(Number((await suOne("select count(*) c from public.audit_records where entity_type='owner_transfer_group' and entity_id=$1 and action='owner_transfer.reversed'", [g2])).c), 0);
+    }
+    assert.equal((await rpc(f.uid, "select * from public.fi_reconcile_obligations($1)", [f.perWs])).length, 0);
     await residualAuthz("s19");
   }],
   ["20 identical idempotency keys across independent authorized actors succeed independently", async () => {
@@ -371,22 +420,88 @@ const scenarios = [
     assert.equal(Number((await suOne("select count(*) c from public.owner_transfer_groups where idempotency_key='s20-shared'")).c), 2);
     await residualAuthz("s20");
   }],
+  ["21 FI-94 reverse_owner_transfer replay denied after demotion/removal and restored on re-grant", async () => {
+    const f = await fiFixture();
+    const other = await fiFixture();
+    const g1 = (await one(f.uid, "select public.post_owner_transfer('draw',$1,$2,$3,$4,$5,'2026-12-29','s21g') id", [f.bizWs, f.bizBank, f.perWs, f.perCash, R(500)])).id;
+    const rev1 = (await one(f.uid, "select public.reverse_owner_transfer($1,'undo','s21r','2026-12-29') id", [g1])).id;
+    const snap = await suOne("select (select count(*) from public.owner_transfer_groups)::int g, (select count(*) from public.transactions)::int t, (select count(*) from public.entries)::int e, (select count(*) from public.audit_records)::int a");
+    const assertDeniedNoLeak = async (uid, g, reason, key, label) => {
+      await assert.rejects(
+        one(uid, "select public.reverse_owner_transfer($1,$2,$3,'2026-12-29') id", [g, reason, key]),
+        (err) => /owner of both workspaces/.test(err.message) && !err.message.includes(rev1) && !/different payload/i.test(err.message),
+        label
+      );
+    };
+    await su("update public.workspace_memberships set role='admin' where workspace_id=$1 and user_id=$2", [f.bizWs, f.uid]);
+    await assertDeniedNoLeak(f.uid, g1, "undo", "s21r", "s21 admin same-key");
+    await assertDeniedNoLeak(f.uid, g1, "CHANGED", "s21r", "s21 admin diff-payload");
+    await assertDeniedNoLeak(f.uid, g1, "fresh", "s21fresh", "s21 admin fresh-key");
+    await su("update public.workspace_memberships set role='manager' where workspace_id=$1 and user_id=$2", [f.bizWs, f.uid]);
+    await assertDeniedNoLeak(f.uid, g1, "undo", "s21r", "s21 manager same-key");
+    await su("delete from public.workspace_memberships where workspace_id=$1 and user_id=$2", [f.bizWs, f.uid]);
+    await assertDeniedNoLeak(f.uid, g1, "undo", "s21r", "s21 removed same-key");
+    await assertDeniedNoLeak(other.uid, g1, "undo", "s21r", "s21 other user same-key");
+    const after = await suOne("select (select count(*) from public.owner_transfer_groups)::int g, (select count(*) from public.transactions)::int t, (select count(*) from public.entries)::int e, (select count(*) from public.audit_records)::int a");
+    assert.deepEqual(after, snap, "s21 zero partial mutation across denied FI-94 calls");
+    await su("insert into public.workspace_memberships(workspace_id,user_id,role) values($1,$2,'owner')", [f.bizWs, f.uid]);
+    const replayed = (await one(f.uid, "select public.reverse_owner_transfer($1,'undo','s21r','2026-12-29') id", [g1])).id;
+    assert.equal(replayed, rev1, "s21 restored owner replay returns original reversal ID");
+    await residualAuthz("s21");
+  }],
+  ["22 FI-94 concurrent unauthorized replay attempts fail atomically after role revocation", async () => {
+    const f = await fiFixture();
+    const g1 = (await one(f.uid, "select public.post_owner_transfer('draw',$1,$2,$3,$4,$5,'2026-12-29','s22g') id", [f.bizWs, f.bizBank, f.perWs, f.perCash, R(400)])).id;
+    const rev1 = (await one(f.uid, "select public.reverse_owner_transfer($1,'undo22','s22r','2026-12-29') id", [g1])).id;
+    await su("update public.workspace_memberships set role='viewer' where workspace_id=$1 and user_id=$2", [f.perWs, f.uid]);
+    const snap = await suOne("select (select count(*) from public.owner_transfer_groups)::int g, (select count(*) from public.transactions)::int t, (select count(*) from public.entries)::int e, (select count(*) from public.audit_records)::int a");
+    const res = await Promise.allSettled([
+      one(f.uid, "select public.reverse_owner_transfer($1,'undo22','s22r','2026-12-29') id", [g1]),
+      one(f.uid, "select public.reverse_owner_transfer($1,'tamper','s22r','2026-12-29') id", [g1]),
+      one(f.uid, "select public.reverse_owner_transfer($1,'fresh','s22new','2026-12-29') id", [g1]),
+    ]);
+    assert.equal(res.filter((r) => r.status === "fulfilled").length, 0, "s22 all unauthorized calls denied");
+    for (const r of res) {
+      assert.match(r.reason.message, /owner of both workspaces/);
+      assert.ok(!r.reason.message.includes(rev1) && !/different payload/i.test(r.reason.message));
+    }
+    const after = await suOne("select (select count(*) from public.owner_transfer_groups)::int g, (select count(*) from public.transactions)::int t, (select count(*) from public.entries)::int e, (select count(*) from public.audit_records)::int a");
+    assert.deepEqual(after, snap, "s22 atomic zero mutation");
+    await residualAuthz("s22");
+  }],
+  ["23 FI-94 nonexistent group lookup runs before idempotency check (zero key disclosure)", async () => {
+    const f = await fiFixture();
+    const g1 = (await one(f.uid, "select public.post_owner_transfer('draw',$1,$2,$3,$4,$5,'2026-12-29','s23g') id", [f.bizWs, f.bizBank, f.perWs, f.perCash, R(300)])).id;
+    await one(f.uid, "select public.reverse_owner_transfer($1,'undo23','s23r','2026-12-29') id", [g1]);
+    await assert.rejects(
+      one(f.uid, "select public.reverse_owner_transfer($1,'tamper','s23r','2026-12-29') id", [crypto.randomUUID()]),
+      /owner transfer group not found/
+    );
+    await residualAuthz("s23");
+  }],
 ];
 
-let executed = 0, failed = 0;
+const EXISTING_COUNT = 20;
+const ADDITIONAL_COUNT = scenarios.length - EXISTING_COUNT;
+let executed = 0, existingPass = 0, additionalPass = 0, failed = 0;
 try {
   const version = (await suOne("show server_version")).server_version;
   console.log("PostgreSQL version:", version);
   assert.equal(Number(version.split(".")[0]), 16, "genuine PostgreSQL major version must be 16");
   const db = (await suOne("select current_database() d")).d;
   assert.match(db, /(test|concurrency)/i, "disposable test database name");
-  for (const [name, fn] of scenarios) {
+  for (let i = 0; i < scenarios.length; i++) {
+    const [name, fn] = scenarios[i];
     executed += 1;
-    try { await fn(); console.log("PASS", name); }
-    catch (e) { failed += 1; console.error("FAIL", name, "-", e.message); }
+    try {
+      await fn();
+      if (i < EXISTING_COUNT) existingPass += 1;
+      else additionalPass += 1;
+      console.log("PASS", name);
+    } catch (e) { failed += 1; console.error("FAIL", name, "-", e.message); }
   }
 } catch (e) { console.error("FAIL setup:", e.message); failed += 1; }
 finally { await pool.end(); }
-console.log(`RESULT scenarios executed=${executed}/20 failed=${failed}`);
-if (executed !== 20) { console.error("FAIL: partial scenario execution is not a pass"); process.exit(1); }
+console.log(`RESULT existing=${existingPass}/${EXISTING_COUNT} additional=${additionalPass}/${ADDITIONAL_COUNT} scenarios executed=${executed}/${scenarios.length} failed=${failed}`);
+if (executed !== scenarios.length) { console.error("FAIL: partial scenario execution is not a pass"); process.exit(1); }
 process.exit(failed ? 1 : 0);

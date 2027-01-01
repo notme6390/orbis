@@ -23,6 +23,41 @@ const files = fs.readdirSync(dir).filter((f) => f.endsWith(".sql")).sort();
 const M18 = "20261226000100_directive_028c1_financial_intelligence.sql";
 const M19 = "20261229000100_directive_028f1_managed_debt_integrity.sql";
 const M20 = "20261230000100_directive_028h4_fi_integrity.sql";
+const M21 = "20261231000100_directive_028h5a_owner_transfer_idempotency.sql";
+const M22 = "20270101000100_directive_028h5c_reverse_owner_transfer_authz.sql";
+
+const EXPECTED_PREFIX_M20 = [
+  "20261215000100_core.sql",
+  "20261215000200_personal.sql",
+  "20261215000300_pos.sql",
+  "20261215000400_one.sql",
+  "20261216000100_audit_fixes.sql",
+  "20261217000100_pos_checkout_safeupdate.sql",
+  "20261218000100_pos_partial_refunds.sql",
+  "20261218000200_directive_007a.sql",
+  "20261218000300_orb_008_013.sql",
+  "20261218000400_directive_007b.sql",
+  "20261218000500_recurring_concurrent_replay.sql",
+  "20261219000100_directive_007b2_stage_a.sql",
+  "20261219000200_directive_007b2_stage_b.sql",
+  "20261219000300_directive_007b2_stage_b_closure.sql",
+  "20261219000400_directive_007b2_stage_c.sql",
+  "20261219000500_directive_008_reporting.sql",
+  "20261221000100_directive_014c_authorization.sql",
+  M18, M19, M20,
+];
+function validateMigrationSequence(list) {
+  if (new Set(list).size !== list.length) throw new Error("duplicate migration filename detected");
+  const sorted = [...list].sort();
+  if (JSON.stringify(list) !== JSON.stringify(sorted)) throw new Error("migrations are out of ascending timestamp order");
+  if (list.length < EXPECTED_PREFIX_M20.length) throw new Error(`missing required migrations: found ${list.length}`);
+  if (JSON.stringify(list.slice(0, EXPECTED_PREFIX_M20.length)) !== JSON.stringify(EXPECTED_PREFIX_M20)) {
+    throw new Error("migrations 1-20 do not match expected ordered baseline");
+  }
+  const m19Idx = list.indexOf(M19), m20Idx = list.indexOf(M20);
+  if (m19Idx !== 18 || m20Idx !== 19) throw new Error("invalid M19/M20 boundary positions");
+  return { m19Idx, m20Idx, m21Idx: list.indexOf(M21), m22Idx: list.indexOf(M22) };
+}
 
 const EXPECTED_M18 = "1227002dc8c19fe0dcd67594e80e956caa59a0fb1ae93b9dbe88ba804453fb06";
 const EXPECTED_M19 = "a92ae4c6e891e9f9dd2c5b5bef374d454dd820da4913a5650bb9152416d77847";
@@ -36,6 +71,15 @@ const ok = (cond, label, detail = "") => {
 };
 
 async function boot(mode) {
+  const b = validateMigrationSequence(files);
+  let slice;
+  if (mode === "upto18") slice = files.slice(0, b.m19Idx);
+  else if (mode === "upto19") slice = files.slice(0, b.m20Idx);
+  else if (mode === "fresh20") slice = files.slice(0, b.m20Idx + 1);
+  else if (mode === "fresh22") {
+    if (b.m22Idx !== 21) throw new Error("M22 missing or out of order for fresh22");
+    slice = files.slice(0, b.m22Idx + 1);
+  } else throw new Error(`unknown boot mode: ${mode}`);
   const db = new PGlite({ extensions: { pgcrypto } });
   await db.exec(`
     create role anon;
@@ -47,9 +91,7 @@ async function boot(mode) {
       select nullif(current_setting('test.uid', true), '')::uuid
     $$;
   `);
-  for (const f of files) {
-    if (mode === "upto18" && (f === M19 || f === M20)) continue;
-    if (mode === "upto19" && f === M20) continue;
+  for (const f of slice) {
     await db.exec(fs.readFileSync(path.join(dir, f), "utf8"));
   }
   return db;
@@ -162,8 +204,16 @@ async function seedRichFixture(db, tag) {
   };
 }
 
-// ---------- 0. Frozen migration checksums ----------
-ok(files.length === 20, "Migrations count is exactly 20", `found ${files.length}`);
+// ---------- 0. Explicit migration boundary validation & frozen checksums (FI-95) ----------
+const bounds = validateMigrationSequence(files);
+ok(bounds.m19Idx === 18 && bounds.m20Idx === 19 && files.length >= 20, "Explicit migration boundary valid (1-20 baseline intact)", `total=${files.length} m19Idx=${bounds.m19Idx} m20Idx=${bounds.m20Idx} m21Idx=${bounds.m21Idx} m22Idx=${bounds.m22Idx}`);
+const expectThrows = (fn, re, label) => {
+  try { fn(); ok(false, label, "did not throw"); }
+  catch (e) { ok(re.test(e.message), label, e.message); }
+};
+expectThrows(() => validateMigrationSequence([...EXPECTED_PREFIX_M20, M20]), /duplicate/, "Boundary validator rejects duplicate migration");
+expectThrows(() => validateMigrationSequence(EXPECTED_PREFIX_M20.slice(0, 19)), /missing/, "Boundary validator rejects missing migration");
+expectThrows(() => validateMigrationSequence([EXPECTED_PREFIX_M20[1], EXPECTED_PREFIX_M20[0], ...EXPECTED_PREFIX_M20.slice(2)]), /out of ascending/, "Boundary validator rejects misordered migrations");
 ok(sha(M18) === EXPECTED_M18, "Migration 18 frozen SHA-256 unchanged");
 ok(sha(M19) === EXPECTED_M19, "Migration 19 frozen SHA-256 unchanged");
 console.log(`Migration 20 (${M20}) sha256=${sha(M20)}`);
@@ -407,8 +457,8 @@ console.log("\n=== PART 2: Fresh 1-20, ACL/RLS, Archival/Reclass, Mandatory 45k/
   await db.close();
 }
 
-// ---------- 3. Upgrades (1-18->19->20 & 1-19->20) + Historical recovery ----------
-console.log("\n=== PART 3: Upgrades (1-18->19->20 & 1-19->20) + Historical Recovery ===");
+// ---------- 3. Upgrades (1-18->19->20->21->22 & 1-19->20->21->22) + Fresh 1-22 + Historical recovery ----------
+console.log("\n=== PART 3: Upgrades (1-18->19->20->21->22 & 1-19->20->21->22), Fresh 1-22 & Historical Recovery ===");
 for (const [label, startMode] of [["1-18 -> 19 -> 20", "upto18"], ["1-19 -> 20", "upto19"]]) {
   const db = await boot(startMode);
   const f = await seedRichFixture(db, startMode);
@@ -428,7 +478,25 @@ for (const [label, startMode] of [["1-18 -> 19 -> 20", "upto18"], ["1-19 -> 20",
   await f.h.one(OWNER, "select public.fi_record_settlement($1,$2,$3,$4,0,0,'2026-12-06','post-rec-settle') id", [f.perWs, f.fiPayOb, f.perCash, R(1000)]);
   ok(await f.h.bal(f.fiPayAcc) === -R(6000), `UPGRADE ${label}: FI settlement succeeds after recovery`);
   await f.h.reconcileZero(f.perWs, `UPGRADE ${label} after settlement`);
+  if (bounds.m21Idx === 20) {
+    await db.exec(fs.readFileSync(path.join(dir, M21), "utf8"));
+    const fn21 = (await db.query("select pg_get_functiondef(oid) d from pg_proc where proname='_post_owner_transfer_internal'")).rows[0].d;
+    ok(fn21.includes("pg_advisory_xact_lock"), `UPGRADE ${label} -> 21: advisory lock installed`);
+  }
+  if (bounds.m22Idx === 21) {
+    await db.exec(fs.readFileSync(path.join(dir, M22), "utf8"));
+    const rev22 = (await db.query("select pg_get_functiondef(oid) d from pg_proc where proname='reverse_owner_transfer'")).rows[0].d;
+    ok(rev22.indexOf("has_workspace_role") < rev22.indexOf("into v_existing"), `UPGRADE ${label} -> 22: authz precedes replay lookup`);
+  }
   await db.close();
+}
+
+if (bounds.m22Idx === 21) {
+  const db22 = await boot("fresh22");
+  const trig = (await db22.query("select count(*)::int c from pg_trigger where tgname in ('entries_managed_debt_guard','entries_fi_counterparty_guard','financial_accounts_fi_archive_guard') and not tgisinternal")).rows[0].c;
+  const rev22 = (await db22.query("select pg_get_functiondef(oid) d from pg_proc where proname='reverse_owner_transfer'")).rows[0].d;
+  ok(trig === 3 && rev22.indexOf("has_workspace_role") < rev22.indexOf("into v_existing"), "FRESH 1-22 install: all 3 guards and FI-94 ordering active");
+  await db22.close();
 }
 
 console.log(`\nRESULT pass=${pass} fail=${fail}`);

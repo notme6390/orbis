@@ -1,7 +1,7 @@
-// Directive 028H.4B.1 FI-89A corrected — NOT executed remotely yet:
-// Disposable PostgreSQL 16 concurrency suite (14 scenarios):
-//   - Scenarios 1-8: all existing 028G.1 managed-debt scenarios preserved verbatim
-//   - Scenarios 9-14: new FI-72 & FI-87 concurrent integrity scenarios
+// Directive 028H.5A — Strengthened disposable PostgreSQL 16 concurrency suite (20 scenarios).
+// Preserves Scenarios 1-14 (with Scenario 13 repeated for 20 independent rounds),
+// and adds mandatory Scenarios 15-20 for owner-transfer idempotency, reversals,
+// unrelated concurrency, and cross-actor key isolation.
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 
@@ -25,7 +25,7 @@ try { pg = (await import("pg")).default; }
 catch { console.error("BLOCKED: pg driver not installed (pg@8.13.1)."); process.exit(2); }
 
 const R = (n) => n * 100;
-const pool = new pg.Pool({ connectionString: url, max: 12 });
+const pool = new pg.Pool({ connectionString: url, max: 16 });
 const su = async (s, p = []) => (await pool.query(s, p)).rows;
 const suOne = async (s, p = []) => (await su(s, p))[0];
 async function rpc(uid, sql, p = []) {
@@ -37,6 +37,7 @@ async function rpc(uid, sql, p = []) {
   } finally { await c.query("reset role").catch(() => {}); c.release(); }
 }
 const one = async (uid, sql, p) => (await rpc(uid, sql, p))[0];
+const balOf = async (a) => Number((await suOne("select coalesce(sum(amount_paise),0)::bigint b from public.entries where account_id=$1", [a])).b);
 let seq = 0;
 
 async function fixture() {
@@ -78,12 +79,11 @@ const pay = (f, total, key, interest = 0) => one(f.uid,
 const reverse = (f, tx, key) => one(f.uid,
   "select public.reverse_transaction($1,'028h4',$2,'2026-12-29') id", [tx, key]);
 async function state(f) {
-  const bal = async (a) => Number((await suOne("select coalesce(sum(amount_paise),0)::bigint b from public.entries where account_id=$1", [a])).b);
   const counts = await suOne(
     `select (select count(*) from public.transactions where workspace_id=$1)::int tx,
             (select count(*) from public.entries where workspace_id=$1)::int en,
             (select count(*) from public.audit_records where workspace_id=$1)::int au`, [f.ws]);
-  return { cash: await bal(f.cash), loan: await bal(f.loan),
+  return { cash: await balOf(f.cash), loan: await balOf(f.loan),
     outstanding: Number((await suOne("select outstanding_paise n from public.debts where id=$1", [f.debt])).n), ...counts };
 }
 function expectState(label, s, cash, outstanding) {
@@ -102,6 +102,57 @@ const settled = (label, results, okCount, errRe) => {
   return ok.map((r) => r.value);
 };
 
+async function verifyOwnerTransferRound(label, kind, key, amountRs) {
+  const f = await fiFixture();
+  const srcWs = kind === "draw" ? f.bizWs : f.perWs;
+  const srcAcc = kind === "draw" ? f.bizBank : f.perCash;
+  const dstWs = kind === "draw" ? f.perWs : f.bizWs;
+  const dstAcc = kind === "draw" ? f.perCash : f.bizBank;
+  const srcType = kind === "draw" ? "owner_draw_out" : "owner_contribution_out";
+  const dstType = kind === "draw" ? "owner_draw_in" : "owner_contribution_in";
+  const srcBefore = await balOf(srcAcc), dstBefore = await balOf(dstAcc);
+  const groupsBefore = Number((await suOne("select count(*) c from public.owner_transfer_groups where actor_id=$1", [f.uid])).c);
+  const call = () => one(f.uid,
+    "select public.post_owner_transfer($1,$2,$3,$4,$5,$6,'2026-12-29',$7) id",
+    [kind, srcWs, srcAcc, dstWs, dstAcc, R(amountRs), key]);
+  const ids = settled(label, await Promise.allSettled([call(), call(), call()]), 3, /$^/).map((r) => r.id);
+  assert.ok(ids.every((i) => i === ids[0]), `${label} identical idempotent group results`);
+  const gid = ids[0];
+  const groups = await su("select * from public.owner_transfer_groups where actor_id=$1 and idempotency_key=$2", [f.uid, key]);
+  assert.equal(groups.length, 1, `${label} exactly one transfer group`);
+  assert.equal(groups[0].id, gid);
+  assert.equal(Number((await suOne("select count(*) c from public.owner_transfer_groups where actor_id=$1", [f.uid])).c), groupsBefore + 1);
+  assert.equal(groups[0].kind, kind);
+  assert.equal(groups[0].source_workspace_id, srcWs);
+  assert.equal(groups[0].destination_workspace_id, dstWs);
+  assert.equal(groups[0].source_account_id, srcAcc);
+  assert.equal(groups[0].destination_account_id, dstAcc);
+  assert.equal(Number(groups[0].amount_paise), R(amountRs));
+  const headers = await su("select id,workspace_id,type,idempotency_key from public.transactions where transfer_group_id=$1 order by type", [gid]);
+  assert.equal(headers.length, 2, `${label} exactly two transaction headers`);
+  assert.deepEqual(headers.map((h) => [h.workspace_id, h.type, h.idempotency_key]).sort(), [
+    [srcWs, srcType, `owner-transfer:${key}:out`],
+    [dstWs, dstType, `owner-transfer:${key}:in`],
+  ].sort());
+  const entries = await su("select e.workspace_id,e.account_id,e.amount_paise::bigint amount from public.entries e join public.transactions t on t.id=e.transaction_id where t.transfer_group_id=$1 order by e.amount_paise", [gid]);
+  assert.equal(entries.length, 2, `${label} exactly two ledger entries`);
+  assert.deepEqual(entries.map((e) => [e.workspace_id, e.account_id, Number(e.amount)]), [
+    [srcWs, srcAcc, -R(amountRs)], [dstWs, dstAcc, R(amountRs)],
+  ]);
+  assert.equal(await balOf(srcAcc), srcBefore - R(amountRs), `${label} source balance`);
+  assert.equal(await balOf(dstAcc), dstBefore + R(amountRs), `${label} destination balance`);
+  const audits = await su("select workspace_id,actor_id,action,entity_type,entity_id,after from public.audit_records where entity_type='owner_transfer_group' and entity_id=$1", [gid]);
+  assert.equal(audits.length, 1, `${label} exactly one posting audit record`);
+  assert.equal(audits[0].workspace_id, srcWs);
+  assert.equal(audits[0].actor_id, f.uid);
+  assert.equal(audits[0].action, "owner_transfer.posted");
+  assert.equal(audits[0].after.kind, kind);
+  assert.equal(Number(audits[0].after.amount_paise), R(amountRs));
+  assert.equal(entries.reduce((a, e) => a + Number(e.amount), 0), 0, `${label} zero consolidated net`);
+  assert.equal((await rpc(f.uid, "select * from public.fi_reconcile_obligations($1)", [f.perWs])).length, 0);
+  await residualAuthz(label);
+}
+
 const scenarios = [
   ["1 identical simultaneous repayment retries post once", async () => {
     const f = await fixture(); const before = await state(f);
@@ -114,17 +165,20 @@ const scenarios = [
     const f = await fixture(); const before2 = await state(f);
     settled("s2", await Promise.allSettled([pay(f, 10000, "s2"), pay(f, 12000, "s2")]), 1, /idempotency key reused with a different payload/);
     const s = await state(f); assert.ok([20000, 18000].includes(s.outstanding / 100));
-    expectState("s2", s, 45000 - (30000 - s.outstanding / 100), s.outstanding / 100); assert.equal(s.tx, before2.tx + 1); assert.equal(s.en, before2.en + 2); assert.equal(s.au, before2.au + 1);
+    expectState("s2", s, 45000 - (30000 - s.outstanding / 100), s.outstanding / 100);
+    assert.equal(s.tx, before2.tx + 1); assert.equal(s.en, before2.en + 2); assert.equal(s.au, before2.au + 1);
   }],
   ["3 independent valid repayments both post", async () => {
     const f = await fixture(); const before3 = await state(f);
     settled("s3", await Promise.allSettled([pay(f, 10000, "s3a"), pay(f, 5000, "s3b")]), 2, /$^/);
-    const s3=await state(f); expectState("s3", s3, 30000, 15000); assert.equal(s3.tx, before3.tx + 2); assert.equal(s3.en, before3.en + 4); assert.equal(s3.au, before3.au + 2);
+    const s3 = await state(f); expectState("s3", s3, 30000, 15000);
+    assert.equal(s3.tx, before3.tx + 2); assert.equal(s3.en, before3.en + 4); assert.equal(s3.au, before3.au + 2);
   }],
   ["4 combined principal exceeds outstanding: exactly one posts", async () => {
     const f = await fixture(); const before4 = await state(f);
     settled("s4", await Promise.allSettled([pay(f, 20000, "s4a"), pay(f, 20000, "s4b")]), 1, /principal portion exceeds outstanding/);
-    const s4=await state(f); expectState("s4", s4, 25000, 10000); assert.equal(s4.tx, before4.tx + 1); assert.equal(s4.en, before4.en + 2); assert.equal(s4.au, before4.au + 1);
+    const s4 = await state(f); expectState("s4", s4, 25000, 10000);
+    assert.equal(s4.tx, before4.tx + 1); assert.equal(s4.en, before4.en + 2); assert.equal(s4.au, before4.au + 1);
   }],
   ["5 ordinary transfer into managed account vs valid repayment", async () => {
     const f = await fixture();
@@ -155,14 +209,15 @@ const scenarios = [
     const ids = settled("s9", await Promise.allSettled([call(), call(), call()]), 3, /$^/).map((r) => r.id);
     assert.ok(ids.every((i) => i === ids[0]));
     assert.equal((await rpc(f.uid, "select * from public.fi_reconcile_obligations($1)", [f.perWs])).length, 0);
-    assert.equal(Number((await suOne("select count(*) c from public.fi_entry_authorizations")).c), 0);
+    await residualAuthz("s9");
   }],
   ["10 FI settlement concurrent overpayment race: exactly one succeeds", async () => {
     const f = await fiFixture();
     const s1 = one(f.uid, "select public.fi_record_settlement($1,$2,$3,$4,0,0,'2026-12-29','s10a') id", [f.perWs, f.payOb, f.perCash, R(6000)]);
     const s2 = one(f.uid, "select public.fi_record_settlement($1,$2,$3,$4,0,0,'2026-12-29','s10b') id", [f.perWs, f.payOb, f.perCash, R(6000)]);
     settled("s10", await Promise.allSettled([s1, s2]), 1, /exceeds outstanding/);
-    assert.equal((await rpc(f.uid, "select * from public.fi_reconcile_obligations($1)", [f.perWs])).length, 0); await residualAuthz("s10");
+    assert.equal((await rpc(f.uid, "select * from public.fi_reconcile_obligations($1)", [f.perWs])).length, 0);
+    await residualAuthz("s10");
   }],
   ["11 FI-72 generic transfer vs FI settlement on pure FI payable", async () => {
     const f = await fiFixture();
@@ -173,7 +228,7 @@ const scenarios = [
     assert.equal(res[0].status, "rejected"); assert.match(res[0].reason.message, /managed by Financial Intelligence/i);
     assert.equal(res[1].status, "fulfilled");
     assert.equal((await rpc(f.uid, "select * from public.fi_reconcile_obligations($1)", [f.perWs])).length, 0);
-    assert.equal(Number((await suOne("select count(*) c from public.fi_entry_authorizations")).c), 0);
+    await residualAuthz("s11");
   }],
   ["12 FI-87 owner draw into FI receivable vs FI collection", async () => {
     const f = await fiFixture();
@@ -183,44 +238,13 @@ const scenarios = [
     ]);
     assert.equal(res[0].status, "rejected"); assert.match(res[0].reason.message, /cash, bank, wallet, or savings/i);
     assert.equal(res[1].status, "fulfilled");
-    assert.equal((await rpc(f.uid, "select * from public.fi_reconcile_obligations($1)", [f.perWs])).length, 0); await residualAuthz("s12");
+    assert.equal((await rpc(f.uid, "select * from public.fi_reconcile_obligations($1)", [f.perWs])).length, 0);
+    await residualAuthz("s12");
   }],
-  ["13 valid concurrent owner-transfer retries post once with zero consolidated net", async () => {
-    const f = await fiFixture();
-    const bal = async (a) => Number((await suOne("select coalesce(sum(amount_paise),0)::bigint b from public.entries where account_id=$1", [a])).b);
-    const bizBefore = await bal(f.bizBank), perBefore = await bal(f.perCash);
-    const groupsBefore = Number((await suOne("select count(*) c from public.owner_transfer_groups where actor_id=$1", [f.uid])).c);
-    const call = () => one(f.uid, "select public.post_owner_transfer('draw',$1,$2,$3,$4,$5,'2026-12-29','s13') id", [f.bizWs, f.bizBank, f.perWs, f.perCash, R(500)]);
-    const ids = settled("s13", await Promise.allSettled([call(), call(), call()]), 3, /$^/).map((r) => r.id);
-    assert.ok(ids.every((i) => i === ids[0]), "s13 identical idempotent group results");
-    const gid = ids[0];
-    const groups = await su("select * from public.owner_transfer_groups where actor_id=$1 and idempotency_key='s13'", [f.uid]);
-    assert.equal(groups.length, 1, "s13 exactly one transfer group");
-    assert.equal(groups[0].id, gid);
-    assert.equal(Number((await suOne("select count(*) c from public.owner_transfer_groups where actor_id=$1", [f.uid])).c), groupsBefore + 1);
-    assert.equal(groups[0].kind, "draw"); assert.equal(groups[0].source_workspace_id, f.bizWs);
-    assert.equal(groups[0].destination_workspace_id, f.perWs);
-    assert.equal(groups[0].source_account_id, f.bizBank); assert.equal(groups[0].destination_account_id, f.perCash);
-    assert.equal(Number(groups[0].amount_paise), R(500));
-    const headers = await su("select id,workspace_id,type,idempotency_key from public.transactions where transfer_group_id=$1 order by type", [gid]);
-    assert.equal(headers.length, 2, "s13 exactly two transaction headers");
-    assert.deepEqual(headers.map((h) => [h.workspace_id, h.type, h.idempotency_key]).sort(), [
-      [f.bizWs, "owner_draw_out", "owner-transfer:s13:out"],
-      [f.perWs, "owner_draw_in", "owner-transfer:s13:in"]].sort());
-    const entries = await su("select e.workspace_id,e.account_id,e.amount_paise::bigint amount from public.entries e join public.transactions t on t.id=e.transaction_id where t.transfer_group_id=$1 order by e.amount_paise", [gid]);
-    assert.equal(entries.length, 2, "s13 exactly two ledger entries");
-    assert.deepEqual(entries.map((e) => [e.workspace_id, e.account_id, Number(e.amount)]), [
-      [f.bizWs, f.bizBank, -R(500)], [f.perWs, f.perCash, R(500)]]);
-    assert.equal(await bal(f.bizBank), bizBefore - R(500), "s13 source balance change");
-    assert.equal(await bal(f.perCash), perBefore + R(500), "s13 destination balance change");
-    const audits = await su("select workspace_id,actor_id,action,entity_type,entity_id,after from public.audit_records where entity_type='owner_transfer_group' and entity_id=$1", [gid]);
-    assert.equal(audits.length, 1, "s13 exactly one posting audit record");
-    assert.equal(audits[0].workspace_id, f.bizWs); assert.equal(audits[0].actor_id, f.uid);
-    assert.equal(audits[0].action, "owner_transfer.posted");
-    assert.equal(audits[0].after.kind, "draw"); assert.equal(Number(audits[0].after.amount_paise), R(500));
-    const net = entries.reduce((a, e) => a + Number(e.amount), 0);
-    assert.equal(net, 0, "s13 zero consolidated net movement");
-    await residualAuthz("s13");
+  ["13 valid concurrent owner-transfer draw retries post once (20 rounds)", async () => {
+    for (let r = 1; r <= 20; r++) {
+      await verifyOwnerTransferRound(`s13-r${r}`, "draw", `s13-r${r}`, 500);
+    }
   }],
   ["14 simultaneous fi_reverse_settlement duplicates vs reverse_transaction fi: spoof", async () => {
     const f = await fiFixture();
@@ -235,7 +259,117 @@ const scenarios = [
     assert.equal(ok.length, 1, `expected 1 reversal, got ${ok.length}`);
     assert.equal(res[2].status, "rejected"); assert.match(res[2].reason.message, /reserved|fi_reverse_settlement/i);
     assert.equal((await rpc(f.uid, "select * from public.fi_reconcile_obligations($1)", [f.perWs])).length, 0);
-    assert.equal(Number((await suOne("select count(*) c from public.fi_entry_authorizations")).c), 0);
+    await residualAuthz("s14");
+  }],
+  ["15 concurrent identical capital contribution retries post once (20 rounds)", async () => {
+    for (let r = 1; r <= 20; r++) {
+      await verifyOwnerTransferRound(`s15-r${r}`, "contribution", `s15-r${r}`, 400);
+    }
+  }],
+  ["16 owner-transfer same idempotency key with different payloads: one wins, other denied", async () => {
+    const f = await fiFixture();
+    const bizBefore = await balOf(f.bizBank), perBefore = await balOf(f.perCash);
+    settled("s16", await Promise.allSettled([
+      one(f.uid, "select public.post_owner_transfer('draw',$1,$2,$3,$4,$5,'2026-12-29','s16k') id", [f.bizWs, f.bizBank, f.perWs, f.perCash, R(500)]),
+      one(f.uid, "select public.post_owner_transfer('draw',$1,$2,$3,$4,$5,'2026-12-29','s16k') id", [f.bizWs, f.bizBank, f.perWs, f.perCash, R(900)]),
+      one(f.uid, "select public.post_owner_transfer('contribution',$1,$2,$3,$4,$5,'2026-12-29','s16k') id", [f.perWs, f.perCash, f.bizWs, f.bizBank, R(500)]),
+    ]), 1, /idempotency key reused with a different payload/);
+    const groups = await su("select * from public.owner_transfer_groups where actor_id=$1 and idempotency_key='s16k'", [f.uid]);
+    assert.equal(groups.length, 1);
+    const gid = groups[0].id;
+    const headers = await su("select id from public.transactions where transfer_group_id=$1", [gid]);
+    const entries = await su("select e.amount_paise::bigint a from public.entries e join public.transactions t on t.id=e.transaction_id where t.transfer_group_id=$1", [gid]);
+    const audits = await su("select id from public.audit_records where entity_type='owner_transfer_group' and entity_id=$1", [gid]);
+    assert.equal(headers.length, 2); assert.equal(entries.length, 2); assert.equal(audits.length, 1);
+    assert.equal(entries.reduce((a, e) => a + Number(e.a), 0), 0);
+    const amt = Number(groups[0].amount_paise);
+    if (groups[0].kind === "draw") {
+      assert.equal(await balOf(f.bizBank), bizBefore - amt);
+      assert.equal(await balOf(f.perCash), perBefore + amt);
+    } else {
+      assert.equal(await balOf(f.bizBank), bizBefore + amt);
+      assert.equal(await balOf(f.perCash), perBefore - amt);
+    }
+    await residualAuthz("s16");
+  }],
+  ["17 concurrent unrelated owner transfers all succeed independently", async () => {
+    const f = await fiFixture();
+    const bizBefore = await balOf(f.bizBank), perBefore = await balOf(f.perCash);
+    const ids = settled("s17", await Promise.allSettled([
+      one(f.uid, "select public.post_owner_transfer('draw',$1,$2,$3,$4,$5,'2026-12-29','s17a') id", [f.bizWs, f.bizBank, f.perWs, f.perCash, R(300)]),
+      one(f.uid, "select public.post_owner_transfer('draw',$1,$2,$3,$4,$5,'2026-12-29','s17b') id", [f.bizWs, f.bizBank, f.perWs, f.perCash, R(700)]),
+      one(f.uid, "select public.post_owner_transfer('contribution',$1,$2,$3,$4,$5,'2026-12-29','s17c') id", [f.perWs, f.perCash, f.bizWs, f.bizBank, R(200)]),
+    ]), 3, /$^/).map((r) => r.id);
+    assert.equal(new Set(ids).size, 3);
+    assert.equal(await balOf(f.bizBank), bizBefore - R(800));
+    assert.equal(await balOf(f.perCash), perBefore + R(800));
+    const txCnt = Number((await suOne("select count(*) c from public.transactions where transfer_group_id = any($1::uuid[])", [ids])).c);
+    const enSum = Number((await suOne("select coalesce(sum(e.amount_paise),0)::bigint s from public.entries e join public.transactions t on t.id=e.transaction_id where t.transfer_group_id = any($1::uuid[])", [ids])).s);
+    const auCnt = Number((await suOne("select count(*) c from public.audit_records where entity_type='owner_transfer_group' and entity_id = any($1::uuid[])", [ids])).c);
+    assert.equal(txCnt, 6); assert.equal(enSum, 0); assert.equal(auCnt, 3);
+    await residualAuthz("s17");
+  }],
+  ["18 concurrent duplicate owner-transfer reversals: exactly one succeeds", async () => {
+    const f = await fiFixture();
+    const bizBefore = await balOf(f.bizBank), perBefore = await balOf(f.perCash);
+    const g1 = (await one(f.uid, "select public.post_owner_transfer('draw',$1,$2,$3,$4,$5,'2026-12-29','s18g') id", [f.bizWs, f.bizBank, f.perWs, f.perCash, R(500)])).id;
+    const revIds = settled("s18", await Promise.allSettled([
+      one(f.uid, "select public.reverse_owner_transfer($1,'dup1','s18r1','2026-12-29') id", [g1]),
+      one(f.uid, "select public.reverse_owner_transfer($1,'dup2','s18r2','2026-12-29') id", [g1]),
+      one(f.uid, "select public.reverse_owner_transfer($1,'dup3','s18r3','2026-12-29') id", [g1]),
+    ]), 1, /owner transfer already reversed/).map((r) => r.id);
+    const orig = await suOne("select status from public.owner_transfer_groups where id=$1", [g1]);
+    assert.equal(orig.status, "reversed");
+    assert.equal((await su("select status from public.transactions where transfer_group_id=$1", [g1])).every((h) => h.status === "reversed"), true);
+    assert.equal(await balOf(f.bizBank), bizBefore);
+    assert.equal(await balOf(f.perCash), perBefore);
+    assert.equal(Number((await suOne("select count(*) c from public.owner_transfer_groups where reversal_of_group_id=$1", [g1])).c), 1);
+    assert.equal(Number((await suOne("select count(*) c from public.audit_records where entity_type='owner_transfer_group' and entity_id=$1 and action='owner_transfer.reversed'", [g1])).c), 1);
+    assert.equal(Number((await suOne("select count(*) c from public.audit_records where entity_type='owner_transfer_group' and entity_id=$1 and action='owner_transfer.posted'", [revIds[0]])).c), 1);
+    // Identical concurrent reversal retries sharing one key return the winning reversal group ID (FI-93 in reverse_owner_transfer).
+    const g2 = (await one(f.uid, "select public.post_owner_transfer('draw',$1,$2,$3,$4,$5,'2026-12-29','s18g2') id", [f.bizWs, f.bizBank, f.perWs, f.perCash, R(300)])).id;
+    const sameRevCall = () => one(f.uid, "select public.reverse_owner_transfer($1,'same-key-rev','s18same','2026-12-29') id", [g2]);
+    const sameRevIds = settled("s18same", await Promise.allSettled([sameRevCall(), sameRevCall(), sameRevCall()]), 3, /$^/).map((r) => r.id);
+    assert.ok(sameRevIds.every((i) => i === sameRevIds[0]), "s18same identical reversal group IDs");
+    assert.equal(Number((await suOne("select count(*) c from public.owner_transfer_groups where reversal_of_group_id=$1", [g2])).c), 1);
+    assert.equal(Number((await suOne("select count(*) c from public.audit_records where entity_type='owner_transfer_group' and entity_id=$1 and action='owner_transfer.reversed'", [g2])).c), 1);
+    assert.equal(await balOf(f.bizBank), bizBefore);
+    assert.equal(await balOf(f.perCash), perBefore);
+    await residualAuthz("s18");
+  }],
+  ["19 owner transfer and reversal interaction (distinct key + same-key collision)", async () => {
+    const f = await fiFixture();
+    const bizBefore = await balOf(f.bizBank), perBefore = await balOf(f.perCash);
+    const g1 = (await one(f.uid, "select public.post_owner_transfer('draw',$1,$2,$3,$4,$5,'2026-12-29','s19g1') id", [f.bizWs, f.bizBank, f.perWs, f.perCash, R(500)])).id;
+    settled("s19a", await Promise.allSettled([
+      one(f.uid, "select public.reverse_owner_transfer($1,'rev g1','s19rev','2026-12-29') id", [g1]),
+      one(f.uid, "select public.post_owner_transfer('draw',$1,$2,$3,$4,$5,'2026-12-29','s19g2') id", [f.bizWs, f.bizBank, f.perWs, f.perCash, R(300)]),
+    ]), 2, /$^/);
+    assert.equal(await balOf(f.bizBank), bizBefore - R(300));
+    assert.equal(await balOf(f.perCash), perBefore + R(300));
+    // Same-key collision between new draw and reversal of g2: zero deadlock, exactly one wins
+    const g2 = (await suOne("select id from public.owner_transfer_groups where actor_id=$1 and idempotency_key='s19g2'", [f.uid])).id;
+    settled("s19b", await Promise.allSettled([
+      one(f.uid, "select public.reverse_owner_transfer($1,'rev collide','s19coll','2026-12-29') id", [g2]),
+      one(f.uid, "select public.post_owner_transfer('draw',$1,$2,$3,$4,$5,'2026-12-29','s19coll') id", [f.bizWs, f.bizBank, f.perWs, f.perCash, R(100)]),
+    ]), 1, /idempotency key reused with a different payload/);
+    await residualAuthz("s19");
+  }],
+  ["20 identical idempotency keys across independent authorized actors succeed independently", async () => {
+    const a = await fiFixture(); const b = await fiFixture();
+    const aBizBefore = await balOf(a.bizBank), aPerBefore = await balOf(a.perCash);
+    const bBizBefore = await balOf(b.bizBank), bPerBefore = await balOf(b.perCash);
+    const ids = settled("s20", await Promise.allSettled([
+      one(a.uid, "select public.post_owner_transfer('draw',$1,$2,$3,$4,$5,'2026-12-29','s20-shared') id", [a.bizWs, a.bizBank, a.perWs, a.perCash, R(500)]),
+      one(b.uid, "select public.post_owner_transfer('contribution',$1,$2,$3,$4,$5,'2026-12-29','s20-shared') id", [b.perWs, b.perCash, b.bizWs, b.bizBank, R(700)]),
+    ]), 2, /$^/).map((r) => r.id);
+    assert.notEqual(ids[0], ids[1]);
+    assert.equal(await balOf(a.bizBank), aBizBefore - R(500));
+    assert.equal(await balOf(a.perCash), aPerBefore + R(500));
+    assert.equal(await balOf(b.bizBank), bBizBefore + R(700));
+    assert.equal(await balOf(b.perCash), bPerBefore - R(700));
+    assert.equal(Number((await suOne("select count(*) c from public.owner_transfer_groups where idempotency_key='s20-shared'")).c), 2);
+    await residualAuthz("s20");
   }],
 ];
 
@@ -253,6 +387,6 @@ try {
   }
 } catch (e) { console.error("FAIL setup:", e.message); failed += 1; }
 finally { await pool.end(); }
-console.log(`RESULT scenarios executed=${executed}/14 failed=${failed}`);
-if (executed !== 14) { console.error("FAIL: partial scenario execution is not a pass"); process.exit(1); }
+console.log(`RESULT scenarios executed=${executed}/20 failed=${failed}`);
+if (executed !== 20) { console.error("FAIL: partial scenario execution is not a pass"); process.exit(1); }
 process.exit(failed ? 1 : 0);
